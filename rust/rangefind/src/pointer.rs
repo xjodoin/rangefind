@@ -34,7 +34,7 @@ impl Pointer {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RangePlan {
     pub merge_gap_bytes: f64,
     pub max_merged_bytes: f64,

@@ -180,7 +180,19 @@ fn usize_or(value: &Value, fallback: usize) -> usize {
 }
 
 impl IndexEngine {
-    pub fn new(manifest: Value, base_url: String, options: EngineOptions, io: Rc<Io>, runtime: Runtime) -> Result<Self> {
+    pub fn new(manifest: Value, base_url: String, mut options: EngineOptions, io: Rc<Io>, runtime: Runtime) -> Result<Self> {
+        // The page-only lane also hydrates sparse rows. Preserve explicit
+        // host settings and the larger gaps used for optional page reads.
+        if truthy(path(&manifest, &["docs", "pages", "pointers", "file"])) && !truthy(path(&manifest, &["docs", "pointers", "file"])) {
+            let overrides = path(&options.raw, &["rangePlans"]);
+            let defaults = super::options::RangePlans::default();
+            if overrides.get("docPagePointers").is_none() && options.range_plans.doc_page_pointers == defaults.doc_page_pointers {
+                options.range_plans.doc_page_pointers = crate::pointer::RangePlan::new(4096.0, 4096.0, f64::INFINITY);
+            }
+            if overrides.get("docPages").is_none() && options.range_plans.doc_pages == defaults.doc_pages {
+                options.range_plans.doc_pages = crate::pointer::RangePlan::new(8192.0, 8192.0, f64::INFINITY);
+            }
+        }
         let analyzer = Rc::new(crate::analysis::analyzer_from_manifest(&manifest)?);
         let verify_checksums = options.verify_checksums
             && (truthy(path(&manifest, &["features", "checksummedObjects"])) || truthy(path(&manifest, &["object_store", "checksum"])));

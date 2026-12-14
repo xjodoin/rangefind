@@ -103,7 +103,7 @@ test("builder reads gzip-compressed JSONL input", async () => {
 test("page-only indexes hydrate sparse, repeated and partial pages without dense payloads", async t => {
   const root = await mkdtemp(join(tmpdir(), "rangefind-page-only-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const docs = Array.from({ length: 19 }, (_, i) => ({
+  const docs = Array.from({ length: 1219 }, (_, i) => ({
     id: `node/${i}`, title: `Café Rose ${i}`, tags: ["café", "rose"], details: { number: i }
   }));
   const configPath = join(root, "rangefind.config.json");
@@ -119,7 +119,7 @@ test("page-only indexes hydrate sparse, repeated and partial pages without dense
   t.after(() => server.close());
   const options = { baseUrl: server.baseUrl, textDocPageHydration: false };
   const legacy = await createSearch(options);
-  const rows = [[18, 5], [0, 4], [8, 3], [8, 2], [7, 1]];
+  const rows = [[1218, 5], [0, 4], [8, 3], [8, 2], [7, 1]];
   const packedContext = { preferDocPages: false };
   const packed = await legacy.hydrateRows(rows, packedContext);
   assert.equal(packedContext.docPayloadLane, "packedDocs");
@@ -141,6 +141,8 @@ test("page-only indexes hydrate sparse, repeated and partial pages without dense
   assert.equal(context.docPayloadLane, "docPages");
   assert.equal(context.docPayloadPages, 3);
   assert.equal(context.docPayloadForced, true);
+  const reads = server.requests.slice(start).filter(r => r.pathname.includes("/docs/pages/"));
+  assert.equal(reads.length, 2, "skip the large gap between the second and last pointers");
   const received = await grouped.search({ q: "rose", size: 10 });
   assert.deepEqual(received.results, baseline.results);
   assert.equal(received.stats.docPayloadLane, "docPages");

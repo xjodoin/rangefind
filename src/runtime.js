@@ -626,12 +626,19 @@ export async function createSearch(options = {}) {
   const booleanFields = new Map((manifest.booleans || []).map(field => [field.name, field]));
   let blockFilterFields = new Set((manifest.block_filters || []).map(filter => filter.name));
   let facetSummaryUint32 = manifest.features?.facetSummaryUint32 === true;
+  const pageOnly = !!docPages?.pointers?.file && !docPointers?.file;
   const rangePlans = {
     default: { mergeGapBytes: 8 * 1024, maxOverfetchBytes: 64 * 1024, maxOverfetchRatio: 4 },
     docPointers: { mergeGapBytes: 32 * 1024, maxOverfetchBytes: 32 * 1024, maxOverfetchRatio: Infinity },
     docs: { mergeGapBytes: 32 * 1024, maxOverfetchBytes: 8 * 1024, maxOverfetchRatio: Infinity },
-    docPagePointers: { mergeGapBytes: 32 * 1024, maxOverfetchBytes: 32 * 1024, maxOverfetchRatio: Infinity },
-    docPages: { mergeGapBytes: 64 * 1024, maxOverfetchBytes: 64 * 1024, maxOverfetchRatio: Infinity },
+    // Page-only shards also serve widely separated results. Limit the
+    // unused bytes pulled between two nearby pointer or payload ranges.
+    docPagePointers: pageOnly
+      ? { mergeGapBytes: 4096, maxOverfetchBytes: 4096, maxOverfetchRatio: Infinity }
+      : { mergeGapBytes: 32 * 1024, maxOverfetchBytes: 32 * 1024, maxOverfetchRatio: Infinity },
+    docPages: pageOnly
+      ? { mergeGapBytes: 8192, maxOverfetchBytes: 8192, maxOverfetchRatio: Infinity }
+      : { mergeGapBytes: 64 * 1024, maxOverfetchBytes: 64 * 1024, maxOverfetchRatio: Infinity },
     docValueSortPages: { mergeGapBytes: 64 * 1024, maxOverfetchBytes: 64 * 1024, maxOverfetchRatio: Infinity },
     sortReplicaRankMaps: { mergeGapBytes: 64 * 1024, maxOverfetchBytes: 64 * 1024, maxOverfetchRatio: Infinity },
     sortReplicaDocPointers: { mergeGapBytes: 4 * 1024, maxOverfetchBytes: 8 * 1024, maxOverfetchRatio: Infinity },
@@ -2409,7 +2416,6 @@ export async function createSearch(options = {}) {
   function docPagePlan(indexes, context = {}) {
     // A page-only shard has no single-document fallback. Preferences and
     // overfetch budgets select between layouts only when both are available.
-    const pageOnly = !docPointers?.file;
     const hardForced = pageOnly || context.preferDocPages === "force";
     const forced = hardForced || context.preferDocPages === true;
     const adaptive = options.textDocPageHydration !== false
