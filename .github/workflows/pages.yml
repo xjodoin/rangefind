@@ -67,6 +67,9 @@ jobs:
           cp -R site/_site/. _site/
           cp -R examples/basic/public/. _site/basic/
           cp -R examples/osm-geo/public/. _site/map/
+          # Keep the map and its imports on the same revision across CDN caches.
+          sed -i "s|src=\"app\.js\"|src=\"app.js?v=$GITHUB_SHA\"|" _site/map/index.html
+          sed -Ei "s|(from \"\./[a-zA-Z0-9_.-]+\.js)\"|\1?v=$GITHUB_SHA\"|g" _site/map/app.js
 
       - name: Build optional locality hints for legacy map indexes
         continue-on-error: true
