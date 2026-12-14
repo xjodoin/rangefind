@@ -1935,9 +1935,14 @@ async function resolveLocality(engine, surface, params = {}, options = {}) {
     // resolves to nothing better than a village, ask again restricted to
     // populated places — population is a doc-value number filter, so it works
     // even where the type facet cannot be used for filtering.
-    // A zero-hit first page proves the retry hopeless: the populous query
-    // selects a strict subset of the same place-filtered docs.
-    if (!postalIntent && localityResponse.total > 0 && typePriority(resolved?.type) <= 2) {
+    // The population filter only narrows the place query. Once every hit
+    // is on the page there is no hidden city to recover. A partial shard
+    // response or a spelling correction cannot establish that guarantee.
+    const completePage = localityResponse.approximate === false
+      && localityResponse.stats?.totalExact !== false
+      && !localityResponse.correctedQuery
+      && localityResponse.total === localityResponse.results?.length;
+    if (!postalIntent && !completePage && localityResponse.total > 0 && typePriority(resolved?.type) <= 2) {
       const populousResponse = await engine.search({
         q: surface,
         filters: { facets: { category: ["place"] }, numbers: { population: { min: 25000 } } },
@@ -3022,6 +3027,50 @@ export async function searchAlongRouteOsm(engine, rawParams = {}) {
   };
 }
 
+// Multi-language tokenization can miss a complete place name that the
+// autocomplete lexicon retained. Only recover a unique, verified primary
+// name. A prefix, alias or stale ordinal is not evidence of a match.
+async function recoverExactName(engine, params, response) {
+  if (response.total !== 0 || response.results?.length || Number(params.page ?? 1) !== 1
+    || params.geo || params.near || params.filters || params.facets || params.shards != null
+    || params.vector || params.sort || params.includeResults === false || params.authority === false
+    || typeof engine.hydrateRows !== "function") return response;
+  const name = fold(params.q);
+  if (!name.includes(" ") || /\d/u.test(name)) return response;
+  try {
+    let candidate;
+    if (!Array.isArray(engine.manifest?.generations)) {
+      const lookup = await authorityLookupCached(engine, params.q);
+      const matches = (lookup?.matches || []).filter(item => item.full && fold(item.text) === name);
+      if (matches.length !== 1 || matches[0].count !== 1) return response;
+      candidate = matches[0];
+      if (candidate.doc == null && candidate.shards?.length !== 1) return response;
+    }
+    // A multi-generation shard has no global ordinal. Ask only its owner
+    // for the live suggestion, which also excludes tombstoned documents.
+    if (candidate?.doc == null) {
+      if (!engine.suggest) return response;
+      const local = await engine.suggest({ q: params.q, size: 8, shards: candidate?.shards });
+      const exact = local.suggestions.filter(item => fold(item.text) === name);
+      if (exact.length !== 1 || exact[0].count !== 1) return response;
+      candidate = exact[0];
+    }
+    if (candidate.doc == null) return response;
+    const { doc, docShard, generation } = candidate;
+    const item = { doc, docShard, generation };
+    await hydrateOsmSuggestions(engine, [item]);
+    if (!item.result || fold(item.result.name) !== name) return response;
+    return {
+      total: 1, page: 1, size: params.size, approximate: true,
+      results: [item.result], resolvedQuery: item.result.name,
+      stats: { ...response.stats, plannerLane: "osmExactNameFallback", exact: false, topKProven: false, totalExact: false }
+    };
+  } catch {
+    // Authority lookup is optional and must not break an ordinary miss.
+    return response;
+  }
+}
+
 export async function searchOsmQuery(engine, rawParams = {}) {
   if (rawParams.route) return searchAlongRouteOsm(engine, rawParams);
   const parsed = parseOsmConstraints(rawParams.query ?? rawParams.q ?? "", rawParams.constraints);
@@ -3035,6 +3084,6 @@ export async function searchOsmQuery(engine, rawParams = {}) {
   };
   params = withConstraintFilters(params, parsed.constraints, engine);
   const response = await searchOsmQueryBase(engine, params);
-  if (!constraintsActive) return response;
+  if (!constraintsActive) return recoverExactName(engine, params, response);
   return constrainedResponse(response, parsed.constraints, rawParams, requestedSize);
 }
