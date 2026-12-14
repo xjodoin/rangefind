@@ -12,3 +12,14 @@ test("portable resource partitions match bilingual names, locality and short pre
   assert.equal(searchResourceIndex(index, "central toronto").length, 0);
   assert.throws(() => buildResourceIndex("hospital", [row, row]));
 });
+
+test("resource search preserves provenance and validates proximity and bounds", () => {
+  const row = { id: "site/1", name: "Clinique du Lac", lat: 45.51, lon: -73.57,
+    details: { sources: ["facility/1"], address: "Montréal" } };
+  const index = buildResourceIndex("clinic", [row]);
+  assert.deepEqual(searchResourceIndex(index, "cli du mon")[0].details, row.details);
+  assert.deepEqual(searchResourceIndex(index, "cli", {limit: 0}), []);
+  assert.throws(() => searchResourceIndex(index, "cli", {lat: 45}));
+  assert.throws(() => searchResourceIndex(index, "cli", {limit: -1}));
+  assert.throws(() => buildResourceIndex("clinic", [{...row, lat: 91}]));
+});

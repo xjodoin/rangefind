@@ -7,10 +7,16 @@ export function normalizeResource(value) {
 }
 
 export function buildResourceIndex(type, resources) {
+  if (typeof type !== "string" || !type.trim() || !Array.isArray(resources)) {
+    throw new TypeError("Expected a resource type and an array of resources");
+  }
   const postings = Object.create(null);
   const ids = new Set();
   const rows = resources.map(({ id, name, lat, lon, details, aliases = [] }, i) => {
-    if (!id || ids.has(id) || !name || !Number.isFinite(lat) || !Number.isFinite(lon)
+    if (typeof id !== "string" || !id.trim() || ids.has(id)
+        || typeof name !== "string" || !name.trim()
+        || !details || typeof details !== "object" || Array.isArray(details)
+        || !Array.isArray(aliases) || !Number.isFinite(lat) || !Number.isFinite(lon)
         || Math.abs(lat) > 90 || Math.abs(lon) > 180) throw Error("Invalid resource");
     ids.add(id);
     const key = normalizeResource(name);
@@ -24,7 +30,12 @@ export function buildResourceIndex(type, resources) {
 }
 
 export function searchResourceIndex(index, input, { lat, lon, limit = 10 } = {}) {
-  if (index.version !== 1) throw Error("Unsupported resource index");
+  if (index?.version !== 1 || !Array.isArray(index.rows) || !index.postings) {
+    throw Error("Unsupported resource index");
+  }
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("Invalid result limit");
+  if ((lat != null || lon != null) && (!Number.isFinite(lat) || !Number.isFinite(lon)
+      || Math.abs(lat) > 90 || Math.abs(lon) > 180)) throw new RangeError("Invalid coordinates");
   const key = normalizeResource(input);
   if (key.length < 3) return [];
   const tokens = key.split(" ");

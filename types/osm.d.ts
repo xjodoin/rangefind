@@ -284,3 +284,26 @@ export type OsmPlaceLookup = (input: string, size?: number) => {
 };
 export function createOsmPlaceIndex(index: { version: 1; rows: Array<[string, string, string, number, number, string, number, string]> }, aliases?: Record<string, string>): OsmPlaceLookup;
 export function openOsmPlaceIndex(url: string, aliases?: Record<string, string>): Promise<OsmPlaceLookup>;
+
+/** A single entry in a typed directory, such as a clinic or pharmacy. */
+export interface ResourceEntry<D extends object = Record<string, unknown>> {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  aliases?: readonly string[];
+  details: D;
+}
+export type ResourceRow<D extends object = Record<string, unknown>> =
+  Omit<ResourceEntry<D>, "aliases"> & { key: string; words: string };
+export interface ResourceIndex<D extends object = Record<string, unknown>> {
+  version: 1;
+  type: string;
+  rows: ResourceRow<D>[];
+  postings: Record<string, number[]>;
+}
+export type ResourceSearchOptions = {limit?: number} &
+  ({lat: number; lon: number} | {lat?: never; lon?: never});
+export function normalizeResource(value: string): string;
+export function buildResourceIndex<D extends object>(type: string, resources: readonly ResourceEntry<D>[]): ResourceIndex<D>;
+export function searchResourceIndex<D extends object>(index: ResourceIndex<D>, input: string, options?: ResourceSearchOptions): ResourceRow<D>[];

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.6.2 — 2026-12-14
+
+### Added
+
+- Build and search typed resource directories with `buildResourceIndex` and
+  `searchResourceIndex` from `rangefind/osm`. Queries match prefixes in names,
+  aliases and addresses across accents. Pass latitude and longitude to rank
+  nearby matches. The package includes TypeScript declarations and browser
+  exports. Directory data and scheduled refreshes remain on the index host.
+
 ## 0.6.1 — 2026-12-14
 
 ### Added
