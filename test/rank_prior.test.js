@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -50,4 +50,35 @@ test("rankPrior configuration rejects missing numeric fields", async () => {
     build({ configPath: join(root, "config.json") }),
     /unknown numeric field/u
   );
+});
+
+test("a small page still considers the prominent place among matching name phrases", async t => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-phrase-prior-"));
+  const configPath = join(root, "config.json");
+  const docs = Array.from({ length: 9 }, (_, i) => ({
+    id: String(i), title: "Andorra la Vella", lang: "fr", prominence: i === 8 ? 1 : 0
+  }));
+  await writeFile(join(root, "docs.jsonl"), docs.map(row => JSON.stringify(row)).join("\n"));
+  await writeFile(configPath, JSON.stringify({
+    input: "docs.jsonl", output: "index",
+    analysis: { languages: ["en", "fr"], languageField: "lang" },
+    fields: [{ name: "title", path: "title", weight: 5, phrase: true }],
+    numbers: [{ name: "prominence", path: "prominence", type: "double" }],
+    rankPrior: { field: "prominence", boost: 1, overfetch: 4 },
+    display: ["title", "prominence"]
+  }));
+  await build({ configPath });
+  const engine = await createNodeSearch({ source: join(root, "index") });
+  t.after(async () => {
+    await engine.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const q = "Andorra la Vella";
+  for (const size of [1, 5]) {
+    const page = await engine.search({ q, size, authority: false });
+    assert.equal(page.results[0].id, "8");
+    assert.equal(page.results.length, size);
+    assert.equal(page.stats.rankPriorBoostPool, 9);
+  }
+  assert.equal((await engine.search({ q, size: 1, rankPrior: false })).results[0].id, "0");
 });

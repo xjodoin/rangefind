@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -351,4 +351,45 @@ test("delta updates refuse a changed analysis profile", async () => {
   const rootManifest = JSON.parse(await readFile(join(root, "public", "rangefind", "manifest.min.json"), "utf8"));
   assert.ok(Array.isArray(rootManifest.generations));
   assert.equal(rootManifest.generations.length, 2);
+});
+
+test("an alternate name phrase supplies one internal stopword without weakening the other terms", async t => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-name-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "rangefind.config.json");
+  const docs = [
+    { id: "town", title: "Andorra la Vella", lang: "fr" },
+    { id: "address", title: "Tourism", body: "Andorra la Vella", lang: "en" },
+    { id: "scattered", title: "Andorra", body: "Vella", lang: "en" },
+    { id: "other", title: "Andorra", body: "la", lang: "en" },
+    { id: "long", title: "Grand Andorra la Vella", lang: "fr" }
+  ];
+  await writeFile(join(root, "docs.jsonl"), docs.map(doc => JSON.stringify(doc)).join("\n"));
+  await writeFile(configPath, JSON.stringify({
+    input: "docs.jsonl", output: "public/rangefind",
+    analysis: { languages: ["en", "fr"], languageField: "lang" },
+    fields: [
+      { name: "title", path: "title", weight: 6, phrase: true },
+      { name: "body", path: "body", weight: 1, phrase: false }
+    ],
+    facets: [{ name: "lang", path: "lang" }],
+    display: ["id", "title"]
+  }));
+  await build({ configPath });
+  const site = await serveStatic(join(root, "public"));
+  t.after(() => site.close());
+  const engine = await createSearch({ baseUrl: site.baseUrl });
+  const q = "Andorra la Vella";
+  assert.deepEqual(engine.analyzer.queryPlan(q).baseTerms, ["andorra", "la", "vella"]);
+  for (const exact of [false, true]) {
+    const result = await engine.search({ q, exact, authority: false, typo: false });
+    assert.deepEqual(result.results.map(row => row.id).sort(), ["address", "long", "town"]);
+    assert.equal(result.results[0].id, "town");
+  }
+  assert.equal((await engine.count({ q })).total, 3);
+  assert.equal((await engine.count({ q: "Grand Andorra la Vella" })).total, 1);
+  assert.equal((await engine.count({ q: "Andorra north Vella" })).total, 0);
+  assert.equal((await engine.count({ q: "Andorra la" })).total, 2);
+  const en = await engine.search({ q, filters: { facets: { lang: ["en"] } } });
+  assert.deepEqual(en.results.map(row => row.id), ["address"]);
 });

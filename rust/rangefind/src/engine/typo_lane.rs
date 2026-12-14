@@ -193,10 +193,11 @@ impl IndexEngine {
         if !should_attempt_typo_fallback(&config.options, request, params, &response) {
             return Ok(response);
         }
-        if let Some(surface) = self.maybe_surface_exact_fallback(request, &response, &plan.base_terms, &plan.analyzed_terms).await? {
+        let words = super::index::lexical_terms(&plan.base_terms);
+        if let Some(surface) = self.maybe_surface_exact_fallback(request, &response, words, &plan.analyzed_terms).await? {
             return Ok(surface);
         }
-        let Some(correction) = self.corrected_typo_query(&config, &plan.base_terms, &plan.analyzed_terms).await? else {
+        let Some(correction) = self.corrected_typo_query(&config, words, &plan.analyzed_terms).await? else {
             let mut response = response;
             merge_stats(&mut response, vec![("typoAttempted", json!(true)), ("typoApplied", json!(false))]);
             return Ok(response);

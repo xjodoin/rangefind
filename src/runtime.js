@@ -151,8 +151,14 @@ function requestSize(value, max) {
   return Number.isNaN(size) ? Math.min(10, max) : Math.max(1, Math.min(max, size));
 }
 
+// Analyzer tokens never contain "_". A trailing phrase supplied by the
+// multilingual planner is an alternative hit, not another required word.
+function lexicalTerms(baseTerms) {
+  return baseTerms.at(-1)?.includes("_") ? baseTerms.slice(0, -1) : baseTerms;
+}
+
 function minShouldMatchFor(baseTerms) {
-  const count = baseTerms.length;
+  const count = lexicalTerms(baseTerms).length;
   if (count <= 4) return count;
   return count - Math.floor(count / 4);
 }
@@ -2232,6 +2238,7 @@ export async function createSearch(options = {}) {
   }
 
   function dependencyTerms(baseTerms) {
+    baseTerms = lexicalTerms(baseTerms);
     if (baseTerms.length < 3) return [];
     const window = manifest.stats?.proximity_window || 5;
     const out = new Map();
@@ -3507,6 +3514,25 @@ export async function createSearch(options = {}) {
       const entries = await termEntries(baseTerms);
       const found = new Set(entries.map(item => item.term));
       return baseTerms.filter(term => found.has(term)).length;
+    }
+    // A document indexed in another language may drop one stopword
+    // inside a name. Let its complete bigram/trigram supply that one hit.
+    // For A B C the threshold stays three: A+B+C or A+C+A_C. A and C
+    // scattered in an address never qualify on their own. The phrase is
+    // already a scoring term, so it contributes to the score only once.
+    const base = plan.baseTerms;
+    if (base.length === 3 || base.length === 4) {
+      for (const alt of plan.altPlans) {
+        if (alt.baseTerms.length !== base.length - 1) continue;
+        const gap = base.findIndex((term, i) => term !== alt.baseTerms[i]);
+        if (gap <= 0 || gap === base.length - 1
+          || !alt.baseTerms.every((term, i) => term === base[i < gap ? i : i + 1])
+          || analyzer.tokenize(plan.analyzedTerms[gap].raw, { lang: alt.language }).length) continue;
+        const phrase = alt.baseTerms.join("_");
+        if (plan.terms.includes(phrase) && (await termEntries([phrase])).length) {
+          return { ...plan, baseTerms: [...base, phrase] };
+        }
+      }
     }
     const primaryPresent = await presentCount(plan.baseTerms);
     if (primaryPresent >= Math.max(1, minShouldMatchFor(plan.baseTerms))) return plan;
@@ -7719,11 +7745,11 @@ export async function createSearch(options = {}) {
     return rows;
   }
 
-  async function executeSearch(params = {}) {
+  async function executeSearch(params = {}, boosted = false) {
     if (params.vector) return executeHybridSearch(params);
     const q = String(params.q || "").trim();
     const page = requestPage(params.page);
-    const size = requestSize(params.size, maxPageSize);
+    let size = requestSize(params.size, maxPageSize);
     const offset = (page - 1) * size;
     const userFilters = params.filters || {};
     const geoPlan = params.geo ? makeGeoPlan(params.geo) : null;
@@ -7902,6 +7928,14 @@ export async function createSearch(options = {}) {
     }
     if (params.exact) await ensureFullManifest();
     else if (sortPlan) await ensureDocValueSortedManifest();
+    // The actual place can sit below a small page of address mentions.
+    // Size the prior's candidate window for the alternate phrase, within
+    // the existing cap. The term directory is already cached.
+    if (boosted && baseTerms.length > analyzedTerms.length) {
+      const hits = await termEntries(baseTerms.slice(-1));
+      const frequency = hits.reduce((sum, hit) => sum + (hit.entry.df || 0), 0);
+      size = Math.max(size, Math.min(frequency, LINKRANK_MAX_POOL, maxPageSize));
+    }
     const searchFn = params.exact ? runFullSearch : runSkippedSearch;
     const response = await searchFn({
       q,
@@ -7916,7 +7950,7 @@ export async function createSearch(options = {}) {
       plannerFallbackReason: params.exact ? "exact_requested" : "full_scan"
     });
     const includeResults = params.includeResults !== false;
-    const typoResponse = await maybeTypoFallback({ q, page, size, filters, sort, rerank: params.rerank, includeResults, typo: params.typo }, response, baseTerms, analyzedTerms);
+    const typoResponse = await maybeTypoFallback({ q, page, size, filters, sort, rerank: params.rerank, includeResults, typo: params.typo }, response, lexicalTerms(baseTerms), analyzedTerms);
     const rerankedResponse = await maybeAuthorityRerank({ q, page, size, filters, sort, rerank: params.rerank, includeResults, authority: params.authority }, typoResponse);
     if (params.highlight && includeResults && rerankedResponse?.results?.length) {
       const highlightOptions = params.highlight === true ? {} : params.highlight;
@@ -8951,7 +8985,7 @@ export async function createSearch(options = {}) {
       ?? LINKRANK_OVERFETCH
     ));
     const windowSize = Math.min(LINKRANK_MAX_POOL, Math.max(size * page, Math.ceil(size * page * factor)));
-    const wide = await executeSearch({ ...params, size: windowSize, page: 1 });
+    const wide = await executeSearch({ ...params, size: windowSize, page: 1 }, true);
     const boosted = await applyRankPriorToResults(wide.results, weight);
     const offset = (page - 1) * size;
     const results = (wide.results || []).slice(offset, offset + size);

@@ -286,6 +286,25 @@ async function buildSharded(root, index) {
 
 const INDEXES = [
   {
+    name: "names",
+    docs: () => [
+      ...Array.from({ length: 8 }, (_, i) => ({ id: "shop-" + i, title: "Andorra la Vella", lang: "fr", popularity: 0 })),
+      { id: "town", title: "Andorra la Vella", lang: "fr", popularity: 1 },
+      { id: "address", title: "Tourism", body: "Andorra la Vella", lang: "en" },
+      { id: "scattered", title: "Andorra", body: "Vella", lang: "en" },
+      { id: "long", title: "Grand Andorra la Vella", lang: "fr" }
+    ],
+    config: {
+      ...base, analysis: { languages: ["en", "fr"], languageField: "lang" },
+      rankPrior: { field: "popularity", boost: 1, overfetch: 4 }
+    },
+    cases: () => ["Andorra la Vella", "Grand Andorra la Vella", "Andorra north Vella"].flatMap(q => [
+      { method: "search", params: { q, size: 1 } },
+      { method: "search", params: { q, exact: true } },
+      { method: "count", params: { q } }
+    ])
+  },
+  {
     name: "basic",
     docs: () => syntheticDocs(400, 1),
     config: { ...base, docValueChunkSize: 64, docValueLookupChunkSize: 64, targetShardPostings: 200 }

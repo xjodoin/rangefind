@@ -17,7 +17,7 @@ use crate::terms::proximity_term;
 
 use super::docs::{PreferDocPages, ResultContext, Row};
 use super::filters::{block_definitely_passes, block_may_pass, BlockFilterPlan, DocFilterPlan, Filters, ValueStore};
-use super::index::{min_should_match_for, IndexEngine, TermHit};
+use super::index::{required_term_hits, IndexEngine, TermHit};
 use super::options::{
     DEPENDENCY_SCORE_SCALE, DOC_RANGE_PLANNER_MIN_CANDIDATE_RANGES, EXTERNAL_POSTING_BLOCK_PREFETCH, RERANK_CANDIDATES, SKIP_MAX_TERMS,
 };
@@ -743,6 +743,7 @@ pub struct RerankOutcome {
 impl IndexEngine {
     /// `dependencyTerms`: proximity features with their weights.
     pub fn dependency_terms(&self, base_terms: &[String]) -> Vec<(String, f64)> {
+        let base_terms = super::index::lexical_terms(base_terms);
         if base_terms.len() < 3 {
             return Vec::new();
         }
@@ -955,7 +956,7 @@ impl IndexEngine {
 
         let entries = self.term_entries(&request.terms).await?;
         let base_set: HashSet<&str> = request.base_terms.iter().map(String::as_str).collect();
-        let min_should_match = min_should_match_for(request.base_terms.len());
+        let min_should_match = required_term_hits(&request.base_terms);
         let present: HashSet<&str> = entries.iter().filter(|hit| base_set.contains(hit.term.as_str())).map(|hit| hit.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             return Ok(empty_text_response(request.page, request.size, request.terms.len(), &entries, request.base_terms.len().saturating_sub(present.len())));
@@ -1535,7 +1536,7 @@ impl IndexEngine {
         self.ensure_facet_dictionaries(&request.filters.facet_fields()).await?;
         let entries = self.term_entries(&request.terms).await?;
         let base_set: HashSet<&str> = request.base_terms.iter().map(String::as_str).collect();
-        let min_should_match = min_should_match_for(request.base_terms.len());
+        let min_should_match = required_term_hits(&request.base_terms);
         let present: HashSet<&str> = entries.iter().filter(|hit| base_set.contains(hit.term.as_str())).map(|hit| hit.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             return Ok(empty_text_response(request.page, request.size, request.terms.len(), &entries, request.base_terms.len().saturating_sub(present.len())));
@@ -1618,7 +1619,7 @@ impl IndexEngine {
                 "totalExact": true,
                 "terms": base_terms.len(),
                 "baseTermCount": base_terms.len(),
-                "minShouldMatch": if base_terms.is_empty() { 0 } else { min_should_match_for(base_terms.len()) },
+                "minShouldMatch": if base_terms.is_empty() { 0 } else { required_term_hits(base_terms) },
                 "termEntriesVisited": entries.len(),
                 "shards": distinct_shards(entries),
                 "missingBaseTerms": missing,
@@ -1634,7 +1635,7 @@ impl IndexEngine {
         if base_terms.is_empty() {
             return Ok(self.empty_count(base_terms, &[], 0, "countTermless"));
         }
-        let min_should_match = min_should_match_for(base_terms.len());
+        let min_should_match = required_term_hits(base_terms);
         let entries = self.term_entries(base_terms).await?;
         let present: HashSet<&str> = entries.iter().map(|hit| hit.term.as_str()).collect();
         let missing = base_terms.len().saturating_sub(present.len());
@@ -1688,7 +1689,7 @@ impl IndexEngine {
     /// `collectTextMatchDocs`: the exact match set, or `None` above the
     /// `geoTextSortMaxDf` budget. Docs come back in ascending order.
     pub async fn collect_text_match_docs(&self, base_terms: &[String]) -> Result<Option<(Vec<i32>, Map<String, Value>)>> {
-        let min_should_match = min_should_match_for(base_terms.len());
+        let min_should_match = required_term_hits(base_terms);
         let entries = self.term_entries(base_terms).await?;
         let present: HashSet<&str> = entries.iter().map(|hit| hit.term.as_str()).collect();
         let mut stats = Map::new();

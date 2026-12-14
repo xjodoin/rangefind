@@ -2277,3 +2277,52 @@ test("OSM street-locality search reuses the authority-scoped street page when th
   assert.equal(streetSearches.length, 1, "the identical street search must not run twice");
   assert.deepEqual(streetSearches[0].shards, ["quebec"]);
 });
+
+test("OSM resolves a population-ranked town sharing its name with businesses on a legacy root", async () => {
+  const q = "Andorra la Vella";
+  const town = { id: "town", name: q, type: "town", category: "place", lat: 42.5, lon: 1.5 };
+  const calls = [];
+  const engine = {
+    manifest: { shards: [{ id: "andorra" }, { id: "spain" }] },
+    async authorityLookup() { return null; },
+    async suggest(params) {
+      calls.push(params.shards);
+      return { suggestions: [{ text: q, count: 3, weight: 24678, doc: 35, docShard: "andorra", generation: 0 }] };
+    },
+    async hydrateRows(rows, context) {
+      calls.push([rows, context.shard, context.generation]);
+      return [town];
+    },
+    async search() { throw new Error("unexpected text fanout"); }
+  };
+  const hit = await searchOsmQuery(engine, { q, near: { lat: 45.5, lon: -73.5 }, limit: 5 });
+  assert.equal(hit.stats.plannerLane, "osmLocalityExact");
+  assert.deepEqual(hit.results, [town]);
+  assert.deepEqual(calls, [["andorra"], [[[35, 0]], "andorra", 0]]);
+});
+
+test("OSM checks the primary name, locality type, ownership and query restrictions before promotion", async () => {
+  const q = "Andorra la Vella";
+  const match = { text: q, full: true, count: 3, weight: 24678, doc: 0 };
+  const town = { name: q, type: "town", category: "place", lat: 42.5, lon: 1.5 };
+  const ordinary = { name: "Andorra Telecom", type: "shop" };
+  const engine = {
+    async authorityLookup() { return { matches: [match] }; },
+    async hydrateRows() { return [town]; },
+    async search() { return { total: 1, results: [ordinary] }; }
+  };
+  assert.equal((await searchOsmQuery(engine, { q: "ANDÓRRA-LA-VELLA" })).results[0].name, q);
+  for (const patch of [
+    { async hydrateRows() { return [{ ...town, name: "Another town" }]; } },
+    { async hydrateRows() { return [{ ...town, type: "pharmacy" }]; } },
+    { async hydrateRows() { throw new Error("unavailable"); } },
+    { async authorityLookup() { return { matches: [{ ...match, full: false }] }; } },
+    { async authorityLookup() { return { matches: [{ ...match, weight: 3 }] }; } },
+    { async authorityLookup() { return { matches: [{ ...match, shards: ["a", "b"] }] }; } }
+  ]) {
+    assert.deepEqual((await searchOsmQuery({ ...engine, ...patch }, { q })).results, [ordinary]);
+  }
+  for (const extra of [{ page: 2 }, { filters: { facets: { type: ["shop"] } } }, { authority: false }, { shards: ["other"] }]) {
+    assert.deepEqual((await searchOsmQuery({ ...engine }, { q, ...extra })).results, [ordinary]);
+  }
+});

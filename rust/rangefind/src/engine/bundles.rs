@@ -18,7 +18,7 @@ use crate::util::json::{num, path, to_number, truthy};
 
 use super::docs::{PreferDocPages, ResultContext, Row};
 use super::filters::{block_definitely_passes, block_may_pass, DocFilterPlan, ValueStore};
-use super::index::{min_should_match_for, IndexEngine};
+use super::index::{required_term_hits, IndexEngine};
 use super::io::inflate_object;
 use super::text::{empty_rerank_stats, empty_text_response, js_batches, js_index, js_max, js_min, json_number, page_slice, Accumulator, ProofStats, TextRequest};
 
@@ -562,7 +562,7 @@ impl IndexEngine {
         self.ensure_facet_dictionaries(&request.filters.facet_fields()).await?;
         let Some((meta, entries, dfs)) = self.segment_term_entries(&request.terms).await? else { return Ok(None) };
         let base_set: HashSet<&str> = request.base_terms.iter().map(String::as_str).collect();
-        let min_should_match = min_should_match_for(request.base_terms.len());
+        let min_should_match = required_term_hits(&request.base_terms);
         let present: HashSet<&str> = entries.iter().filter(|hit| base_set.contains(hit.term.as_str())).map(|hit| hit.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             let mut response =

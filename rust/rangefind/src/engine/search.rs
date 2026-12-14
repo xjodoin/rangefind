@@ -14,7 +14,7 @@ use crate::util::json::{num, num_or, to_number, truthy, NULL};
 use super::docs::{PreferDocPages, ResultContext, Row};
 use super::filters::{page_definitely_passes, page_may_pass, DocFilterPlan, Filters, ValueStore};
 use super::geo_plan::GeoPlan;
-use super::index::{min_should_match_for, IndexEngine};
+use super::index::{required_term_hits, IndexEngine};
 use super::loaders::BatchStats;
 use super::options::{FACET_COUNT_SIZE, SKIP_MAX_TERMS};
 use super::text::{empty_text_response, js_max, js_min, json_number, kth, page_offset, page_slice, ProofStats, TextRequest};
@@ -464,7 +464,7 @@ impl IndexEngine {
         }
         let entries = self.term_entries(&request.terms).await?;
         let base_set: HashSet<&str> = request.base_terms.iter().map(String::as_str).collect();
-        let min_should_match = min_should_match_for(request.base_terms.len());
+        let min_should_match = required_term_hits(&request.base_terms);
         let present: HashSet<&str> = entries.iter().filter(|h| base_set.contains(h.term.as_str())).map(|h| h.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             return Ok(Some(empty_text_response(request.page, request.size, request.terms.len(), &entries, request.base_terms.len() - present.len())));
@@ -651,6 +651,10 @@ impl IndexEngine {
     // -------------------------------------------------------- executeSearch
 
     pub(crate) async fn execute_search(&self, params: &Value) -> Result<Value> {
+        self.execute_search_inner(params, false).await
+    }
+
+    async fn execute_search_inner(&self, params: &Value, boosted: bool) -> Result<Value> {
         if truthy(params.get("vector").unwrap_or(&NULL)) {
             return self.execute_hybrid_search(params).await;
         }
@@ -701,6 +705,15 @@ impl IndexEngine {
         } else if sort.is_some() {
             self.ensure_doc_value_sorted_manifest().await?;
         }
+        // Size the prior's candidate window for the alternate phrase,
+        // subject to the same payload and page caps as ordinary overfetch.
+        let size = if boosted && base_terms.len() > plan.analyzed_terms.len() {
+            let phrase = &base_terms[base_terms.len() - 1..];
+            let frequency: usize = self.term_entries(phrase).await?.iter().map(|hit| hit.entry.df as usize).sum();
+            size.max(frequency.min(LINKRANK_MAX_POOL).min(self.options.max_page_size))
+        } else {
+            size
+        };
         let request = TextRequest {
             q: q.clone(),
             page,
@@ -826,8 +839,30 @@ impl IndexEngine {
             let set: HashSet<&str> = found.iter().map(|h| h.term.as_str()).collect();
             base.iter().filter(|t| set.contains(t.as_str())).count()
         };
+        // A complete alternate bigram/trigram can satisfy one dropped
+        // internal stopword. Keep the original lexical hit threshold.
+        let base = &plan.base_terms;
+        if matches!(base.len(), 3 | 4) {
+            for alt in &plan.alt_plans {
+                if alt.base_terms.len() + 1 != base.len() {
+                    continue;
+                }
+                let Some(gap) = base.iter().zip(&alt.base_terms).position(|(a, b)| a != b) else { continue };
+                if gap == 0 || base[gap + 1..] != alt.base_terms[gap..]
+                    || !self.analyzer.tokenize(&plan.analyzed_terms[gap].raw, &alt.language, false).is_empty()
+                {
+                    continue;
+                }
+                let phrase = alt.base_terms.join("_");
+                if plan.terms.contains(&phrase) && !self.term_entries(std::slice::from_ref(&phrase)).await?.is_empty() {
+                    let mut plan = plan;
+                    plan.base_terms.push(phrase);
+                    return Ok(Rc::new(plan));
+                }
+            }
+        }
         let primary = present(&self.term_entries(&plan.base_terms).await?, &plan.base_terms);
-        if primary >= min_should_match_for(plan.base_terms.len()).max(1) {
+        if primary >= required_term_hits(&plan.base_terms).max(1) {
             return Ok(Rc::new(plan));
         }
         let mut best: Option<usize> = None;
@@ -1132,7 +1167,7 @@ impl IndexEngine {
         let mut wide_params = params.clone();
         wide_params["size"] = json_number(window);
         wide_params["page"] = json!(1);
-        let mut wide = self.execute_search(&wide_params).await?;
+        let mut wide = self.execute_search_inner(&wide_params, true).await?;
         let mut results: Vec<Value> = wide.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
         let boosted = self.apply_rank_prior(&mut results, weight).await?;
         let pool = results.len();

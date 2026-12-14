@@ -23,7 +23,7 @@ use crate::util::bytes::Bytes;
 use crate::util::json::{num, path, to_number, truthy};
 
 use super::docs::{string_table, PreferDocPages, ResultContext, Row};
-use super::index::{min_should_match_for, DirectoryState, IndexEngine, TermHit};
+use super::index::{required_term_hits, DirectoryState, IndexEngine, TermHit};
 use super::io::inflate_object;
 use super::options::SKIP_MAX_TERMS;
 use super::search::SortPlan;
@@ -741,7 +741,7 @@ impl IndexEngine {
         let k = request.k();
         let entries = self.sort_replica_term_entries(&request.terms, &replica).await?;
         let base_set: HashSet<&str> = request.base_terms.iter().map(String::as_str).collect();
-        let min_should_match = min_should_match_for(request.base_terms.len());
+        let min_should_match = required_term_hits(&request.base_terms);
         let present: HashSet<&str> = entries.iter().filter(|hit| base_set.contains(hit.term.as_str())).map(|hit| hit.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             return Ok(Some(empty_text_response(page, size, request.terms.len(), &entries, request.base_terms.len().saturating_sub(present.len()))));

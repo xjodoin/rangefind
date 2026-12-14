@@ -337,6 +337,19 @@ fn block_filter_names(manifest: &Value) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+// Analyzer tokens never contain "_". A trailing phrase is an alternate
+// hit for one word and should not participate in typo or proximity logic.
+pub(super) fn lexical_terms(base: &[String]) -> &[String] {
+    match base.split_last() {
+        Some((last, words)) if last.contains('_') => words,
+        _ => base,
+    }
+}
+
+pub(super) fn required_term_hits(base: &[String]) -> usize {
+    min_should_match_for(lexical_terms(base).len())
+}
+
 /// `minShouldMatchFor`.
 pub fn min_should_match_for(count: usize) -> usize {
     if count <= 4 {

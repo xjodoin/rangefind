@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixed
+
+- JavaScript and Rust search now recognize a complete indexed phrase when the
+  document language dropped a word such as “la” in “Andorra la Vella.” Short
+  result pages consider more phrase matches for the prominence boost. The
+  map verifies the name and type of a suggested town before ranking it above
+  businesses that share its name.
+
 ## 0.6.2 — 2026-12-14
 
 ### Added

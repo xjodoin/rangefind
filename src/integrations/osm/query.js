@@ -2449,6 +2449,67 @@ async function resolveStreetLocality(engine, surface, params) {
   return null;
 }
 
+// Address mentions can crowd the actual place out of every text candidate
+// window. Autocomplete retains the population-weighted winner even when a
+// pharmacy or bus stop has the same name. Verify the actual document before
+// trusting that ranking. Never open an entire federation for this probe.
+async function exactLocalityHit(engine, params) {
+  if (Number(params.page ?? 1) !== 1 || params.geo || params.near || params.filters
+    || params.facets || params.sort || params.vector || params.includeResults === false
+    || params.authority === false || params.rerank === false || params.highlight
+    || typeof engine.hydrateRows !== "function") return null;
+  const q = String(params.q || "").trim();
+  const name = fold(q);
+  if (!name.includes(" ") || /\d/u.test(name)) return null;
+  const regions = engine.manifest?.shards;
+  let scope = params.shards;
+  if (scope != null) {
+    scope = Array.isArray(scope) ? scope : [scope];
+    if (scope.length !== 1 || !regions?.some(region => region.id === scope[0])) return null;
+  }
+  try {
+    const authority = scope ? null : await authorityLookupCached(engine, q);
+    let winner;
+    if (authority) {
+      const matches = authority.matches.filter(item => item.full && fold(item.text) === name);
+      if (matches.length !== 1) return null;
+      winner = matches[0];
+      if (winner.shards?.length > 1) return null;
+      scope = winner.shards;
+    } else if (regions && !scope) {
+      if (engine.manifest.suggest_routing) return null;
+      // Older roots have no routing lexicon. A region name at a word
+      // boundary is a lookup hint only, never evidence of a result.
+      const hints = regions.filter(region => {
+        const id = fold(region.id);
+        return id.length >= 3 && (name === id || name.startsWith(id + " ") || name.endsWith(" " + id));
+      });
+      if (hints.length !== 1) return null;
+      scope = [hints[0].id];
+    }
+    if (winner?.doc == null) {
+      if (regions ? scope?.length !== 1 : !engine.manifest?.generations) return null;
+      const local = await engine.suggest({ q, size: 8, ...(scope ? { shards: scope } : {}) });
+      const exact = local.suggestions.filter(item => fold(item.text) === name);
+      if (exact.length !== 1) return null;
+      winner = exact[0];
+    }
+    // Unweighted suggestion rows fall back to occurrence count.
+    if (!Number.isInteger(winner.doc) || !(winner.weight > winner.count)
+      || (regions && (!winner.docShard || winner.docShard !== scope?.[0]))) return null;
+    const { doc, docShard, generation } = winner;
+    const item = { doc, docShard, generation };
+    await hydrateOsmSuggestions(engine, [item]);
+    const hit = item.result;
+    if (hit?.category !== "place" || !["city", "town", "municipality"].includes(hit.type)
+      || fold(hit.name) !== name || !Number.isFinite(hit.lat) || !Number.isFinite(hit.lon)) return null;
+    return hit;
+  } catch {
+    // A stale or unavailable suggestion must not block normal search.
+    return null;
+  }
+}
+
 function localityExactResponse(locality, params, surface) {
   return {
     total: 1,
@@ -2492,6 +2553,11 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
   // would be treated as a locality name and resolved against the planet.
   const nearbyCategory = parseNearbyCategoryIntent(q, lexicon);
   const intent = nearbyCategory ? null : parseOsmQueryIntent(q, lexicon);
+  // A map center is advisory. An explicit geo constraint is binding.
+  if (!intent && !nearbyCategory && possibleLocalityQuery(q, lexicon)) {
+    const place = await exactLocalityHit(engine, params);
+    if (place) return localityExactResponse(place, params, q);
+  }
   // A whole-name POI can begin or end with a category word ("McGill
   // University", "Garage Brunet"), and ordinary brand/landmark queries used
   // to pay every locality/street probe before reaching the anchored text

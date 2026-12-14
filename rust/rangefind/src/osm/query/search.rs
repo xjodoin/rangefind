@@ -795,6 +795,11 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let lexicon = engine_category_lexicon(ctx).await;
     let nearby = parse_nearby_category_intent(&q, &lexicon);
     let intent = if nearby.is_some() { None } else { parse_osm_query_intent(&q, &lexicon) };
+    if intent.is_none() && nearby.is_none() && possible_locality_query(&q, &lexicon) {
+        if let Some(place) = exact_locality_hit(ctx, &params).await {
+            return Ok(locality_exact_response(&place, &params, &q));
+        }
+    }
     let map_anchor = anchor.or_else(|| viewport_anchor(field(&params, "geo").and_then(|geo| field(geo, "box"))));
     let viewport_whole_name = geo_box(&params).is_some() && (split_ws(&q).len() >= 2 || has_non_ascii(&q));
     if let Some(map_anchor) = map_anchor {
@@ -1251,6 +1256,81 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
             ("osmIntentRouteDirection", json!(direction)),
         ],
     ))
+}
+
+// Verify a population-weighted locality directly, even when other
+// documents share the name. Never fan out for an optional lookup.
+async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
+    if number_nullish(field(params, "page"), 1.0) != 1.0
+        || ["geo", "near", "filters", "facets", "vector", "sort", "highlight"].iter().any(|key| is_truthy(field(params, key)))
+        || params["includeResults"] == false || params["authority"] == false || params["rerank"] == false || !ctx.has("hydrateRows")
+    {
+        return None;
+    }
+    let q = params["q"].as_str()?.trim();
+    let name = fold(q);
+    if !name.contains(' ') || has_ascii_digit(&name) {
+        return None;
+    }
+    let regions = ctx.manifest["shards"].as_array();
+    let mut scope = explicit_shard_scope(params);
+    if !nullish(field(params, "shards")) && (scope.len() != 1 || !regions?.iter().any(|r| r["id"] == scope[0])) {
+        return None;
+    }
+    let unique = |items: &Value, full: bool| -> Option<Value> {
+        let mut exact = items.as_array()?.iter().filter(|item| {
+            (!full || is_truthy(field(item, "full"))) && fold_value(field(item, "text")) == name
+        });
+        let item = exact.next()?;
+        exact.next().is_none().then(|| item.clone())
+    };
+    let mut winner = Value::Null;
+    if scope.is_empty() {
+        let lookup = authority_lookup_cached(ctx, q).await.ok()?;
+        if !lookup.is_null() {
+            winner = unique(&lookup["matches"], true)?;
+            scope = explicit_shard_scope(&winner);
+            if scope.len() > 1 {
+                return None;
+            }
+        } else if let Some(regions) = regions {
+            if is_truthy(field(&ctx.manifest, "suggest_routing")) {
+                return None;
+            }
+            // A region name is a routing hint for legacy roots only.
+            scope = regions.iter().filter_map(|region| region["id"].as_str()).filter(|id| {
+                let key = fold(id);
+                key.encode_utf16().count() >= 3 && (name == key || name.starts_with(&format!("{key} ")) || name.ends_with(&format!(" {key}")))
+            }).map(str::to_owned).collect();
+            if scope.len() != 1 {
+                return None;
+            }
+        }
+    }
+    if winner["doc"].is_null() {
+        if !ctx.has("suggest") || (if regions.is_some() { scope.len() != 1 } else { !ctx.manifest["generations"].is_array() }) {
+            return None;
+        }
+        let mut request = json!({ "q": q, "size": 8 });
+        if !scope.is_empty() {
+            request["shards"] = strings(&scope);
+        }
+        winner = unique(&ctx.suggest(request).await.ok()?["suggestions"], false)?;
+    }
+    if winner["doc"].as_u64().is_none() || winner["weight"].as_f64()? <= winner["count"].as_f64()?
+        || (regions.is_some() && winner["docShard"].as_str()? != scope.first()?)
+    {
+        return None;
+    }
+    let mut item = json!({ "doc": winner["doc"], "docShard": winner["docShard"], "generation": winner["generation"] });
+    hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
+    let hit = item.get("result")?;
+    if hit["category"] != "place" || !matches!(hit["type"].as_str()?, "city" | "town" | "municipality")
+        || fold_value(field(hit, "name")) != name || !hit["lat"].is_number() || !hit["lon"].is_number()
+    {
+        return None;
+    }
+    Some(Locality { doc: hit.as_object()?.clone(), search_stats: None })
 }
 
 // Only a unique primary name can recover an unrestricted first-page miss.
