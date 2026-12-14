@@ -1,3 +1,4 @@
+import { gunzipSync, gzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { existsSync } from "node:fs";
@@ -478,4 +479,19 @@ test("successive updates tombstone only the live version of each replaced docume
   const manifest = JSON.parse(await readFile(join(root, "public/rangefind/manifest.min.json"), "utf8"));
   assert.deepEqual(manifest.generations.map(generation => generation.tombstones), [[0, 1], [0, 1], []]);
   assert.equal(manifest.total, 5);
+});
+
+test("native ordinal maps and legacy pairs can coexist across generations", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-gen-ordinal-"));
+  await buildAt(root, [makeDoc(0), makeDoc(1), makeDoc(2)]);
+  const dir = join(root, "public/rangefind");
+  const manifest = JSON.parse(await readFile(join(dir, "manifest.min.json"), "utf8"));
+  const path = join(dir, manifest.id_map);
+  const pairs = gunzipSync(await readFile(path)).toString().trim().split("\n").map(line => JSON.parse(line));
+  await writeFile(path, gzipSync(pairs.map(([id]) => JSON.stringify(id)).join("\n\n") + "\n"));
+  await buildAt(root, [makeDoc(1, 2), makeDoc(3)], {}, { update: true });
+  await buildAt(root, [makeDoc(2, 2), makeDoc(3, 2)], {}, { update: true });
+  const result = JSON.parse(await readFile(join(dir, "manifest.min.json"), "utf8"));
+  assert.deepEqual(result.generations.map(g => g.tombstones), [[1, 2], [1], []]);
+  assert.equal(result.total, 4);
 });

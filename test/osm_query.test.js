@@ -2450,3 +2450,128 @@ test("OSM promotes a unique village or hamlet alias but leaves shared names to o
     }
   }
 });
+
+test("OSM resolves a category around the verified local name behind a multilingual alias", async () => {
+  const town = { name: "München", type: "city", category: "place", lat: 48.14, lon: 11.58, index: 7 };
+  const engine = {
+    manifest: { meta: { source: "OpenStreetMap" } },
+    async authorityLookup(q) {
+      return { matches: [{ full: true, text: q, count: 1, doc: 7 }] };
+    },
+    async search(params) {
+      if (params.filters?.facets?.category) return { total: 1, results: [town] };
+      return { total: 1, results: [{ name: "Filmmuseum", type: "cinema", lat: 48.14, lon: 11.58 }] };
+    }
+  };
+  const response = await searchOsmQuery(engine, { q: "cinema in Munich" });
+  assert.equal(response.stats.osmIntentLocality, "München");
+  for (const patch of [
+    { index: 8 }, { aliases: ["North Munich"] }, { category: "amenity" }, { lat: null }
+  ]) {
+    const other = { ...engine, async search(params) {
+      if (params.filters?.facets?.category) return { total: 1, results: [{ ...town, ...patch }] };
+      return { total: 0, results: [] };
+    } };
+    assert.notEqual((await searchOsmQuery(other, { q: "cinema in Munich" })).stats?.osmIntentLocality, "München");
+  }
+});
+
+test("OSM keeps the original POI name and accepts only an exact alias from the live row", async () => {
+  const q = "Musée du Nord";
+  const hit = { id: "node/1", index: 4, name: "北方博物館", type: "museum", aliases: [q] };
+  const engine = {
+    async authorityLookup() { return { matches: [{ full: true, text: q, count: 1, doc: 4 }] }; },
+    async hydrateRows() { return [hit]; },
+    async search() { return { total: 0, results: [] }; }
+  };
+  const response = await searchOsmQuery(engine, { q: "Musee du Nord" });
+  assert.deepEqual(response.results, [{ ...hit, matchedAlias: q }]);
+  assert.equal(response.resolvedQuery, hit.name);
+  for (const patch of [{ aliases: [q + " Est"] }, { aliases: [] }, { index: 5 }]) {
+    const other = { ...engine, async hydrateRows() { return [{ ...hit, ...patch }]; } };
+    assert.deepEqual((await searchOsmQuery(other, { q })).results, []);
+  }
+});
+
+test("OSM street-locality matching understands ordered abbreviations without swapping street tokens", async () => {
+  const row = { type: "address", house_number: "211", city: "Laval", lat: 45.57, lon: -73.74 };
+  const engine = {
+    async search(params) {
+      if (params.filters?.facets?.category) {
+        return { total: 1, results: [{ category: "place", type: "city", name: "Laval", lat: 45.57, lon: -73.74 }] };
+      }
+      return { total: 2, results: [
+        { ...row, street: "Boulevard Ouest Cartier", name: "Other street" },
+        { ...row, street: "Boulevard Cartier Ouest", name: "Centre Cartier" }
+      ] };
+    }
+  };
+  for (const abbreviation of ["Bd", "Boul.", "Blvd"]) {
+    const response = await searchOsmQuery(engine, { q: `211 ${abbreviation} Cartier Ouest, Laval` });
+    assert.equal(response.stats.plannerLane, "osmStreetLocality");
+    assert.equal(response.results[0].name, "Centre Cartier");
+  }
+});
+
+test("OSM suppresses only corroborated node and building duplicates, preserving distinct units and branches", async () => {
+  const row = { name: "Dépanneur Vert", category: "shop", type: "convenience", house_number: "211",
+    street: "Boulevard Cartier Ouest", city: "Laval", postcode: "H7N 1A1", lat: 45.57, lon: -73.74,
+    details: { phone: "12345" } };
+  const civic = { ...row, type: "civic_address", category: "address", name: "211 Boul Cartier" };
+  const rows = [
+    { ...civic, id: "oa/1", street: "Boul. Cartier Ouest", postcode: "H7N1A1" },
+    { ...row, id: "node/1" },
+    { ...row, id: "way/2", street: "Bd Cartier Ouest", lat: 45.57001 },
+    { ...row, id: "way/3", unit: "B" },
+    { ...row, id: "way/4", details: { phone: "9999" } },
+    { ...row, id: "way/5", details: { level: "2" } },
+    { ...row, id: "way/6", postcode: "H7N 2B2" },
+    { ...row, id: "way/7", city: "Montréal" },
+    { ...row, id: "way/8", lat: 45.58 },
+    { ...civic, id: "oa/2", lat: 45.59 },
+    { ...civic, id: "oa/3", house_number: "211A" },
+    { ...civic, id: "oa/4", house_number: "211A", lat: 45.57001 },
+    { ...civic, id: "oa/5", house_number: "211A", unit: "B" },
+    { ...civic, id: "oa/6", street: "中山路 1" },
+    { ...civic, id: "oa/7", street: "南京路 1" }
+  ];
+  const engine = { async search() { return { total: rows.length, results: rows }; } };
+  const response = await searchOsmQuery(engine, { q: "211 Cartier", size: 20 });
+  assert.deepEqual(response.results.map(r => r.id), rows.filter(r => !["oa/1", "way/2", "oa/4"].includes(r.id)).map(r => r.id));
+  assert.equal(response.total, rows.length - 3);
+  assert.equal(response.stats.osmCivicDuplicatesCollapsed, 2);
+  assert.equal(response.stats.osmPlaceDuplicatesCollapsed, 1);
+});
+
+test("OSM ranks exact localities by type and population before a same-named stop", async () => {
+  const q = "Port Azul";
+  const engine = {
+    async authorityLookup() { return { matches: [{ full: true, text: q, count: 4, shards: ["coast"] }] }; },
+    async search() {
+      return { total: 4, results: [
+        { name: q, type: "bus_stop" },
+        { name: q, category: "place", type: "hamlet", population: 300 },
+        { name: q, category: "place", type: "city", population: 60000 },
+        { name: q, category: "place", type: "city", population: 300000 }
+      ] };
+    }
+  };
+  const response = await searchOsmQuery(engine, { q });
+  assert.equal(response.results[0].population, 300000);
+});
+
+test("OSM ranks an exact multilingual alias before a partial place name near an advisory anchor", async () => {
+  const q = "Monte Verde";
+  const engine = {
+    async authorityLookup() { return { matches: [{ full: true, text: q, count: 1 }] }; },
+    async search() {
+      return { total: 2, results: [
+        { name: "Monte Verde Norte", type: "village", lat: 42.61, lon: -8 },
+        { name: "Green Hill", type: "village", lat: 42.65, lon: -8, aliases: [q] }
+      ] };
+    }
+  };
+  const response = await searchOsmQuery(engine, { q, near: { lat: 42.61, lon: -8 } });
+  assert.equal(response.results[0].name, "Green Hill");
+  assert.equal(response.results[0].matchedAlias, q);
+});

@@ -388,7 +388,8 @@ fn with_category(params: Value, safe: bool, category: &CategoryIntent) -> Value 
 
 fn bears_name(result: &Value, q: &str) -> bool {
     let name = name_or_title(result);
-    fold_value(name) == fold(q) || within_one_folded_edit(name, q)
+    let key = fold(q);
+    fold_value(name) == key || exact_alias(result, &key).is_some() || within_one_folded_edit(name, q)
 }
 
 fn with_trace(response: Value, trace: Option<Value>) -> Value {
@@ -535,7 +536,7 @@ async fn anchored_exact_text(
                     &local_text,
                     vec![("total", num(total as f64)), ("size", num(requested_size)), ("approximate", json!(approximate)), ("results", Value::Array(results))],
                 );
-                return Ok(Some(collapse_civic_duplicates(with_stats(
+                return Ok(Some(with_stats(
                     &out,
                     vec![
                         ("plannerLane", json!(if viewport.is_some() { "osmViewportIntentText" } else { "osmNearIntentText" })),
@@ -543,7 +544,7 @@ async fn anchored_exact_text(
                         ("osmIntentCategoryHint", json!(intent.category.type_)),
                         ("osmIntentCoverageShards", strings(&direct_scope)),
                     ],
-                ))));
+                )));
             }
         }
     }
@@ -696,6 +697,8 @@ async fn anchored_exact_text(
         };
         if folded_name == folded_query {
             exact.push(ranked);
+        } else if let Some(alias) = exact_alias(&ranked, &folded_query).map(str::to_owned) {
+            exact.push(set(ranked, vec![("matchedAlias", Value::String(alias))]));
         } else if folded_name.contains(folded_query.as_str())
             || folded_query.split(' ').any(|token| len16(token) >= 4 && folded_name.contains(token))
         {
@@ -720,7 +723,9 @@ async fn anchored_exact_text(
     if intent.is_none() {
         exact.sort_by(|left, right| {
             let locality = |item: &Value| is_locality_type(field(item, "type")) as i32;
-            locality(right).cmp(&locality(left)).then_with(|| by_distance(left, right))
+            locality(right).cmp(&locality(left))
+                .then_with(|| is_truthy(left.get("matchedAlias")).cmp(&is_truthy(right.get("matchedAlias"))))
+                .then_with(|| by_distance(left, right))
         });
     } else {
         exact.sort_by(by_distance);
@@ -759,7 +764,7 @@ async fn anchored_exact_text(
     if let Some(authority) = authority.as_ref().filter(|a| !a.shards.is_empty()) {
         stats.push(("osmIntentAuthorityShards", strings(&authority.shards)));
     }
-    Ok(Some(collapse_civic_duplicates(set_stats(Value::Object(out), stats))))
+    Ok(Some(set_stats(Value::Object(out), stats)))
 }
 
 // ------------------------------------------------------------ search cascade
@@ -816,11 +821,11 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let exact_intent_candidate = intent.order == "locality-category" || split_ws(&intent.locality).len() < 2;
     if map_anchor.is_none() && !intent.has_connector() && exact_intent_candidate {
         if let Some(found) = resolve_global_named_text(ctx, &q, &params, true).await? {
-            return Ok(collapse_civic_duplicates(found));
+            return Ok(found);
         }
     }
     if let Some(found) = resolve_named_category_locality(ctx, &intent, &params).await? {
-        return Ok(collapse_civic_duplicates(found));
+        return Ok(found);
     }
     let anchor_scope = match map_anchor {
         Some(map_anchor) if nullish(field(&params, "shards")) => anchor_coverage_shards(ctx, map_anchor),
@@ -896,7 +901,7 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
                 if !local_scope.is_empty() {
                     stats.push(("osmIntentCoverageShards", strings(&local_scope)));
                 }
-                return Ok(collapse_civic_duplicates(set_stats(Value::Object(out), stats)));
+                return Ok(set_stats(Value::Object(out), stats));
             }
             locality = if !intent.has_connector() {
                 let (whole, split) = resolve_ambiguous_category_locality(ctx, &q, &intent.locality, &params).await?;
@@ -919,7 +924,7 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         if locality_probe_stats.is_some() {
             entries.push(("osmNearFallback", json!(true)));
         }
-        return Ok(collapse_civic_duplicates(set_stats(response, entries)));
+        return Ok(set_stats(response, entries));
     };
 
     let weak_distant = match anchor {
@@ -936,14 +941,14 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         let anchor = anchor.unwrap();
         let probe = ctx.search(set(params.clone(), vec![("geo", near_geo(anchor, NEAR_TEXT_RADIUS_METERS, false))])).await?;
         if total_of(&probe) > 0.0 && results_len(&probe) > 0 {
-            return Ok(collapse_civic_duplicates(with_stats(
+            return Ok(with_stats(
                 &probe,
                 vec![
                     ("plannerLane", json!("osmNearText")),
                     ("osmIntentRadiusMeters", num(NEAR_TEXT_RADIUS_METERS)),
                     ("osmWeakLocalityTextFirst", json!(true)),
                 ],
-            )));
+            ));
         }
         weak_probe = Some(probe);
     }
@@ -1073,7 +1078,7 @@ async fn search_without_intent(
                 stats.push(("osmIntentCategoryFacet", json!(true)));
             }
         }
-        return Ok(collapse_civic_duplicates(set_stats(out, stats)));
+        return Ok(set_stats(out, stats));
     }
     if let Some(found) = resolve_intersection_locality(ctx, q, params, map_anchor).await? {
         return Ok(found);
@@ -1083,7 +1088,7 @@ async fn search_without_intent(
     }
     if map_anchor.is_none() {
         if let Some(found) = resolve_global_named_text(ctx, q, params, false).await? {
-            return Ok(collapse_civic_duplicates(found));
+            return Ok(found);
         }
     }
     let mut local_probe_stats: Option<Value> = None;
@@ -1108,7 +1113,7 @@ async fn search_without_intent(
             if !local_scope.is_empty() {
                 stats.push(("osmIntentCoverageShards", strings(&local_scope)));
             }
-            return Ok(collapse_civic_duplicates(set_stats(local, stats)));
+            return Ok(set_stats(local, stats));
         }
         local_probe_stats = Some(field(&local, "stats").cloned().unwrap_or(Value::Null));
     }
@@ -1127,9 +1132,9 @@ async fn search_without_intent(
             entries.push(("trace", trace));
         }
         entries.push(("osmNearFallback", json!(true)));
-        return Ok(collapse_civic_duplicates(set_stats(global, entries)));
+        return Ok(set_stats(global, entries));
     }
-    Ok(collapse_civic_duplicates(search_nearest_with_budget_fallback(ctx, params.clone()).await?))
+    search_nearest_with_budget_fallback(ctx, params.clone()).await
 }
 
 // ------------------------------------------------------------ constraints
@@ -1149,7 +1154,10 @@ fn constrained_response(response: &Value, constraints: &OsmConstraints, raw: &Va
         evaluated.push(evaluate_and_annotate(&result, constraints, &options)?);
     }
     let candidates = evaluated.len();
-    let results = slice_to(evaluated.into_iter().filter(|(matches, _)| *matches).map(|(_, result)| result).collect(), requested_size);
+    // Apply constraints before selecting between duplicate representations.
+    let matches = evaluated.into_iter().filter(|(matches, _)| *matches).map(|(_, result)| result).collect();
+    let mut distinct = collapse_site_duplicates(with(response, vec![("results", Value::Array(matches))]));
+    let results = slice_to(std::mem::take(distinct["results"].as_array_mut().unwrap()), requested_size);
     let approximate = match field(response, "approximate") {
         Some(value) if truthy_value(value) => value.clone(),
         _ => {
@@ -1158,8 +1166,8 @@ fn constrained_response(response: &Value, constraints: &OsmConstraints, raw: &Va
         }
     };
     let matched = results.len();
-    let out = with(
-        response,
+    let out = set(
+        distinct,
         vec![("total", num(matched as f64)), ("size", num(requested_size)), ("results", Value::Array(results)), ("approximate", approximate)],
     );
     Ok(with_stats(
@@ -1367,7 +1375,7 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
     Some(ExactLocality { place: Locality { doc, search_stats: None }, winner, local })
 }
 
-// Only a unique primary name can recover an unrestricted first-page miss.
+// Recover a unique primary name or a full alias retained on the live document.
 // The winning ordinal belongs to one shard and, for updates, one generation.
 async fn recover_exact_name(ctx: &Ctx<'_>, params: &Value, response: &Value) -> Option<Value> {
     if response["total"].as_f64() != Some(0.0) || response["results"].as_array().is_some_and(|rows| !rows.is_empty())
@@ -1413,9 +1421,16 @@ async fn recover_exact_name(ctx: &Ctx<'_>, params: &Value, response: &Value) -> 
     }
     let mut item = json!({ "doc": candidate["doc"], "docShard": candidate["docShard"], "generation": candidate["generation"] });
     hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
-    let hit = item.get("result")?;
-    if fold_value(field(hit, "name")) != name {
+    let mut hit = item.get("result")?.clone();
+    if !is_truthy(hit.get("name"))
+        || (!hit["index"].is_null() && hit["index"] != candidate["doc"])
+        || (is_truthy(candidate.get("docShard")) && !hit["shard"].is_null() && hit["shard"] != candidate["docShard"])
+        || (!candidate["generation"].is_null() && !hit["generation"].is_null() && hit["generation"] != candidate["generation"])
+    {
         return None;
+    }
+    if fold_value(hit.get("name")) != name {
+        hit["matchedAlias"] = Value::String(exact_alias(&hit, &name)?.to_owned());
     }
     let mut stats = stats_of(response);
     stats.insert("plannerLane".into(), json!("osmExactNameFallback"));
@@ -1441,6 +1456,7 @@ pub async fn search_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let params = with_constraint_filters(params, &parsed.constraints, ctx);
     let response = search_osm_query_base(ctx, &params).await?;
     if !active {
+        let response = collapse_site_duplicates(response);
         return Ok(recover_exact_name(ctx, &params, &response).await.unwrap_or(response));
     }
     constrained_response(&response, &parsed.constraints, raw, requested_size)

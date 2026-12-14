@@ -103,8 +103,9 @@ async function ensureLuxSharded() {
 }
 
 const TESTVILLE_DOCS = [
-  { id: "node/1", name: "Testville", search_name: "Testville", body: "city place", category: "place", type: "city", population: 120000, lat: 45.5, lon: -73.6, geo_lat: 45.5, geo_lon: -73.6 },
-  { id: "node/2", name: "Testville Cinema", search_name: "Testville Cinema", aliases: ["Picture House", "Salle obscure"], body: "cinema amenity", category: "amenity", type: "cinema", lat: 45.51, lon: -73.61, geo_lat: 45.51, geo_lon: -73.61 },
+  { id: "node/1", name: "Testville", search_name: "Testville", aliases: ["Ville Témoin", "試験都市"], body: "city place", category: "place", type: "city", population: 120000, lat: 45.5, lon: -73.6, geo_lat: 45.5, geo_lon: -73.6 },
+  { id: "node/2", name: "Testville Cinema", search_name: "Testville Cinema", aliases: ["Picture House", "Salle obscure"], street: "Forum Avenue", house_number: "7", city: "Testville", body: "cinema amenity", category: "amenity", type: "cinema", lat: 45.51, lon: -73.61, geo_lat: 45.51, geo_lon: -73.61 },
+  { id: "way/16", name: "Testville Cinema", search_name: "Testville Cinema", street: "Forum Ave", house_number: "7", city: "Testville", body: "cinema amenity", category: "amenity", type: "cinema", lat: 45.51001, lon: -73.61, geo_lat: 45.51001, geo_lon: -73.61 },
   { id: "way/3", name: "Test Road", search_name: "Test Road", body: "primary highway", category: "highway", type: "primary", street: "Test Road", city: "Testville", street_authority: "Test Road, Testville", prominence: 0.05, lat: 45.505, lon: -73.605, geo_lat: 45.505, geo_lon: -73.605 },
   { id: "way/4", name: "Second Road", search_name: "Second Road", body: "secondary highway", category: "highway", type: "secondary", street: "Second Road", city: "Testville", street_authority: "Second Road, Testville", prominence: 0.05, lat: 45.5051, lon: -73.6051, geo_lat: 45.5051, geo_lon: -73.6051 },
   { id: "node/5", name: "Tim Hortons", search_name: "Tim Hortons", body: "fast food amenity coffee", category: "amenity", type: "fast_food", details: { opening_hours: "24/7", wheelchair: "yes", payment_contactless: "yes" }, lat: 45.502, lon: -73.6, geo_lat: 45.502, geo_lon: -73.6 },
@@ -539,6 +540,7 @@ function smallCases(kind) {
   const near = { lat: 45.5, lon: -73.57 };
   const queries = kind === "testville"
     ? ["Testville", "cinema Testville", "Testville cinema", "Test Road & Second Road Testville", "Test Road and Second Road, Testville",
+      "cinema in Ville Témoin", "cinema in 試験都市", "7 Forum Ave Ville Témoin", "12 Test Rd Testville",
       "Test Road Testville", "12 Test Road Testville", "12 Test Road, Testville", "H2X 1Y4", "pharmacy H2X 1Y4", "Tim Hortons",
       "Tim Horton", "Picture House", "garage brunet", "Bar Harbor", "bar harbor", "pharmacie", "cafe", "café open now",
       "Testville Cinema", "Pharmacie Centrale", "Second Road / Test Road Testville", "Brunet", "cinema near me", "restaurants nearby"]

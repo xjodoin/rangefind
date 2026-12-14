@@ -12,6 +12,7 @@ import {
   evaluateOsmConstraints,
   parseOsmConstraints
 } from "./constraints.js";
+import { normalizeAddressKey } from "../../address.js";
 import { suggestionHydrationContext } from "../../runtime.js";
 export { decodePolyline } from "../../geo_route.js";
 
@@ -26,7 +27,8 @@ const LOCALITY_TYPES = new Set(["city", "town", "municipality", "village", "haml
 const STREET_DESIGNATORS = new Set([
   "allee", "avenue", "boulevard", "chemin", "cote", "cour", "impasse",
   "montee", "parkway", "place", "rang", "route", "rue", "terrasse",
-  "court", "drive", "highway", "lane", "road", "street"
+  "court", "drive", "highway", "lane", "road", "street",
+  "bd", "boul", "blvd", "ave", "rd", "hwy", "pkwy"
 ]);
 const COORDINATE_NUMBER = "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
 const DECIMAL_COORDINATES = new RegExp(
@@ -448,6 +450,20 @@ function nearAnchor(params) {
   return Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : null;
 }
 
+// Compare complete alias strings only. A bag of alias tokens, the city
+// stamped on an address or a partial autocomplete key cannot prove identity.
+function exactAlias(result, key) {
+  return key && Array.isArray(result.aliases)
+    ? result.aliases.find(value => typeof value === "string" && fold(value) === key)
+    : undefined;
+}
+
+function bearsName(result, q) {
+  const name = result.name || result.title;
+  const key = fold(q);
+  return fold(name) === key || Boolean(exactAlias(result, key)) || withinOneFoldedEdit(name, q);
+}
+
 function withinOneFoldedEdit(leftValue, rightValue) {
   const left = fold(leftValue);
   const right = fold(rightValue);
@@ -771,10 +787,9 @@ async function resolveGlobalNamedText(engine, surface, params, { exactOnly = fal
       shards: wholeAuthority.shards,
       size: Math.min(64, Math.max(24, requestedSize * 2))
     });
-    const exactResults = (response.results || []).filter(
-      result => fold(result.name || result.title) === fold(surface)
-    );
-    const exactLocality = exactResults.find(result => LOCALITY_TYPES.has(result.type));
+    const key = fold(surface);
+    const exactResults = (response.results || []).filter(result => fold(result.name || result.title) === key);
+    const exactLocality = exactResults.filter(result => LOCALITY_TYPES.has(result.type)).sort(compareLocalities)[0];
     if (exactLocality) {
       return {
         ...localityExactResponse(exactLocality, params, surface),
@@ -930,7 +945,7 @@ function viewportAnchor(box) {
 }
 
 function exactGeoResponse(response, authority, scope, radiusMeters, lane) {
-  return collapseCivicDuplicates({
+  return {
     ...response,
     stats: {
       ...(response.stats || {}),
@@ -939,7 +954,7 @@ function exactGeoResponse(response, authority, scope, radiusMeters, lane) {
       ...(scope.length ? { osmIntentCoverageShards: scope } : {}),
       ...(authority?.shards?.length ? { osmIntentAuthorityShards: authority.shards } : {})
     }
-  });
+  };
 }
 
 async function anchoredExactText(engine, q, params, anchor, {
@@ -977,10 +992,7 @@ async function anchoredExactText(engine, q, params, anchor, {
           sort: "distance"
         }
       });
-      const canonical = (direct.results || []).filter(result => {
-        const name = result.name || result.title;
-        return fold(name) === fold(q) || withinOneFoldedEdit(name, q);
-      });
+      const canonical = (direct.results || []).filter(result => bearsName(result, q));
       if (canonical.length) {
         const response = canonical.length === direct.results.length ? direct : {
           ...direct,
@@ -1088,7 +1100,7 @@ async function anchoredExactText(engine, q, params, anchor, {
     ));
     if (candidateRows.length) {
       const results = candidateRows.slice(0, requestedSize).map(row => row.result);
-      return collapseCivicDuplicates({
+      return {
         ...localText,
         total: candidateRows.length,
         size: requestedSize,
@@ -1101,7 +1113,7 @@ async function anchoredExactText(engine, q, params, anchor, {
           osmIntentCategoryHint: intent.category.type,
           osmIntentCoverageShards: directScope
         }
-      });
+      };
     }
   }
 
@@ -1159,10 +1171,7 @@ async function anchoredExactText(engine, q, params, anchor, {
       // are not an answer, and a page with no bearer at all means the name
       // belongs to the locality resolvers further down the cascade.
       if (!intent) {
-        const bearers = (response.results || []).filter(result => {
-          const name = result.name || result.title;
-          return fold(name) === fold(q) || withinOneFoldedEdit(name, q);
-        });
+        const bearers = (response.results || []).filter(result => bearsName(result, q));
         if (!bearers.length) return null;
         if (bearers.length !== response.results.length) {
           return exactGeoResponse({
@@ -1253,6 +1262,7 @@ async function anchoredExactText(engine, q, params, anchor, {
   const exact = [];
   const fuzzy = [];
   const other = [];
+  const foldedQuery = fold(corrected || q);
   for (const result of response.results || []) {
     const name = result.name || result.title;
     const distanceMeters = Number.isFinite(result.lat) && Number.isFinite(result.lon)
@@ -1261,8 +1271,9 @@ async function anchoredExactText(engine, q, params, anchor, {
     if (scopedText && (!Number.isFinite(distanceMeters) || distanceMeters > NEAR_TEXT_RADIUS_METERS)) continue;
     const ranked = Number.isFinite(distanceMeters) ? { ...result, distanceMeters } : result;
     const foldedName = fold(name);
-    const foldedQuery = fold(corrected || q);
+    const alias = foldedName === foldedQuery ? null : exactAlias(result, foldedQuery);
     if (foldedName === foldedQuery) exact.push(ranked);
+    else if (alias) exact.push({ ...ranked, matchedAlias: alias });
     else if (foldedName.includes(foldedQuery) || foldedQuery.split(" ").some(token => (
       token.length >= 4 && foldedName.includes(token)
     ))) fuzzy.push(ranked);
@@ -1303,6 +1314,7 @@ async function anchoredExactText(engine, q, params, anchor, {
   exact.sort(!intent
     ? (left, right) => (
       Number(LOCALITY_TYPES.has(right.type)) - Number(LOCALITY_TYPES.has(left.type))
+      || Number(Boolean(left.matchedAlias)) - Number(Boolean(right.matchedAlias))
       || byDistance(left, right)
     )
     : byDistance);
@@ -1311,7 +1323,7 @@ async function anchoredExactText(engine, q, params, anchor, {
   const localCandidates = [...exact, ...fuzzy, ...other];
   const localResults = localCandidates.slice(0, requestedSize);
   if (!localResults.length) return null;
-  return collapseCivicDuplicates({
+  return {
     ...response,
     total: scopedText ? localCandidates.length : response.total,
     size: requestedSize,
@@ -1328,7 +1340,7 @@ async function anchoredExactText(engine, q, params, anchor, {
       ...(scope.length ? { osmIntentCoverageShards: scope } : {}),
       ...(authority?.shards?.length ? { osmIntentAuthorityShards: authority.shards } : {})
     }
-  });
+  };
 }
 
 // Callers pass `near` as advisory context for the OSM cascade; the engine
@@ -1405,6 +1417,11 @@ function typePriority(type) {
 // place name. Keep explicit category and connector queries on their own path.
 function allowsExactLocality(intent) {
   return !intent || (!intent.connector && intent.category.correctedFrom);
+}
+
+function compareLocalities(left, right) {
+  return typePriority(right.type) - typePriority(left.type)
+    || Number(right.population || 0) - Number(left.population || 0);
 }
 
 function possibleLocalityQuery(value, lexicon) {
@@ -1779,29 +1796,77 @@ export async function suggestOsmQuery(engine, rawParams = {}) {
   return structured;
 }
 
-function collapseCivicDuplicates(response) {
+// Keep token order and non-Latin letters. The address authority's sorted
+// ASCII key is useful for recall but unsafe for proving two streets equal.
+function streetIdentity(value) {
+  const text = fold(value);
+  return /^[a-z0-9 ]+$/u.test(text) ? normalizeAddressKey(text) : text;
+}
+
+function collapseSiteDuplicates(response) {
   const results = response.results || [];
-  const named = results.filter(result => result.type !== "civic_address");
-  if (!named.length || !results.some(result => result.type === "civic_address")) return response;
-  const duplicate = civic => named.some(result => {
-    if (!civic.house_number || !civic.street || !result.house_number || !result.street) return false;
-    if (fold(`${civic.house_number} ${civic.street}`) !== fold(`${result.house_number} ${result.street}`)) return false;
-    const samePostcode = civic.postcode && result.postcode
-      && fold(civic.postcode) === fold(result.postcode);
-    const nearby = Number.isFinite(civic.lat) && Number.isFinite(civic.lon)
-      && Number.isFinite(result.lat) && Number.isFinite(result.lon)
-      && Math.abs(civic.lat - result.lat) <= 0.001
-      && Math.abs(civic.lon - result.lon) <= 0.0015;
-    return samePostcode || nearby;
-  });
-  const collapsed = results.filter(result => result.type !== "civic_address" || !duplicate(result));
-  const removed = results.length - collapsed.length;
-  if (!removed) return response;
+  if (results.length < 2) return response;
+  const groups = new Map();
+  const dropped = new Set();
+  let places = 0;
+  for (const [index, row] of results.entries()) {
+    if (!row.house_number || !row.street || !Number.isFinite(row.lat) || !Number.isFinite(row.lon)) continue;
+    const street = streetIdentity(row.street);
+    if (!street || !String(row.house_number).trim()) continue;
+    // Units and levels must match even if present on only one row.
+    const key = JSON.stringify([String(row.house_number).trim().toLowerCase(), street,
+      String(row.unit ?? "").trim().toLowerCase(), String(row.details?.level ?? "")]);
+    const group = groups.get(key) || [];
+    let skip = false;
+    for (const prior of group) {
+      if (dropped.has(prior)) continue;
+      const other = results[prior];
+      const civic = row.type === "civic_address";
+      const previousCivic = other.type === "civic_address";
+      const namedPair = !civic && !previousCivic;
+      if (namedPair) {
+        // A shop represented by both an OSM node and its building. A
+        // shared brand alone cannot distinguish branches or stacked shops.
+        if (!["amenity", "shop", "tourism", "office", "leisure", "craft"].includes(row.category)
+          || row.category !== other.category || !row.type || row.type !== other.type
+          || !fold(row.name) || fold(row.name) !== fold(other.name)
+          || !(/^node\/\d+$/u.test(row.id) && /^way\/\d+$/u.test(other.id)
+            || /^node\/\d+$/u.test(other.id) && /^way\/\d+$/u.test(row.id))
+          || ["phone", "website", "email"].some(k => row.details?.[k] && other.details?.[k]
+            && row.details[k] !== other.details[k])) continue;
+      }
+      if (["city", "state", "country"].some(k => row[k] && other[k] && fold(row[k]) !== fold(other[k]))) continue;
+      const postal = fold(row.postcode).replaceAll(" ", "");
+      const priorPostal = fold(other.postcode).replaceAll(" ", "");
+      if (postal && priorPostal && postal !== priorPostal) continue;
+      const samePostal = postal && postal === priorPostal;
+      if (namedPair && !samePostal && !(row.city && other.city)) continue;
+      const limit = namedPair ? 10 : civic && previousCivic ? 15 : samePostal ? 75 : 25;
+      if (!(haversineMeters(row.lat, row.lon, other.lat, other.lon) <= limit)) continue;
+      if (previousCivic && !civic) {
+        dropped.add(prior);
+      } else {
+        if (namedPair) places++;
+        skip = true;
+        break;
+      }
+    }
+    if (skip) dropped.add(index);
+    else group.push(index);
+    groups.set(key, group);
+  }
+  if (!dropped.size) return response;
+  const collapsed = results.filter((_, i) => !dropped.has(i));
+  const removed = dropped.size;
   return {
     ...response,
     total: Math.max(collapsed.length, Number(response.total || results.length) - removed),
     results: collapsed,
-    stats: { ...(response.stats || {}), osmCivicDuplicatesCollapsed: removed }
+    stats: {
+      ...(response.stats || {}),
+      ...(removed > places ? { osmCivicDuplicatesCollapsed: removed - places } : {}),
+      ...(places ? { osmPlaceDuplicatesCollapsed: places } : {})
+    }
   };
 }
 
@@ -1886,11 +1951,27 @@ async function resolveLocality(engine, surface, params = {}, options = {}) {
       }
       return LOCALITY_TYPES.has(result.type) && fold(result.name || result.title) === normalizedLocality;
     });
-    matches.sort((left, right) => (
-      typePriority(right.type) - typePriority(left.type)
-      || Number(right.population || 0) - Number(left.population || 0)
-    ));
-    return matches[0] || null;
+    if (matches.length || postalIntent) return matches.sort(compareLocalities)[0] || null;
+
+    // OSM payloads usually omit aliases. On a single immutable index the
+    // unique, full authority key identifies a document in this very page.
+    // A root ordinal cannot prove a shard or generation still owns that row.
+    const owner = exactAuthorityMatches.length === 1 ? exactAuthorityMatches[0] : null;
+    const compact = owner?.full && owner.count === 1 && Number.isInteger(owner.doc) && owner.doc >= 0
+      && !owner.docShard && owner.generation == null && !owner.shards?.length
+      && !engine.manifest?.shards && !engine.manifest?.generations
+      && engine.manifest?.meta?.source === "OpenStreetMap";
+    let match = null;
+    for (const result of results || []) {
+      if (!LOCALITY_TYPES.has(result.type) || result.category !== "place" || !result.name
+        || !Number.isFinite(result.lat) || !Number.isFinite(result.lon)) continue;
+      const alias = Array.isArray(result.aliases) ? exactAlias(result, normalizedLocality)
+        : compact && result.index === owner.doc ? owner.text : null;
+      if (!alias) continue;
+      if (match) return null;
+      match = { ...result, matchedAlias: alias };
+    }
+    return match;
   };
   // Sharded roots with a suggest-routing artifact resolve the name's home
   // shard(s) from the root authority lexicon in a couple of small reads. The
@@ -2273,7 +2354,7 @@ async function resolveStreetLocality(engine, surface, params) {
     if (!coreTokens.length) continue;
     const localitySurface = tokens.slice(split).join(" ");
     const streetSurface = streetTokens.join(" ");
-    const streetKey = fold(streetSurface);
+    const streetKey = streetIdentity(streetSurface);
     const civicLookup = hasHouseNumber(streetSurface);
     const distinctiveStreetToken = coreTokens
       .flatMap(token => String(token).split(/[^\p{L}\p{N}]+/u))
@@ -2291,13 +2372,13 @@ async function resolveStreetLocality(engine, surface, params) {
       ...(shards?.length ? { shards } : {})
     });
     const exactStreetResult = result => (
-      fold(result.name || result.title) === streetKey
+      streetIdentity(result.name || result.title) === streetKey
       || (
         result.house_number != null
         && result.street
-        && fold(`${result.house_number} ${result.street}`) === streetKey
+        && streetIdentity(`${result.house_number} ${result.street}`) === streetKey
       )
-      || (result.street && fold(result.street) === streetKey)
+      || (result.street && streetIdentity(result.street) === streetKey)
     );
 
     let locality = null;
@@ -2381,7 +2462,7 @@ async function resolveStreetLocality(engine, surface, params) {
       Number.isFinite(result.lat)
       && Number.isFinite(result.lon)
       && nearLocality(result)
-      && fold(result.name || result.title) === streetKey
+      && streetIdentity(result.name || result.title) === streetKey
     ));
     // Civic addresses are usually named after the occupant ("Tower Centre"),
     // not the address, so a name match misses them. Their structured
@@ -2394,7 +2475,7 @@ async function resolveStreetLocality(engine, surface, params) {
       && nearLocality(result)
       && result.house_number != null
       && result.street
-      && fold(`${result.house_number} ${result.street}`) === streetKey
+      && streetIdentity(`${result.house_number} ${result.street}`) === streetKey
     ));
     // Streets themselves often rank below the wall of civic addresses that
     // sit on them. A civic address whose street FIELD matches confirms the
@@ -2405,7 +2486,7 @@ async function resolveStreetLocality(engine, surface, params) {
       && Number.isFinite(result.lon)
       && nearLocality(result)
       && result.street
-      && fold(result.street) === streetKey
+      && streetIdentity(result.street) === streetKey
     ));
     if (civic) {
       const civicCity = civic.city || locality.name || localitySurface;
@@ -2701,7 +2782,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
           }
         } : {})
       });
-      return collapseCivicDuplicates({
+      return {
         ...response,
         ...(params.geo ? { resolvedQuery: nearbyCategory.label } : {}),
         stats: {
@@ -2712,14 +2793,14 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
             ...(categoryFacetSafe ? { osmIntentCategoryFacet: true } : {})
           } : {})
         }
-      });
+      };
     }
     const intersection = await resolveIntersectionLocality(engine, q, params, mapAnchor);
     if (intersection) return intersection;
     const street = await resolveStreetLocality(engine, q, params);
     if (street) return street;
     const namedText = !mapAnchor ? await resolveGlobalNamedText(engine, q, params) : null;
-    if (namedText) return collapseCivicDuplicates(namedText);
+    if (namedText) return namedText;
     // Local-first text: scoped to the anchor's radius, geo routing opens the
     // one or two shards whose coverage contains the caller instead of every
     // shard holding the terms, and proximity boosts break BM25 ties toward
@@ -2747,11 +2828,8 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
         // read (already cached by the exact lane above) arbitrates: a
         // proven locality answers as the place, an authority miss keeps
         // this local page exactly as before.
-        const bearsName = local.results.some(result => {
-          const name = result.name || result.title;
-          return fold(name) === fold(q) || withinOneFoldedEdit(name, q);
-        });
-        if (!bearsName && possibleLocalityQuery(q, lexicon)) {
+        const hasName = local.results.some(result => bearsName(result, q));
+        if (!hasName && possibleLocalityQuery(q, lexicon)) {
           const locality = await resolveLocality(engine, q, params, { authorityMissIsFinal: true });
           if (locality) {
             const response = localityExactResponse(locality, params, q);
@@ -2765,7 +2843,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
             };
           }
         }
-        return collapseCivicDuplicates({
+        return {
           ...local,
           stats: {
             ...(local.stats || {}),
@@ -2773,7 +2851,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
             osmIntentRadiusMeters: NEAR_TEXT_RADIUS_METERS,
             ...(localScope.length ? { osmIntentCoverageShards: localScope } : {})
           }
-        });
+        };
       }
       localProbeStats = local.stats;
     }
@@ -2794,25 +2872,25 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
     if (anchor && q) {
       const global = await engine.search(params);
       const trace = mergeRuntimeTraces(localProbeStats?.trace, global.stats?.trace);
-      return collapseCivicDuplicates({
+      return {
         ...global,
         stats: {
           ...(global.stats || {}),
           ...(trace ? { trace } : {}),
           osmNearFallback: true
         }
-      });
+      };
     }
-    return collapseCivicDuplicates(await searchNearestWithBudgetFallback(engine, params));
+    return searchNearestWithBudgetFallback(engine, params);
   }
   const exactIntentCandidate = intent.order === "locality-category"
     || String(intent.locality || "").trim().split(/\s+/u).filter(Boolean).length < 2;
   const exactIntentText = !mapAnchor && !intent.connector && exactIntentCandidate
     ? await resolveGlobalNamedText(engine, q, params, { exactOnly: true })
     : null;
-  if (exactIntentText) return collapseCivicDuplicates(exactIntentText);
+  if (exactIntentText) return exactIntentText;
   const namedCategoryLocality = await resolveNamedCategoryLocality(engine, intent, params);
-  if (namedCategoryLocality) return collapseCivicDuplicates(namedCategoryLocality);
+  if (namedCategoryLocality) return namedCategoryLocality;
   // "Bar Harbor", "Park City", "Miami Beach", "Market Harborough": place
   // names that open or close with a category word. Before splitting a
   // connectorless query, the whole surface gets one shot at resolving as a
@@ -2880,7 +2958,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
         })
       : local.results || [];
     if (localResults.length) {
-      return collapseCivicDuplicates({
+      return {
         ...local,
         total: distinctiveIntentToken ? localResults.length : local.total,
         size: Number(params.size || 10),
@@ -2896,7 +2974,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
           } : {}),
           ...(localScope.length ? { osmIntentCoverageShards: localScope } : {})
         }
-      });
+      };
     }
     // The map is context, not a restriction. If the bounded local probe
     // misses, resolve the named place globally so an explicit query such as
@@ -2917,14 +2995,14 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
   if (!locality) {
     const response = await searchNearestWithBudgetFallback(engine, params);
     const trace = mergeRuntimeTraces(localityProbeStats?.trace, response.stats?.trace);
-    return collapseCivicDuplicates({
+    return {
       ...response,
       stats: {
         ...(response.stats || {}),
         ...(trace ? { trace } : {}),
         ...(localityProbeStats ? { osmNearFallback: true } : {})
       }
-    });
+    };
   }
 
   // A category word plus a proper name often false-parses as category +
@@ -2949,7 +3027,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
       }
     });
     if (weakLocalProbe.total > 0 && weakLocalProbe.results.length) {
-      return collapseCivicDuplicates({
+      return {
         ...weakLocalProbe,
         stats: {
           ...(weakLocalProbe.stats || {}),
@@ -2957,7 +3035,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
           osmIntentRadiusMeters: NEAR_TEXT_RADIUS_METERS,
           osmWeakLocalityTextFirst: true
         }
-      });
+      };
     }
   }
 
@@ -3052,15 +3130,18 @@ function constrainedResponse(response, constraints, rawParams, requestedSize) {
     const evaluation = evaluateOsmConstraints(result, constraints, constraintOptions(rawParams));
     return { result: annotateConstraintResult(result, evaluation), evaluation };
   });
-  const results = evaluated.filter(item => item.evaluation.matches).map(item => item.result).slice(0, requestedSize);
+  // Evaluate constraints before choosing between duplicate representations.
+  const matches = evaluated.filter(item => item.evaluation.matches).map(item => item.result);
+  const distinct = collapseSiteDuplicates({ ...response, results: matches });
+  const results = distinct.results.slice(0, requestedSize);
   return {
-    ...response,
+    ...distinct,
     total: results.length,
     size: requestedSize,
     results,
     approximate: response.approximate || evaluated.length >= Number(response.size || evaluated.length),
     stats: {
-      ...(response.stats || {}),
+      ...(distinct.stats || {}),
       osmConstraints: constraints,
       osmConstraintCandidates: evaluated.length,
       osmConstraintMatches: results.length
@@ -3137,8 +3218,8 @@ export async function searchAlongRouteOsm(engine, rawParams = {}) {
 }
 
 // Multi-language tokenization can miss a complete place name that the
-// autocomplete lexicon retained. Only recover a unique, verified primary
-// name. A prefix, alias or stale ordinal is not evidence of a match.
+// autocomplete lexicon retained. Require a unique primary name or a full
+// alias explicitly present on the live document. Reject stale ordinals.
 async function recoverExactName(engine, params, response) {
   if (response.total !== 0 || response.results?.length || Number(params.page ?? 1) !== 1
     || params.geo || params.near || params.filters || params.facets || params.shards != null
@@ -3168,10 +3249,16 @@ async function recoverExactName(engine, params, response) {
     const { doc, docShard, generation } = candidate;
     const item = { doc, docShard, generation };
     await hydrateOsmSuggestions(engine, [item]);
-    if (!item.result || fold(item.result.name) !== name) return response;
+    const hit = item.result;
+    if (!hit?.name || (hit.index != null && hit.index !== doc)
+      || (docShard && hit.shard != null && hit.shard !== docShard)
+      || (generation != null && hit.generation != null && hit.generation !== generation)) return response;
+    const primary = fold(hit.name) === name;
+    const alias = primary ? null : exactAlias(hit, name);
+    if (!primary && !alias) return response;
     return {
       total: 1, page: 1, size: params.size, approximate: true,
-      results: [item.result], resolvedQuery: item.result.name,
+      results: [alias ? { ...hit, matchedAlias: alias } : hit], resolvedQuery: hit.name,
       stats: { ...response.stats, plannerLane: "osmExactNameFallback", exact: false, topKProven: false, totalExact: false }
     };
   } catch {
@@ -3193,6 +3280,6 @@ export async function searchOsmQuery(engine, rawParams = {}) {
   };
   params = withConstraintFilters(params, parsed.constraints, engine);
   const response = await searchOsmQueryBase(engine, params);
-  if (!constraintsActive) return recoverExactName(engine, params, response);
+  if (!constraintsActive) return recoverExactName(engine, params, collapseSiteDuplicates(response));
   return constrainedResponse(response, parsed.constraints, rawParams, requestedSize);
 }

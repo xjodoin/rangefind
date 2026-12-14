@@ -2399,11 +2399,17 @@ async function writeIdMap(out, config, total, docSpool) {
 }
 
 async function* readIdMapEntries(path) {
+  // Native grouped shards can omit the dense local ID. Count records, not
+  // physical lines, and continue accepting legacy [externalId, localId] pairs.
+  let ordinal = 0;
   const source = createReadStream(path).pipe(createGunzip());
   const lines = createInterface({ input: source, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
-      if (line) yield JSON.parse(line);
+      if (!line) continue;
+      const entry = JSON.parse(line);
+      yield typeof entry === "string" ? [entry, ordinal] : entry;
+      ordinal += 1;
     }
   } finally {
     lines.close();

@@ -406,3 +406,44 @@ test("Sharded OSM build embeds the category lexicon and keeps categories local",
     await rm(root, { recursive: true, force: true });
   }
 });
+
+for (const docPageSize of [16, 32]) {
+  test(`OSM page-only map resolves multilingual localities and distinct venues (${docPageSize} rows/page)`, async t => {
+    const root = await mkdtemp(join(tmpdir(), "rangefind-map-alias-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const input = join(root, "places.jsonl");
+    const venue = { name: "Filmmuseum", category: "amenity", type: "cinema", house_number: "11", city: "München",
+      lat: 48.141, lon: 11.581, street: "Test Avenue" };
+    const docs = [
+      { id: "node/1", name: "München", aliases: ["Munich", "Monaco di Baviera"], category: "place",
+        type: "city", population: 1500000, lat: 48.14, lon: 11.58 },
+      { ...venue, id: "node/2" },
+      { ...venue, id: "way/3", street: "Test Ave.", lat: 48.14101 },
+      ...Array.from({ length: 32 }, (_, i) => ({
+        id: `node/${i + 4}`, name: `Testpark ${i}`, category: "leisure", type: "park", lat: 48.12, lon: 11.58
+      })),
+      { ...venue, id: "node/36", lat: 48.16, street: "Other Avenue" }
+    ].map(doc => ({ ...doc, geo_lat: doc.lat, geo_lon: doc.lon, search_name: doc.name, body: doc.type }));
+    await writeFile(input, docs.map(JSON.stringify).join("\n"));
+    const { config } = await buildOsmIndex({ root, input, workerCount: 1, buildProgressLogMs: 0, config: { docPageSize } });
+    const source = join(root, config.output);
+    const manifest = JSON.parse(await readFile(join(source, "manifest.min.json")));
+    assert.equal(manifest.docs.pages.page_size, docPageSize);
+    delete manifest.docs.pointers;
+    for (const dir of ["packs", "pointers"]) await rm(join(source, "docs", dir), { recursive: true });
+    const engine = await createNodeSearch({ source, manifest, textDocPageHydration: false });
+    t.after(() => engine.close());
+    for (const alias of ["Munich", "Monaco di Baviera"]) {
+      const response = await searchOsmQuery(engine, { q: `cinema in ${alias}` });
+      assert.equal(response.stats.osmIntentLocality, "München");
+      assert.equal(response.stats.osmPlaceDuplicatesCollapsed, 1);
+      assert.deepEqual(response.results.map(r => r.id), ["node/2", "node/36"]);
+      assert.ok(response.results[0].distanceMeters < response.results[1].distanceMeters);
+    }
+    const address = await searchOsmQuery(engine, { q: "11 Test Ave Munich" });
+    assert.equal(address.stats.plannerLane, "osmStreetLocality");
+    assert.equal(address.results[0].id, "node/2");
+    const last = await engine.hydrateRows([[35, 0]], { preferDocPages: false });
+    assert.equal(last[0].id, "node/36");
+  });
+}

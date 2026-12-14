@@ -122,6 +122,18 @@ fn shards_param(params: &Value) -> Option<&Value> {
     field(params, "shards").filter(|value| !value.is_null())
 }
 
+fn compare_localities(left: &Value, right: &Value) -> std::cmp::Ordering {
+    let delta = type_priority(field(right, "type")) - type_priority(field(left, "type"));
+    if delta != 0.0 {
+        return delta.partial_cmp(&0.0).unwrap();
+    }
+    let delta = number_or(field(right, "population"), 0.0) - number_or(field(left, "population"), 0.0);
+    if delta != 0.0 && !delta.is_nan() {
+        return delta.partial_cmp(&0.0).unwrap();
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// `resolveLocality(engine, surface, params, options)`.
 pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, options: LocalityOptions) -> Result<Option<Locality>> {
     let normalized = fold(surface);
@@ -194,18 +206,37 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                 is_locality_type(field(result, "type")) && fold_value(name_or_title(result)) == normalized
             })
             .collect();
-        matches.sort_by(|left, right| {
-            let delta = type_priority(field(right, "type")) - type_priority(field(left, "type"));
-            if delta != 0.0 {
-                return delta.partial_cmp(&0.0).unwrap();
-            }
-            let delta = number_or(field(right, "population"), 0.0) - number_or(field(left, "population"), 0.0);
-            if delta != 0.0 && !delta.is_nan() {
-                return delta.partial_cmp(&0.0).unwrap();
-            }
-            std::cmp::Ordering::Equal
+        if !matches.is_empty() || postal_intent {
+            matches.sort_by(|a,b| compare_localities(a,b));
+            return matches.first().map(|value| (*value).clone());
+        }
+        // Only a single immutable index can prove an alias via its own
+        // unique live ordinal when the compact payload omits aliases.
+        let owner = exact_matches.first().filter(|entry| {
+            exact_matches.len() == 1 && is_truthy(entry.get("full")) && entry["count"].as_f64() == Some(1.0)
+                && entry["doc"].as_f64().is_some_and(|doc| doc.fract() == 0.0 && doc >= 0.0)
+                && !is_truthy(entry.get("docShard")) && entry["generation"].is_null() && !is_truthy(entry["shards"].get(0))
+                && !is_truthy(ctx.manifest.get("shards")) && !is_truthy(ctx.manifest.get("generations"))
+                && ctx.manifest["meta"]["source"] == "OpenStreetMap"
         });
-        matches.first().map(|value| (*value).clone())
+        let mut matched = None;
+        for result in results {
+            if !is_locality_type(result.get("type")) || result["category"] != "place" || !is_truthy(result.get("name"))
+                || lat_lon_of(result).is_none() {
+                continue;
+            }
+            let alias = if result["aliases"].is_array() {
+                exact_alias(result, &normalized)
+            } else {
+                owner.filter(|entry| result["index"].as_f64() == entry["doc"].as_f64()).and_then(|entry| entry["text"].as_str())
+            };
+            let Some(alias) = alias else {continue};
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(with(result, vec![("matchedAlias", json!(alias))]));
+        }
+        matched
     };
 
     let mut authority_shards: Option<Vec<Value>> = None;
@@ -511,7 +542,7 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
         let response = ctx.search(request).await?;
         let exact_results: Vec<Value> =
             results_of(&response).into_iter().filter(|result| fold_value(name_or_title(result)) == folded_surface).collect();
-        if let Some(exact_locality) = exact_results.iter().find(|result| is_locality_type(field(result, "type"))) {
+        if let Some(exact_locality) = exact_results.iter().filter(|result| is_locality_type(field(result, "type"))).min_by(|a,b| compare_localities(a,b)) {
             let locality = Locality { doc: spread(exact_locality), search_stats: None };
             let base = locality_exact_response(&locality, params, surface);
             let mut stats = stats_of(&response);
@@ -910,7 +941,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         }
         let locality_surface = tokens[split..].join(" ");
         let street_surface = street_tokens.join(" ");
-        let street_key = fold(&street_surface);
+        let street_key = street_identity(&street_surface);
         let civic_lookup = has_house_number(&street_surface);
         let distinctive = core_tokens.iter().flat_map(|token| split_non_alnum(token)).filter(|token| !token.is_empty()).last().map(str::to_string);
         let street_lookup_query = if civic_lookup {
@@ -936,11 +967,11 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             ctx.search(request)
         };
         let exact_street_result = |result: &Value| {
-            fold_value(name_or_title(result)) == street_key
+            street_identity(&js_string_or_empty(name_or_title(result))) == street_key
                 || (!nullish(field(result, "house_number"))
                     && is_truthy(field(result, "street"))
                     && civic_key(result) == street_key)
-                || (is_truthy(field(result, "street")) && fold_value(field(result, "street")) == street_key)
+                || (is_truthy(field(result, "street")) && street_identity(&js_string_or_empty(result.get("street"))) == street_key)
         };
         let mut locality: Option<Locality> = None;
         let mut response: Option<Value> = None;
@@ -996,7 +1027,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         };
         let results = results_of(&response);
         let located = |result: &&Value| lat_lon_of(result).map(|(lat, lon)| near_locality(result, lat, lon)).unwrap_or(false);
-        let street = results.iter().find(|result| located(result) && fold_value(name_or_title(result)) == street_key);
+        let street = results.iter().find(|result| located(result) && street_identity(&js_string_or_empty(name_or_title(result))) == street_key);
         let civic = if street.is_some() {
             None
         } else {
@@ -1007,7 +1038,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         let street_anchor = if street.is_some() || civic.is_some() {
             None
         } else {
-            results.iter().find(|result| located(result) && is_truthy(field(result, "street")) && fold_value(field(result, "street")) == street_key)
+            results.iter().find(|result| located(result) && is_truthy(field(result, "street")) && street_identity(&js_string_or_empty(result.get("street"))) == street_key)
         };
         let locality_label = value_or(locality.get("name"), &locality_surface);
         let locality_type = value_or(locality.get("type"), "");
@@ -1084,5 +1115,5 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
 
 /// `fold(`${result.house_number} ${result.street}`)`.
 fn civic_key(result: &Value) -> String {
-    fold(&format!("{} {}", js_string(field(result, "house_number")), js_string(field(result, "street"))))
+    street_identity(&format!("{} {}", js_string(field(result, "house_number")), js_string(field(result, "street"))))
 }

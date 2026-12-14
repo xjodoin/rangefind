@@ -16,6 +16,7 @@ pub const LOCALITY_TYPES: &[&str] = &["city", "town", "municipality", "village",
 pub const STREET_DESIGNATORS: &[&str] = &[
     "allee", "avenue", "boulevard", "chemin", "cote", "cour", "impasse", "montee", "parkway", "place", "rang", "route", "rue", "terrasse",
     "court", "drive", "highway", "lane", "road", "street",
+    "bd", "boul", "blvd", "ave", "rd", "hwy", "pkwy",
 ];
 pub const DEFAULT_REVERSE_GEOCODE_RADIUS_METERS: f64 = 5000.0;
 pub const DEFAULT_REVERSE_LOCALITY_RADIUS_METERS: f64 = 30000.0;
@@ -676,48 +677,127 @@ pub fn trace_of(response: &Value) -> Option<&Value> {
     field(response, "stats").and_then(|stats| field(stats, "trace"))
 }
 
-/// `collapseCivicDuplicates(response)`.
-pub fn collapse_civic_duplicates(response: Value) -> Value {
-    let civic_type = |result: &Value| field(result, "type") == Some(&Value::String("civic_address".into()));
-    match field(&response, "results").and_then(Value::as_array) {
-        Some(items) if items.iter().any(civic_type) && items.iter().any(|item| !civic_type(item)) => {}
-        _ => return response,
+/// Match only a complete alias retained on the hydrated document.
+pub fn exact_alias<'a>(result: &'a Value, key: &str) -> Option<&'a str> {
+    if key.is_empty() {
+        return None;
     }
-    let results = results_of(&response);
-    let is_civic = |result: &Value| field(result, "type") == Some(&Value::String("civic_address".into()));
-    let named: Vec<&Value> = results.iter().filter(|result| !is_civic(result)).collect();
-    if named.is_empty() || !results.iter().any(is_civic) {
-        return response;
+    result["aliases"].as_array()?.iter().filter_map(Value::as_str).find(|text| fold(text) == key)
+}
+
+/// Keep token order and non-Latin letters when comparing street names.
+pub fn street_identity(value: &str) -> String {
+    let text = fold(value);
+    if text.is_ascii() && !text.is_empty() {
+        crate::authority::normalize_address_key(&text)
+    } else {
+        text
     }
-    let lat_lon = |result: &Value| (finite_number(field(result, "lat")), finite_number(field(result, "lon")));
-    let duplicate = |civic: &Value| {
-        named.iter().any(|result| {
-            if !is_truthy(field(civic, "house_number")) || !is_truthy(field(civic, "street")) || !is_truthy(field(result, "house_number")) || !is_truthy(field(result, "street")) {
+}
+
+fn osm_id(row: &Value, prefix: &str) -> bool {
+    row["id"].as_str().and_then(|id| id.strip_prefix(prefix))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// Named businesses need more than a shared address: verify the same name,
+// category, type, locality, compatible contact data and node/way pairing.
+fn same_site(row: &Value, other: &Value, named_pair: bool, both_civic: bool) -> bool {
+    if named_pair {
+        if !matches!(row["category"].as_str(), Some("amenity" | "shop" | "tourism" | "office" | "leisure" | "craft"))
+            || row["category"] != other["category"]
+            || !is_truthy(row.get("type")) || row["type"] != other["type"]
+            || fold_value(row.get("name")).is_empty() || fold_value(row.get("name")) != fold_value(other.get("name"))
+            || !(osm_id(row, "node/") && osm_id(other, "way/") || osm_id(other, "node/") && osm_id(row, "way/"))
+        {
+            return false;
+        }
+        for key in ["phone", "website", "email"] {
+            let a = row["details"].get(key);
+            let b = other["details"].get(key);
+            if is_truthy(a) && is_truthy(b) && a != b {
                 return false;
             }
-            let civic_key = fold(&format!("{} {}", js_string(field(civic, "house_number")), js_string(field(civic, "street"))));
-            let result_key = fold(&format!("{} {}", js_string(field(result, "house_number")), js_string(field(result, "street"))));
-            if civic_key != result_key {
-                return false;
+        }
+    }
+    for key in ["city", "state", "country"] {
+        if is_truthy(row.get(key)) && is_truthy(other.get(key)) && fold_value(row.get(key)) != fold_value(other.get(key)) {
+            return false;
+        }
+    }
+    let postal = fold_value(row.get("postcode")).replace(' ', "");
+    let other_postal = fold_value(other.get("postcode")).replace(' ', "");
+    if !postal.is_empty() && !other_postal.is_empty() && postal != other_postal {
+        return false;
+    }
+    let same_postal = !postal.is_empty() && postal == other_postal;
+    if named_pair && !same_postal && !(is_truthy(row.get("city")) && is_truthy(other.get("city"))) {
+        return false;
+    }
+    let limit = if named_pair { 10.0 } else if both_civic { 15.0 } else if same_postal { 75.0 } else { 25.0 };
+    haversine_meters(number(row.get("lat")), number(row.get("lon")), number(other.get("lat")), number(other.get("lon"))) <= limit
+}
+
+/// `collapseSiteDuplicates(response)`.
+pub fn collapse_site_duplicates(mut response: Value) -> Value {
+    let Some(rows) = response["results"].as_array().filter(|rows| rows.len() >= 2) else { return response };
+    let mut groups = std::collections::HashMap::new();
+    let mut dropped = vec![false; rows.len()];
+    let mut places = 0;
+    for (index, row) in rows.iter().enumerate() {
+        if !is_truthy(row.get("house_number")) || !is_truthy(row.get("street"))
+            || finite_number(row.get("lat")).is_none() || finite_number(row.get("lon")).is_none() {
+            continue;
+        }
+        let street = street_identity(&js_string(row.get("street")));
+        if street.is_empty() || trim(&js_string(row.get("house_number"))).is_empty() {
+            continue;
+        }
+        let key = (
+            trim(&js_string(row.get("house_number"))).to_lowercase(), street,
+            row.get("unit").filter(|x| !x.is_null()).map(|x| trim(&js_string(Some(x))).to_lowercase()).unwrap_or_default(),
+            row["details"].get("level").filter(|x| !x.is_null()).map(|x| js_string(Some(x))).unwrap_or_default()
+        );
+        let group: &mut Vec<usize> = groups.entry(key).or_default();
+        for &prior in group.iter() {
+            if dropped[prior] {
+                continue;
             }
-            let same_postcode = is_truthy(field(civic, "postcode"))
-                && is_truthy(field(result, "postcode"))
-                && fold_value(field(civic, "postcode")) == fold_value(field(result, "postcode"));
-            let nearby = match (lat_lon(civic), lat_lon(result)) {
-                ((Some(clat), Some(clon)), (Some(rlat), Some(rlon))) => (clat - rlat).abs() <= 0.001 && (clon - rlon).abs() <= 0.0015,
-                _ => false,
-            };
-            same_postcode || nearby
-        })
-    };
-    let collapsed: Vec<Value> = results.iter().filter(|result| !is_civic(result) || !duplicate(result)).cloned().collect();
-    let removed = results.len() - collapsed.len();
+            let other = &rows[prior];
+            let civic = row["type"] == "civic_address";
+            let previous_civic = other["type"] == "civic_address";
+            let named_pair = !civic && !previous_civic;
+            if !same_site(row, other, named_pair, civic && previous_civic) {
+                continue;
+            }
+            if previous_civic && !civic {
+                dropped[prior] = true;
+            } else {
+                places += usize::from(named_pair);
+                dropped[index] = true;
+                break;
+            }
+        }
+        if !dropped[index] {
+            group.push(index);
+        }
+    }
+    let removed = dropped.iter().filter(|&&x| x).count();
     if removed == 0 {
         return response;
     }
-    let total = js_max(collapsed.len() as f64, number_or(field(&response, "total"), results.len() as f64) - removed as f64);
-    let out = set(response, vec![("total", num(total)), ("results", Value::Array(collapsed))]);
-    set_stats(out, vec![("osmCivicDuplicatesCollapsed", num(removed as f64))])
+    let total = js_max((rows.len() - removed) as f64, number_or(response.get("total"), rows.len() as f64) - removed as f64);
+    let mut remove = dropped.into_iter();
+    response["results"].as_array_mut().unwrap().retain(|_| !remove.next().unwrap());
+    response["total"] = num(total);
+    let mut stats = Vec::new();
+    if removed > places {
+        stats.push(("osmCivicDuplicatesCollapsed", num((removed - places) as f64)));
+    }
+    if places > 0 {
+        stats.push(("osmPlaceDuplicatesCollapsed", num(places as f64)));
+    }
+    set_stats(response, stats)
 }
 
 /// `exactGeoResponse(response, authority, scope, radiusMeters, lane)`.
@@ -732,7 +812,7 @@ pub fn exact_geo_response(response: &Value, authority: Option<&ExactAuthority>, 
     if let Some(authority) = authority.filter(|a| !a.shards.is_empty()) {
         entries.push(("osmIntentAuthorityShards", strings(&authority.shards)));
     }
-    collapse_civic_duplicates(set_stats(response.clone(), entries))
+    set_stats(response.clone(), entries)
 }
 
 /// `localityExactResponse(locality, params, surface)`.
