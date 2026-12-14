@@ -135,3 +135,48 @@ the oracle test suite).
 - Text + distance sort decodes the full postings of the query terms, bounded
   by `geoTextSortMaxDf` (default 200k postings); broader queries get a clear
   budget error and can rank by relevance with `geo.boost` instead.
+
+## OSM schema v6 comparison
+
+On December 14, 2026, the same November 28 enriched OSM snapshots were built
+with Rangefind 0.5.2 (`07ec7d6`) and schema v6. Luxembourg had 375,818
+documents, Liechtenstein 24,627 and Monaco 5,889. Each build used the default
+`createOsmIndexConfig` with six workers, four partition reducers and local
+scoring statistics. Each region was queried independently.
+
+| Metric | 0.5.2 | Schema v6 |
+| --- | ---: | ---: |
+| Publishable files excluding the builder's scratch directory | 302,406,948 B | 259,349,460 B |
+| Individual gzip document packs, included above | 141,513,353 B | 98,453,352 B |
+| File reads per 46 queries | 1,468 | 1,274 |
+| Bytes read per 46 queries | 17,754,858 | 15,293,321 |
+| Median local latency | 12.56 ms | 9.79 ms |
+| p95 local latency | 56.22 ms | 42.46 ms |
+| Same-name village pairs choosing the larger recorded population | 5/11 | 11/11 |
+
+The 11 pairs test a specific tie-breaker. Across 35 other queries, 33
+returned identical ordered IDs. Two previously empty searches recovered the
+expected landmark in the source data, Hôtel de Paris and Casino de Monte-Carlo.
+An exact-name recovery can add reads on a miss. Hôtel de Paris took 27 reads
+instead of 25. The geo files grew by about 116 kB across the three regions.
+
+All 406,334 records decoded from the document pages kept their nonempty
+display values apart from the intended title change. The query sample is
+small and includes the two misses that motivated the recovery logic. Measure
+a broader workload against the sharded service before estimating billing
+or worldwide relevance changes. The comparison excludes road graphs, root
+routing artifacts, retained older generations and CDN caching.
+
+### Repeating the comparison
+
+Run the same script in each checkout against that checkout's fresh builds.
+Copy the script to the baseline checkout's scripts directory if necessary.
+
+```sh
+node scripts/osm_cost_bench.mjs /path/luxembourg /path/liechtenstein /path/monaco
+```
+
+The script opens a fresh engine per query and counts manifest and range reads.
+Each revision ran six times in alternating order on Node 24.10.0. The latency
+percentiles pool 276 samples per revision and include engine startup. The OS
+file cache remains active. Query IDs and byte counts were stable across runs.

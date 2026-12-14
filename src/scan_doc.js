@@ -61,16 +61,17 @@ export function facetValues(doc, facet) {
 export function docPayload(doc, config, index) {
   const payload = { id: String(getPath(doc, config.idPath || "id", index)), index };
   for (const item of config.display) {
-    if (typeof item === "string") {
-      payload[item] = getPath(doc, item);
-    } else {
-      let value = getPath(doc, item.path);
-      const maxChars = Number(item.maxChars || 0);
-      if (maxChars > 0 && typeof value === "string" && value.length > maxChars) {
-        value = value.slice(0, maxChars).trimEnd();
-      }
-      payload[item.name] = value;
+    const simple = typeof item === "string";
+    const name = simple ? item : item.name;
+    let value = getPath(doc, simple ? item : item.path);
+    const maxChars = simple ? 0 : Number(item.maxChars || 0);
+    if (maxChars > 0 && typeof value === "string" && value.length > maxChars) {
+      value = value.slice(0, maxChars).trimEnd();
     }
+    // Absent fields already round-trip through both JSON and column pages.
+    // Keep zero coordinates, false flags and structured values intact.
+    if (config.omitEmptyDisplayFields && value === "") continue;
+    payload[name] = value;
   }
   if (!payload.title) payload.title = payload.id;
   if (!payload.url) payload.url = getPath(doc, config.urlPath || "url", "");

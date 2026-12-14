@@ -10,6 +10,7 @@ import {
   createOsmIndexConfig
 } from "../src/integrations/osm/schema.js";
 import { buildOsmIndex, buildOsmShardedIndex, writeOsmSite } from "../src/integrations/osm/node/builder.js";
+import { docPayload } from "../src/scan_doc.js";
 import { createNodeSearch } from "../src/runtime.node.js";
 import { searchAlongRouteOsm, searchOsmQuery } from "../src/integrations/osm/query.js";
 
@@ -20,7 +21,7 @@ test("OSM integration publishes the canonical Rangefind schema", () => {
     workerCount: 6,
     buildProgressLogMs: 0
   });
-  assert.equal(OSM_INTEGRATION_SCHEMA_VERSION, 5);
+  assert.equal(OSM_INTEGRATION_SCHEMA_VERSION, 6);
   assert.equal(config.input, "data/osm-rqa-places.jsonl");
   assert.equal(config.output, "public/rangefind");
   assert.equal(config.scanWorkers, 6);
@@ -28,7 +29,8 @@ test("OSM integration publishes the canonical Rangefind schema", () => {
   assert.equal(config.codeStorePreloadMaxBytes, 3 * 1024 * 1024 * 1024);
   assert.equal(config.geoCapsuleDocPageCachePages, 4096);
   assert.deepEqual(config.geo, [{ name: "location", latPath: "geo_lat", lonPath: "geo_lon" }]);
-  assert.deepEqual(config.display, [...OSM_DISPLAY_FIELDS]);
+  assert.deepEqual(config.display, [...OSM_DISPLAY_FIELDS, { name: "title", path: "name" }]);
+  assert.equal(config.omitEmptyDisplayFields, true);
   assert.deepEqual(config.authority.map(field => field.name), ["address", "address_interpolation", "postcode", "street"]);
   assert.deepEqual(config.rankPrior, { field: "prominence", boost: 0.45, overfetch: 4 });
   assert.equal(config.fields.find(field => field.name === "aliases")?.phrase, true);
@@ -45,6 +47,46 @@ test("OSM integration publishes the canonical Rangefind schema", () => {
     license: "CC-BY-4.0"
   }]);
   assert.equal(config.buildProgressLogMs, 0);
+});
+
+test("sparse display omits only empty text and leaves generic defaults alone", () => {
+  const display = ["name", "lat", "open", "details", "absent", { name: "unit", path: "address.unit" }];
+  const doc = { id: "node/1", name: "Place", lat: 0, open: false, details: { fee: "no" }, address: { unit: "" } };
+  const dense = docPayload(doc, { display }, 0);
+  assert.equal(dense.absent, "");
+  assert.equal(dense.unit, "");
+  const sparse = docPayload(doc, { display, omitEmptyDisplayFields: true }, 0);
+  assert.deepEqual(sparse, {
+    id: doc.id, index: 0, name: doc.name, lat: 0, open: false, details: doc.details, title: doc.id, url: ""
+  });
+});
+
+test("OSM multi-worker builds resolve same-type localities by population across both document formats", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-osm-population-"));
+  try {
+    const input = join(root, "places.jsonl");
+    const docs = [60, 847].map((population, index) => ({
+      id: "node/" + index, name: "Brouch", search_name: "Brouch", category: "place",
+      type: "village", lat: 49.7 + index / 10, lon: 6, population
+    }));
+    await writeFile(input, docs.map(doc => JSON.stringify(doc)).join("\n"));
+    const { config } = await buildOsmIndex({ root, input, workerCount: 2, buildProgressLogMs: 0 });
+    const engine = await createNodeSearch({ source: join(root, config.output) });
+    try {
+      const packed = await engine.hydrateRows([[0, 1], [1, 1]], { preferDocPages: false });
+      const pages = await engine.hydrateRows([[0, 1], [1, 1]], { preferDocPages: "force" });
+      assert.deepEqual(packed, pages);
+      assert.equal(packed[0].title, "Brouch");
+      assert.equal(Object.hasOwn(packed[0], "unit"), false);
+      const result = await searchOsmQuery(engine, { q: "Brouch" });
+      assert.equal(result.results[0].id, "node/1");
+      assert.equal(result.results[0].population, 847);
+    } finally {
+      await engine.close();
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("OSM integration publishes arbitrary additional-source attribution", () => {
@@ -226,6 +268,8 @@ test("Node OSM integration builds a normal searchable Rangefind index", async ()
       trace: true
     });
     assert.equal(nearbyCinema.results[0]?.name, "Testville Cinema");
+    assert.equal(nearbyCinema.results[0]?.title, "Testville Cinema");
+    assert.equal(Object.hasOwn(nearbyCinema.results[0], "unit"), false);
     assert.equal(nearbyCinema.results[0]?.id, "node/2");
     assert.equal(nearbyCinema.stats.docPayloadLane, "geoCapsules");
     assert.equal(nearbyCinema.stats.geoCapsuleHits, 1);
@@ -291,6 +335,12 @@ test("Sharded OSM build embeds the category lexicon and keeps categories local",
         category: "amenity", type: "cinema",
         lat: 45.535, lon: -73.58, geo_lat: 45.535, geo_lon: -73.58
       })
+      // This cinema has the exact type but no category word in its text.
+      + doc("node/4", {
+        name: "Le Palace", search_name: "Le Palace",
+        category: "amenity", type: "cinema",
+        lat: 45.55, lon: -73.58, geo_lat: 45.55, geo_lon: -73.58
+      })
       + doc("node/2", {
         name: "Montréal", search_name: "Montréal", body: "city place",
         category: "place", type: "city", population: 1704694,
@@ -340,7 +390,9 @@ test("Sharded OSM build embeds the category lexicon and keeps categories local",
       q: "cinema", size: 5, near: { lat: 45.5, lon: -73.57 }
     });
     assert.equal(near.stats.plannerLane, "osmCategoryNearby");
-    assert.equal(near.results[0]?.name, "Cinéma Beaubien");
+    assert.deepEqual(near.results.map(hit => hit.name), ["Cinéma Beaubien", "Le Palace"]);
+    const city = await searchOsmQuery(engine, { q: "cinema Montreal", size: 5 });
+    assert.deepEqual(city.results.map(hit => hit.id), ["node/1", "node/4"]);
     assert.equal(near.stats.osmIntentCategoryFacet, true);
     assert.equal(near.stats.shardsQueried, 1);
     assert.deepEqual(near.stats.osmIntentCoverageShards, ["quebec"]);

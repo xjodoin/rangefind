@@ -443,6 +443,10 @@ test("replaced documents tombstone their old version", async () => {
 
     // ...and each replaced id resolves to exactly one (new) version.
     const glacier = await engine.search({ q: "glacier study", size: 50 });
+    assert.equal(glacier.approximate, false);
+    assert.equal(glacier.total, 26);
+    const partial = await engine.search({ q: "glacier study", size: 2 });
+    assert.equal(partial.approximate, true);
     const ids = glacier.results.map(item => item.id);
     assert.equal(new Set(ids).size, ids.length, "no id may appear twice across generations");
     const replaced = glacier.results.find(item => item.id === "doc-0");

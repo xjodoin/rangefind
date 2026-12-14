@@ -1,13 +1,13 @@
 import { OSM_CANONICAL_TYPES } from "./category_lexicon.js";
 
-export const OSM_INTEGRATION_SCHEMA_VERSION = 5;
+export const OSM_INTEGRATION_SCHEMA_VERSION = 6;
 
 export const OSM_DISPLAY_FIELDS = Object.freeze([
   "name", "address", "house_number", "street", "unit", "suburb",
   "city", "district", "state", "postcode", "country",
   "url", "source", "category", "type", "lat", "lon", "bbox",
   "address_count", "sample_count",
-  "prominence", "details", "geometry",
+  "population", "prominence", "details", "geometry",
   "_address_range_start", "_address_range_end", "_address_range_step",
   "_address_range_geometry", "_address_range_kind", "_address_range_inclusion"
 ]);
@@ -153,10 +153,10 @@ export function createOsmIndexConfig(options = {}) {
     // remains available through the ordinary document store on non-geo lanes.
     geoCapsules: true,
     geoCapsuleFields: [
-      "id", "name", "address", "house_number", "street", "unit", "suburb",
+      "id", "title", "name", "address", "house_number", "street", "unit", "suburb",
       "city", "district", "state", "postcode", "country", "url", "category",
       "source", "type", "lat", "lon", "bbox", "address_count", "sample_count",
-      "prominence", "details", "geometry"
+      "population", "prominence", "details", "geometry"
     ],
     suggest: [
       { path: "search_name", weightPath: "population" },
@@ -165,7 +165,10 @@ export function createOsmIndexConfig(options = {}) {
       // merely because its alias is shorter.
       { path: "aliases", weightPath: "population" }
     ],
-    display: [...OSM_DISPLAY_FIELDS],
+    // Most places have no interpolation, postal or detailed address data.
+    // Avoid repeating those keys in every separately compressed JSON record.
+    omitEmptyDisplayFields: true,
+    display: [...OSM_DISPLAY_FIELDS, { name: "title", path: "name" }],
     buildProgressLogMs: Number(options.buildProgressLogMs ?? 15000)
   };
   if (options.region === "us") {
