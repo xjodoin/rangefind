@@ -6,3 +6,4 @@ export * from "./opening_hours.js";
 export * from "./query.js";
 export * from "./schema.js";
 export * from "../../geo_route.js";
+export * from "./place_index.js";

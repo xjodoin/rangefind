@@ -277,3 +277,10 @@ export function createRangefindMapsAdapter(
     [key: string]: unknown;
   }
 ): RangefindMapsAdapter;
+
+export type OsmPlaceLookup = (input: string, size?: number) => {
+  results: Array<{ id: string; name: string; shard: string; lat: number; lon: number; type: string; population: number; city: string }>;
+  shards: string[];
+};
+export function createOsmPlaceIndex(index: { version: 1; rows: Array<[string, string, string, number, number, string, number, string]> }, aliases?: Record<string, string>): OsmPlaceLookup;
+export function openOsmPlaceIndex(url: string, aliases?: Record<string, string>): Promise<OsmPlaceLookup>;
