@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- OSM search resolves unique alternative town names such as
+  “Escaldes-Engordany” to the canonical place “les Escaldes.” Selecting an
+  autocomplete result preserves its owning shard and generation.
+
 - JavaScript and Rust search now recognize a complete indexed phrase when the
   document language dropped a word such as “la” in “Andorra la Vella.” Short
   result pages consider more phrase matches for the prominence boost. The

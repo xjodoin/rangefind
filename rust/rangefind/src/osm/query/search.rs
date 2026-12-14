@@ -1269,7 +1269,7 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
     }
     let q = params["q"].as_str()?.trim();
     let name = fold(q);
-    if !name.contains(' ') || has_ascii_digit(&name) {
+    if name.is_empty() || has_ascii_digit(&name) {
         return None;
     }
     let regions = ctx.manifest["shards"].as_array();
@@ -1279,16 +1279,18 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
     }
     let unique = |items: &Value, full: bool| -> Option<Value> {
         let mut exact = items.as_array()?.iter().filter(|item| {
-            (!full || is_truthy(field(item, "full"))) && fold_value(field(item, "text")) == name
+            item["full"] != false && (!full || is_truthy(field(item, "full"))) && fold_value(field(item, "text")) == name
         });
         let item = exact.next()?;
         exact.next().is_none().then(|| item.clone())
     };
     let mut winner = Value::Null;
+    let mut unique_at_root = true;
     if scope.is_empty() {
         let lookup = authority_lookup_cached(ctx, q).await.ok()?;
         if !lookup.is_null() {
             winner = unique(&lookup["matches"], true)?;
+            unique_at_root = winner["count"].as_f64() == Some(1.0);
             scope = explicit_shard_scope(&winner);
             if scope.len() > 1 {
                 return None;
@@ -1307,17 +1309,19 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
             }
         }
     }
-    if winner["doc"].is_null() {
+    // Recheck unique names against their current shard and generation.
+    if winner["doc"].is_null() || (regions.is_some() && winner["count"].as_f64() == Some(1.0)) {
         if !ctx.has("suggest") || (if regions.is_some() { scope.len() != 1 } else { !ctx.manifest["generations"].is_array() }) {
             return None;
         }
-        let mut request = json!({ "q": q, "size": 8 });
+        let mut request = json!({ "q": q, "size": 32 });
         if !scope.is_empty() {
             request["shards"] = strings(&scope);
         }
         winner = unique(&ctx.suggest(request).await.ok()?["suggestions"], false)?;
     }
-    if winner["doc"].as_u64().is_none() || winner["weight"].as_f64()? <= winner["count"].as_f64()?
+    let unique = winner["count"].as_f64()? == 1.0;
+    if winner["doc"].as_u64().is_none() || (!unique && winner["weight"].as_f64()? <= winner["count"].as_f64()?)
         || (regions.is_some() && winner["docShard"].as_str()? != scope.first()?)
     {
         return None;
@@ -1326,11 +1330,25 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
     hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
     let hit = item.get("result")?;
     if hit["category"] != "place" || !matches!(hit["type"].as_str()?, "city" | "town" | "municipality")
-        || fold_value(field(hit, "name")) != name || !hit["lat"].is_number() || !hit["lon"].is_number()
+        || (!hit["index"].is_null() && hit["index"] != winner["doc"])
+        || (!winner["docShard"].is_null() && !hit["shard"].is_null() && hit["shard"] != winner["docShard"])
+        || (!winner["generation"].is_null() && !hit["generation"].is_null() && hit["generation"] != winner["generation"])
+        || hit["name"].as_str()?.is_empty() || !hit["lat"].is_number() || !hit["lon"].is_number()
     {
         return None;
     }
-    Some(Locality { doc: hit.as_object()?.clone(), search_stats: None })
+    let mut doc = hit.as_object()?.clone();
+    if fold_value(field(hit, "name")) != name {
+        let verified = match hit["aliases"].as_array() {
+            Some(aliases) => aliases.iter().any(|alias| fold_value(Some(alias)) == name),
+            None => ctx.manifest["meta"]["source"] == "OpenStreetMap",
+        };
+        if !unique || !unique_at_root || !verified {
+            return None;
+        }
+        doc.insert("matchedAlias".into(), winner["text"].clone());
+    }
+    Some(Locality { doc, search_stats: None })
 }
 
 // Only a unique primary name can recover an unrestricted first-page miss.
@@ -1430,10 +1448,13 @@ pub async fn resolve_osm_suggestion(ctx: &Ctx<'_>, suggestion: &Value) -> Result
     }
     let doc = doc.unwrap();
     let shard = field(doc, "shard").filter(|shard| truthy_value(shard)).cloned();
-    let context = match &shard {
+    let mut context = match &shard {
         Some(shard) => json!({ "shard": shard }),
         None => json!({}),
     };
+    if !doc["generation"].is_null() {
+        context["generation"] = doc["generation"].clone();
+    }
     let results = ctx.engine.call("hydrateRows", json!({ "rows": [[num(index), 0]], "context": context })).await?;
     let result = results.get(0).filter(|value| truthy_value(value)).cloned();
     let query = js_string_or_empty(first_truthy_of(&[field(selection, "query"), field(suggestion, "text")]));

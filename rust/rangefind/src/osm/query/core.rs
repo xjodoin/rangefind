@@ -1002,6 +1002,9 @@ pub fn structured_suggestion(item: &Value, input: &str) -> Value {
         if let Some(shard) = entity_shard.filter(truthy_value) {
             doc.insert("shard".into(), shard);
         }
+        if let Some(generation) = item.get("generation").filter(|g| !g.is_null()) {
+            doc.insert("generation".into(), generation.clone());
+        }
         Some(Value::Object(doc))
     } else {
         None

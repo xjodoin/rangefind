@@ -1568,7 +1568,11 @@ function structuredSuggestion(item, input) {
     && item.doc != null
     && Number(item.count) === 1
     && (item.docShard || item.shards == null || item.shards.length === 1)
-    ? { index: item.doc, ...(entityShard ? { shard: entityShard } : {}) }
+    ? {
+        index: item.doc,
+        ...(entityShard ? { shard: entityShard } : {}),
+        ...(item.generation != null ? { generation: item.generation } : {})
+      }
     : null;
   return {
     ...item,
@@ -1602,7 +1606,10 @@ export async function resolveOsmSuggestion(engine, suggestion = {}) {
   if (typeof engine?.hydrateRows !== "function") {
     throw new TypeError("resolveOsmSuggestion requires an engine exposing hydrateRows");
   }
-  const results = await engine.hydrateRows([[index, 0]], doc.shard ? { shard: doc.shard } : {});
+  const results = await engine.hydrateRows([[index, 0]], {
+    ...(doc.shard ? { shard: doc.shard } : {}),
+    ...(doc.generation != null ? { generation: doc.generation } : {})
+  });
   const result = results?.[0];
   const query = String(selection.query || suggestion.text || "");
   return {
@@ -2460,7 +2467,7 @@ async function exactLocalityHit(engine, params) {
     || typeof engine.hydrateRows !== "function") return null;
   const q = String(params.q || "").trim();
   const name = fold(q);
-  if (!name.includes(" ") || /\d/u.test(name)) return null;
+  if (!name || /\d/u.test(name)) return null;
   const regions = engine.manifest?.shards;
   let scope = params.shards;
   if (scope != null) {
@@ -2470,10 +2477,12 @@ async function exactLocalityHit(engine, params) {
   try {
     const authority = scope ? null : await authorityLookupCached(engine, q);
     let winner;
+    let uniqueAtRoot = true;
     if (authority) {
       const matches = authority.matches.filter(item => item.full && fold(item.text) === name);
       if (matches.length !== 1) return null;
       winner = matches[0];
+      uniqueAtRoot = winner.count === 1;
       if (winner.shards?.length > 1) return null;
       scope = winner.shards;
     } else if (regions && !scope) {
@@ -2484,26 +2493,43 @@ async function exactLocalityHit(engine, params) {
         const id = fold(region.id);
         return id.length >= 3 && (name === id || name.startsWith(id + " ") || name.endsWith(" " + id));
       });
-      if (hints.length !== 1) return null;
-      scope = [hints[0].id];
+      if (hints.length > 1) return null;
+      const id = hints[0]?.id ?? await engine.localityShardHint?.(name);
+      if (!id || !regions.some(region => region.id === id)) return null;
+      scope = [id];
     }
-    if (winner?.doc == null) {
+    // A federated ordinal can go stale during a rolling update. Confirm
+    // unique names in the owning shard, including the live generation.
+    if (winner?.doc == null || (regions && winner.count === 1)) {
       if (regions ? scope?.length !== 1 : !engine.manifest?.generations) return null;
-      const local = await engine.suggest({ q, size: 8, ...(scope ? { shards: scope } : {}) });
-      const exact = local.suggestions.filter(item => fold(item.text) === name);
+      const local = await engine.suggest({ q, size: 32, ...(scope ? { shards: scope } : {}) });
+      const exact = local.suggestions.filter(item => item.full !== false && fold(item.text) === name);
       if (exact.length !== 1) return null;
       winner = exact[0];
     }
     // Unweighted suggestion rows fall back to occurrence count.
-    if (!Number.isInteger(winner.doc) || !(winner.weight > winner.count)
+    if (!Number.isInteger(winner.doc) || winner.doc < 0
+      || !(winner.count === 1 || winner.weight > winner.count)
       || (regions && (!winner.docShard || winner.docShard !== scope?.[0]))) return null;
     const { doc, docShard, generation } = winner;
     const item = { doc, docShard, generation };
     await hydrateOsmSuggestions(engine, [item]);
     const hit = item.result;
     if (hit?.category !== "place" || !["city", "town", "municipality"].includes(hit.type)
-      || fold(hit.name) !== name || !Number.isFinite(hit.lat) || !Number.isFinite(hit.lon)) return null;
-    return hit;
+      || (hit.index != null && hit.index !== doc)
+      || (docShard && hit.shard != null && hit.shard !== docShard)
+      || (generation != null && hit.generation != null && hit.generation !== generation)
+      || !hit.name || !Number.isFinite(hit.lat) || !Number.isFinite(hit.lon)) return null;
+    if (fold(hit.name) === name) return hit;
+
+    // The OSM lexicon indexes search_name and aliases. Compact payloads
+    // omit aliases, so an exact, unique local key is the alias evidence.
+    // Custom schemas must supply the actual alias in the hydrated record.
+    if (winner.count !== 1 || !uniqueAtRoot) return null;
+    const verified = Array.isArray(hit.aliases)
+      ? hit.aliases.some(alias => fold(alias) === name)
+      : engine.manifest?.meta?.source === "OpenStreetMap";
+    return verified ? { ...hit, matchedAlias: winner.text } : null;
   } catch {
     // A stale or unavailable suggestion must not block normal search.
     return null;

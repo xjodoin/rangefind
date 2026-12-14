@@ -95,6 +95,15 @@ supports click-to-reverse-geocode through **Pick map**, distinguishes exact,
 interpolated, and approximate locations, and progressively displays the compact
 OSM `details` fields as rebuilt shards publish them.
 
+When the index lacks a global autocomplete directory, the hosted map can
+use a [GeoNames postal locality](https://download.geonames.org/export/zip/)
+as a shard hint. The Pages build groups names and rounded coordinates from
+the [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) data into
+static files. The browser reads one file by name hash and compares the full
+normalized spelling. A hint cannot create a result. The regional OpenStreetMap
+index must confirm an exact name and a live place record. Indexes with
+`suggest_routing` use their own directory and skip the hint files.
+
 ### Exporting a query trace
 
 The **Query X-Ray** panel can export what it is showing: *Copy trace JSON*

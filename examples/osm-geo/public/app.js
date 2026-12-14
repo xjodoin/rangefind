@@ -1,3 +1,4 @@
+import { localityShardHint } from "./locality_hints.js";
 import { createSearch } from "./runtime.browser.js";
 import {
   decodePolyline,
@@ -869,7 +870,7 @@ function renderResults(results, { fit = false, query = "" } = {}) {
     button.type = "button";
     button.className = "result-card";
     button.classList.toggle("is-postal-area", String(item.type || "").toLowerCase() === "postal_code");
-    const title = item.name || item.title || item.id;
+    const title = item.matchedAlias ? item.name + " (" + item.matchedAlias + ")" : item.name || item.title || item.id;
     const location = resultLocation(item);
     button.setAttribute("aria-label", `${title}${location ? `, ${location}` : ""}`);
 
@@ -6836,6 +6837,9 @@ async function boot() {
   // first grouped read; the runtime's per-origin downgrade only kicks in
   // after that first failure.
   engine = await createSearch({ baseUrl: OSM_INDEX_BASE_URL, multiRangeRequests: false });
+  if (engine.manifest.shards && !engine.manifest.suggest_routing) {
+    engine.localityShardHint = localityShardHint(engine.manifest.shards);
+  }
   const total = engine.manifest.total || 0;
   const shardCount = engine.shards?.length || 1;
   const builtAt = formatDate(engine.manifest.built_at);

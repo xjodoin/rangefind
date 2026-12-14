@@ -67,6 +67,17 @@ jobs:
           cp -R examples/basic/public/. _site/basic/
           cp -R examples/osm-geo/public/. _site/map/
 
+      - name: Build optional locality hints for legacy map indexes
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -eo pipefail
+          curl -fsSL --retry 2 --max-time 30 --max-filesize 1048576 https://osm.rangefind.dev/manifest.min.json -o "$RUNNER_TEMP/map-root.json"
+          if jq -e '.suggest_routing' "$RUNNER_TEMP/map-root.json" >/dev/null; then exit 0; fi
+          curl -fsSL --retry 2 --max-time 60 --max-filesize 50000000 https://download.geonames.org/export/zip/allCountries.zip -o "$RUNNER_TEMP/postal.zip"
+          unzip -p "$RUNNER_TEMP/postal.zip" allCountries.txt | node scripts/build_osm_locality_hints.mjs "$RUNNER_TEMP/locality-hints"
+          mv "$RUNNER_TEMP/locality-hints" _site/map/
+
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

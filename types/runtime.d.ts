@@ -65,6 +65,8 @@ export interface SearchParams {
 
 export interface SearchResult {
   id: string;
+  /** Verified alternative locality name. The canonical name remains in name. */
+  matchedAlias?: string;
   index?: number;
   score?: number;
   title?: string;
@@ -175,7 +177,7 @@ export interface Suggestion {
      * Entity suggestion: this surface names exactly one document. Hydrate it
      * directly (resolveOsmSuggestion / hydrateRows) — no search needed.
      */
-    doc?: { index: number; shard?: string };
+    doc?: { index: number; shard?: string; generation?: number };
   };
   [key: string]: unknown;
 }

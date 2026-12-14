@@ -2326,3 +2326,74 @@ test("OSM checks the primary name, locality type, ownership and query restrictio
     assert.deepEqual((await searchOsmQuery({ ...engine }, { q, ...extra })).results, [ordinary]);
   }
 });
+
+test("OSM resolves the exact alias of a town without population and preserves its name", async () => {
+  const q = "ESCÀLDES Engordany";
+  const alias = "Escaldes-Engordany";
+  const hit = { id: "node/1", name: "les Escaldes", category: "place", type: "town", lat: 42.51, lon: 1.54, index: 0 };
+  const engine = {
+    manifest: { meta: { source: "OpenStreetMap" } },
+    async authorityLookup() { return { matches: [{ full: true, count: 1, doc: 0, weight: 1, text: alias }] }; },
+    async hydrateRows() { return [hit]; },
+    async search() { throw new Error("unnecessary text search"); }
+  };
+  const response = await searchOsmQuery(engine, { q, near: { lat: 45.5, lon: -73.5 } });
+  assert.equal(response.stats.plannerLane, "osmLocalityExact");
+  assert.equal(response.resolvedQuery, hit.name);
+  assert.deepEqual(response.results, [{ ...hit, matchedAlias: alias }]);
+  assert.equal(hit.matchedAlias, undefined);
+  const german = { ...engine, manifest: {}, async authorityLookup() {
+    return { matches: [{ text: "Munich", full: true, count: 1, doc: 0, weight: 1 }] };
+  }, async hydrateRows() { return [{ ...hit, name: "München", type: "city", aliases: ["Munich"] }]; } };
+  const city = await searchOsmQuery(german, { q: "Munich" });
+  assert.equal(city.results[0].matchedAlias, "Munich");
+  assert.equal(city.results[0].name, "München");
+});
+
+test("OSM verifies a routed alias against its current generation and carries it through selection", async () => {
+  const q = "Escaldes-Engordany";
+  const calls = [];
+  const engine = {
+    manifest: { meta: { source: "OpenStreetMap" }, shards: [{ id: "andorra" }] },
+    async authorityLookup() {
+      return { matches: [{ text: q, full: true, count: 1, doc: 97, docShard: "andorra", shards: ["andorra"] }] };
+    },
+    async suggest(params) {
+      calls.push(params.shards);
+      return { suggestions: [{ text: q, weight: 1, count: 1, doc: 82, docShard: "andorra", generation: 0 }] };
+    },
+    async hydrateRows(rows, context) {
+      calls.push([rows, context.shard, context.generation]);
+      return [{ name: "les Escaldes", type: "town", category: "place", lat: 42.51, lon: 1.54, index: 82, generation: 0 }];
+    },
+    async search() { throw new Error("no global scan"); }
+  };
+  const result = await searchOsmQuery(engine, { q });
+  assert.equal(result.results[0].matchedAlias, q);
+  const prediction = (await suggestOsmQuery(engine, { q, shards: ["andorra"] })).suggestions[0];
+  assert.deepEqual(prediction.selection.doc, { index: 82, shard: "andorra", generation: 0 });
+  assert.equal((await resolveOsmSuggestion(engine, prediction)).results[0].name, "les Escaldes");
+  const expected = [["andorra"], [[[82, 0]], "andorra", 0]];
+  assert.deepEqual(calls, [...expected, ...expected]);
+});
+
+test("OSM declines ambiguous, stale, partial and non-locality alias matches", async () => {
+  const q = "Escaldes-Engordany";
+  const candidate = { text: q, count: 1, full: true, doc: 1, weight: 1 };
+  const place = { name: "les Escaldes", type: "town", category: "place", lat: 42.51, lon: 1.54, index: 1 };
+  const ordinary = { name: "Ordinary text result", type: "shop" };
+  for (const [change, patch] of [
+    [{ count: 2, weight: 12000 }, {}], [{ full: false }, {}], [{ text: q + " Centre" }, {}],
+    [{}, { aliases: ["Unrelated"] }], [{}, { category: "amenity", type: "pharmacy" }], [{}, { index: 2 }],
+    [{ generation: 0 }, { generation: 1 }], [{ docShard: "a" }, { shard: "b" }],
+    [{}, { lat: null }], [{ shards: ["a", "b"] }, {}]
+  ]) {
+    const engine = {
+      manifest: { meta: { source: "OpenStreetMap" } },
+      async authorityLookup() { return { matches: [{ ...candidate, ...change }] }; },
+      async hydrateRows() { return [{ ...place, ...patch }]; },
+      async search() { return { total: 1, results: [ordinary] }; }
+    };
+    assert.deepEqual((await searchOsmQuery(engine, { q })).results, [ordinary]);
+  }
+});
