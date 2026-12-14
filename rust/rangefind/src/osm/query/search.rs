@@ -796,8 +796,8 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let nearby = parse_nearby_category_intent(&q, &lexicon);
     let intent = if nearby.is_some() { None } else { parse_osm_query_intent(&q, &lexicon) };
     if intent.is_none() && nearby.is_none() && possible_locality_query(&q, &lexicon) {
-        if let Some(place) = exact_locality_hit(ctx, &params).await {
-            return Ok(locality_exact_response(&place, &params, &q));
+        if let Some(exact) = exact_locality_hit(ctx, &params).await {
+            return Ok(locality_exact_response(&exact.place, &params, &q));
         }
     }
     let map_anchor = anchor.or_else(|| viewport_anchor(field(&params, "geo").and_then(|geo| field(geo, "box"))));
@@ -1258,9 +1258,15 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     ))
 }
 
-// Verify a population-weighted locality directly, even when other
-// documents share the name. Never fan out for an optional lookup.
-async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
+struct ExactLocality {
+    place: Locality,
+    winner: Value,
+    local: Option<Value>,
+}
+
+// Verify a unique name or a population-weighted locality directly.
+// Never fan out for an optional lookup.
+async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocality> {
     if number_nullish(field(params, "page"), 1.0) != 1.0
         || ["geo", "near", "filters", "facets", "vector", "sort", "highlight"].iter().any(|key| is_truthy(field(params, key)))
         || params["includeResults"] == false || params["authority"] == false || params["rerank"] == false || !ctx.has("hydrateRows")
@@ -1285,6 +1291,7 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
         exact.next().is_none().then(|| item.clone())
     };
     let mut winner = Value::Null;
+    let mut local = None;
     let mut unique_at_root = true;
     if scope.is_empty() {
         let lookup = authority_lookup_cached(ctx, q).await.ok()?;
@@ -1314,11 +1321,14 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
         if !ctx.has("suggest") || (if regions.is_some() { scope.len() != 1 } else { !ctx.manifest["generations"].is_array() }) {
             return None;
         }
-        let mut request = json!({ "q": q, "size": 32 });
+        let size = number_or(field(params, "size"), 0.0).floor().clamp(32.0, 50.0);
+        let mut request = json!({ "q": q, "size": num(size) });
         if !scope.is_empty() {
             request["shards"] = strings(&scope);
         }
-        winner = unique(&ctx.suggest(request).await.ok()?["suggestions"], false)?;
+        let page = ctx.suggest(request).await.ok()?;
+        winner = unique(&page["suggestions"], false)?;
+        local = Some(page);
     }
     let unique = winner["count"].as_f64()? == 1.0;
     if winner["doc"].as_u64().is_none() || (!unique && winner["weight"].as_f64()? <= winner["count"].as_f64()?)
@@ -1348,7 +1358,7 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<Locality> {
         }
         doc.insert("matchedAlias".into(), winner["text"].clone());
     }
-    Some(Locality { doc, search_stats: None })
+    Some(ExactLocality { place: Locality { doc, search_stats: None }, winner, local })
 }
 
 // Only a unique primary name can recover an unrestricted first-page miss.
@@ -1585,14 +1595,14 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let params = Value::Object(params);
     let requested_size = js_max(1.0, js_min(50.0, number_or(field(&params, "size"), 8.0).floor()));
     let anchor = near_anchor(raw).or_else(|| viewport_anchor(field(raw, "geo").and_then(|geo| field(geo, "box"))));
-    let coverage = match anchor {
+    let mut coverage = match anchor {
         Some(anchor) if nullish(field(&params, "shards")) => anchor_coverage_shards(ctx, anchor),
         _ => Vec::new(),
     };
     let q = trim(&input).to_string();
     let lexicon = engine_category_lexicon(ctx).await;
     let intent = parse_osm_query_intent(&q, &lexicon);
-    if let Some(intent) = intent.filter(|intent| !intent.locality.is_empty() && intent.category.corrected_from.is_none()) {
+    if let Some(intent) = intent.as_ref().filter(|intent| !intent.locality.is_empty() && intent.category.corrected_from.is_none()) {
         let mut request = set(params, vec![("q", Value::String(intent.locality.clone()))]);
         if !coverage.is_empty() {
             request = set(request, vec![("shards", strings(&coverage))]);
@@ -1634,14 +1644,34 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         );
         return Ok(structured_suggestions(&set_stats(out, stats), &input));
     }
-    let mut request = params.clone();
-    if !coverage.is_empty() {
-        request = set(request, vec![("shards", strings(&coverage))]);
+    // Prefer a verified complete place name to the advisory map center.
+    let exact = if is_truthy(field(&ctx.manifest, "suggest_routing")) && anchor.is_some()
+        && nullish(field(&params, "shards")) && input_offset == original_len
+        && intent.is_none() && possible_locality_query(&q, &lexicon)
+    {
+        exact_locality_hit(ctx, &params).await.filter(|hit| hit.winner["count"].as_f64() == Some(1.0))
+    } else {
+        None
+    };
+    let (response, verified) = if let Some(ExactLocality { place, winner, local: Some(page) }) = exact {
+        coverage = vec![js_string(field(&winner, "docShard"))];
+        (page, Some(set(winner, vec![("result", Value::Object(place.doc))])))
+    } else {
+        let mut request = params.clone();
+        if !coverage.is_empty() {
+            request = set(request, vec![("shards", strings(&coverage))]);
+        }
+        let size = if has_house_number(&input) { requested_size } else { js_max(32.0, requested_size) };
+        request = set(request, vec![("size", num(size))]);
+        (ctx.suggest(request).await?, None)
+    };
+    let mut collapsed = collapse_street_suggestions(&response, &set(params, vec![("size", num(requested_size))]));
+    let has_exact = verified.is_some();
+    if let (Some(winner), Some(items)) = (verified, collapsed["suggestions"].as_array_mut()) {
+        items.retain(|item| item["text"] != winner["text"]);
+        items.insert(0, winner);
+        items.truncate(requested_size as usize);
     }
-    let size = if has_house_number(&js_string_or_empty(field(&params, "q"))) { requested_size } else { js_max(32.0, requested_size) };
-    request = set(request, vec![("size", num(size))]);
-    let response = ctx.suggest(request).await?;
-    let collapsed = collapse_street_suggestions(&response, &set(params, vec![("size", num(requested_size))]));
     let mut shaped = set(collapsed, vec![("q", Value::String(original_q)), ("inputOffset", num(input_offset))]);
     if !coverage.is_empty() {
         shaped = set_stats(shaped, vec![("osmSuggestCoverageShards", strings(&coverage))]);
@@ -1649,7 +1679,8 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let mut structured = structured_suggestions(&shaped, &input);
     if hydrate_requested {
         if let Some(Value::Array(items)) = structured.get_mut("suggestions") {
-            hydrate_osm_suggestions(ctx, items).await;
+            let start = usize::from(has_exact).min(items.len());
+            hydrate_osm_suggestions(ctx, &mut items[start..]).await;
         }
     }
     Ok(structured)

@@ -1235,6 +1235,9 @@ async function runEntitySelection(item, query) {
     if (token !== searchToken) return;
     if (!response.results.length) throw new Error("entity suggestion resolved to no document");
     const place = response.results[0];
+    if (item.result?.matchedAlias && item.result.id && item.result.id === place.id) {
+      response.results[0] = { ...place, matchedAlias: item.result.matchedAlias };
+    }
     anchoredQueryActive = false;
     setResultsLoading(false);
     hidePlaceLens();

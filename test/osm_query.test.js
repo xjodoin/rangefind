@@ -2397,3 +2397,38 @@ test("OSM declines ambiguous, stale, partial and non-locality alias matches", as
     assert.deepEqual((await searchOsmQuery(engine, { q })).results, [ordinary]);
   }
 });
+
+test("OSM autocomplete ranks a verified exact alias above addresses outside the map center", async () => {
+  const q = "Escaldes-Engordany";
+  const near = { lat: 45.5, lon: -73.5 };
+  const calls = [];
+  const alias = { text: q, weight: 1, count: 1, doc: 82, docShard: "andorra", generation: 0 };
+  const engine = {
+    manifest: {
+      meta: { source: "OpenStreetMap" }, suggest_routing: {},
+      shards: [{ id: "quebec", bbox: [45, -75, 46, -73] }, { id: "andorra", bbox: [42, 1, 43, 2] }]
+    },
+    async authorityLookup() {
+      return { matches: [{ ...alias, full: true, shards: ["andorra"] }] };
+    },
+    async suggest(params) {
+      calls.push(params.shards);
+      if (!params.shards.includes("andorra")) return { suggestions: [] };
+      return { suggestions: [{ text: "Comú d'Escaldes-Engordany", weight: 500 }, alias] };
+    },
+    async hydrateRows() {
+      calls.push("hydrate");
+      return [{ index: 82, name: "les Escaldes", type: "town", category: "place", lat: 42.51, lon: 1.54 }];
+    }
+  };
+  const result = await suggestOsmQuery(engine, { q, near, size: 1, hydrate: true });
+  assert.deepEqual(result.suggestions.map(item => item.text), [q]);
+  assert.equal(result.suggestions[0].result.matchedAlias, q);
+  assert.deepEqual(result.stats.osmSuggestCoverageShards, ["andorra"]);
+  assert.deepEqual(result.suggestions[0].selection.doc, { shard: "andorra", index: 82, generation: 0 });
+  assert.deepEqual(calls, [["andorra"], "hydrate"]);
+  for (const extra of [{ shards: ["quebec"] }, { inputOffset: q.length - 1 }, { q: "Escaldes-Engor" }]) {
+    assert.deepEqual((await suggestOsmQuery(engine, { q, near, ...extra })).suggestions, []);
+  }
+  assert.deepEqual(calls.slice(2), [["quebec"], ["quebec"], ["quebec"]]);
+});

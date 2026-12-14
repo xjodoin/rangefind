@@ -1704,7 +1704,7 @@ export async function suggestOsmQuery(engine, rawParams = {}) {
   delete params.hydrate;
   const requestedSize = Math.max(1, Math.min(50, Math.floor(Number(params.size || 8))));
   const anchor = nearAnchor(rawParams) || viewportAnchor(rawParams.geo?.box);
-  const coverage = anchor && params.shards == null ? anchorCoverageShards(engine, anchor) : [];
+  let coverage = anchor && params.shards == null ? anchorCoverageShards(engine, anchor) : [];
   const q = String(params.q || "").trim();
   const lexicon = await engineCategoryLexicon(engine);
   const intent = parseOsmQueryIntent(q, lexicon);
@@ -1743,12 +1743,23 @@ export async function suggestOsmQuery(engine, rawParams = {}) {
       }
     }, input);
   }
-  const response = await engine.suggest({
+  // The viewport is advisory. A verified exact place can be in another
+  // region. Reuse its suggestion page and keep the other completions.
+  const routed = engine.manifest?.suggest_routing || engine.localityShardHint;
+  const match = routed && anchor && params.shards == null && inputOffset === originalQ.length
+    && !intent && possibleLocalityQuery(q, lexicon) ? await exactLocalityHit(engine, params) : null;
+  const exact = match?.local && match.winner.count === 1 ? match : null;
+  if (exact) coverage = [exact.winner.docShard];
+  const response = exact?.local ?? await engine.suggest({
     ...params,
     ...(coverage.length ? { shards: coverage } : {}),
     size: hasHouseNumber(params.q) ? requestedSize : Math.max(32, requestedSize)
   });
   const collapsed = collapseStreetSuggestions(response, { ...params, size: requestedSize });
+  if (exact) {
+    const others = collapsed.suggestions.filter(item => item.text !== exact.winner.text);
+    collapsed.suggestions = [{ ...exact.winner, result: exact.place }, ...others].slice(0, requestedSize);
+  }
   const structured = structuredSuggestions(coverage.length ? {
     ...collapsed,
     q: originalQ,
@@ -1758,7 +1769,7 @@ export async function suggestOsmQuery(engine, rawParams = {}) {
       osmSuggestCoverageShards: coverage
     }
   } : { ...collapsed, q: originalQ, inputOffset }, input);
-  if (hydrateRequested) await hydrateOsmSuggestions(engine, structured.suggestions);
+  if (hydrateRequested) await hydrateOsmSuggestions(engine, exact ? structured.suggestions.slice(1) : structured.suggestions);
   return structured;
 }
 
@@ -2476,7 +2487,7 @@ async function exactLocalityHit(engine, params) {
   }
   try {
     const authority = scope ? null : await authorityLookupCached(engine, q);
-    let winner;
+    let winner, local;
     let uniqueAtRoot = true;
     if (authority) {
       const matches = authority.matches.filter(item => item.full && fold(item.text) === name);
@@ -2502,7 +2513,7 @@ async function exactLocalityHit(engine, params) {
     // unique names in the owning shard, including the live generation.
     if (winner?.doc == null || (regions && winner.count === 1)) {
       if (regions ? scope?.length !== 1 : !engine.manifest?.generations) return null;
-      const local = await engine.suggest({ q, size: 32, ...(scope ? { shards: scope } : {}) });
+      local = await engine.suggest({ q, size: Math.max(32, Math.min(50, Math.floor(Number(params.size) || 0))), ...(scope ? { shards: scope } : {}) });
       const exact = local.suggestions.filter(item => item.full !== false && fold(item.text) === name);
       if (exact.length !== 1) return null;
       winner = exact[0];
@@ -2520,7 +2531,7 @@ async function exactLocalityHit(engine, params) {
       || (docShard && hit.shard != null && hit.shard !== docShard)
       || (generation != null && hit.generation != null && hit.generation !== generation)
       || !hit.name || !Number.isFinite(hit.lat) || !Number.isFinite(hit.lon)) return null;
-    if (fold(hit.name) === name) return hit;
+    if (fold(hit.name) === name) return { place: hit, winner, local };
 
     // The OSM lexicon indexes search_name and aliases. Compact payloads
     // omit aliases, so an exact, unique local key is the alias evidence.
@@ -2529,7 +2540,7 @@ async function exactLocalityHit(engine, params) {
     const verified = Array.isArray(hit.aliases)
       ? hit.aliases.some(alias => fold(alias) === name)
       : engine.manifest?.meta?.source === "OpenStreetMap";
-    return verified ? { ...hit, matchedAlias: winner.text } : null;
+    return verified ? { place: { ...hit, matchedAlias: winner.text }, winner, local } : null;
   } catch {
     // A stale or unavailable suggestion must not block normal search.
     return null;
@@ -2581,8 +2592,8 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
   const intent = nearbyCategory ? null : parseOsmQueryIntent(q, lexicon);
   // A map center is advisory. An explicit geo constraint is binding.
   if (!intent && !nearbyCategory && possibleLocalityQuery(q, lexicon)) {
-    const place = await exactLocalityHit(engine, params);
-    if (place) return localityExactResponse(place, params, q);
+    const match = await exactLocalityHit(engine, params);
+    if (match) return localityExactResponse(match.place, params, q);
   }
   // A whole-name POI can begin or end with a category word ("McGill
   // University", "Garage Brunet"), and ordinary brand/landmark queries used
