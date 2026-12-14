@@ -1377,7 +1377,7 @@ test("OSM category-locality uses an authority miss and locality provenance to av
   assert.equal(calls.some(call => call.q === "cinema laval"), false);
   assert.deepEqual(calls[0].shards, ["quebec"]);
   assert.deepEqual(calls[1].shards, ["quebec"]);
-  assert.equal(calls[1].q, "cinema");
+  assert.equal(calls[1].q, "");
   assert.deepEqual(calls[1].filters.facets.type, ["cinema"]);
   assert.equal(response.results[0].name, "Cinéma Cineplex Laval");
   assert.equal(response.stats.plannerLane, "osmCategoryLocality");
@@ -1646,7 +1646,7 @@ test("OSM search runs bare categories as nearest-first around the anchor", async
   };
   const response = await searchOsmQuery(engine, { q: "pharmacy near me", size: 10, near: { lat: 45.63, lon: -73.8 } });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].q, "pharmacy");
+  assert.equal(calls[0].q, "");
   assert.equal(calls[0].near, undefined);
   assert.equal(calls[0].geo.sort, "distance");
   assert.equal(calls[0].geo.near.radiusMeters, 10000);

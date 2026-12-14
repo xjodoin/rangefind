@@ -335,6 +335,12 @@ test("Sharded OSM build embeds the category lexicon and keeps categories local",
         category: "amenity", type: "cinema",
         lat: 45.535, lon: -73.58, geo_lat: 45.535, geo_lon: -73.58
       })
+      // This cinema has the exact type but no category word in its text.
+      + doc("node/4", {
+        name: "Le Palace", search_name: "Le Palace",
+        category: "amenity", type: "cinema",
+        lat: 45.55, lon: -73.58, geo_lat: 45.55, geo_lon: -73.58
+      })
       + doc("node/2", {
         name: "Montréal", search_name: "Montréal", body: "city place",
         category: "place", type: "city", population: 1704694,
@@ -384,7 +390,9 @@ test("Sharded OSM build embeds the category lexicon and keeps categories local",
       q: "cinema", size: 5, near: { lat: 45.5, lon: -73.57 }
     });
     assert.equal(near.stats.plannerLane, "osmCategoryNearby");
-    assert.equal(near.results[0]?.name, "Cinéma Beaubien");
+    assert.deepEqual(near.results.map(hit => hit.name), ["Cinéma Beaubien", "Le Palace"]);
+    const city = await searchOsmQuery(engine, { q: "cinema Montreal", size: 5 });
+    assert.deepEqual(city.results.map(hit => hit.id), ["node/1", "node/4"]);
     assert.equal(near.stats.osmIntentCategoryFacet, true);
     assert.equal(near.stats.shardsQueried, 1);
     assert.deepEqual(near.stats.osmIntentCoverageShards, ["quebec"]);

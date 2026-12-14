@@ -31,7 +31,9 @@
 - Correct sorted results with missing values, booleans and ties across pages,
   multi-term bundle selection and lazy facet loading. Older sort indexes
   fall back to exact evaluation where needed.
-- Keep airports tagged as both a locality and an aerodrome searchable by airport type.
+- Search nearby categories by exact type on compatible shards. A missing
+  text posting no longer hides a matching place. Preserve the aerodrome type
+  for airports that also carry a locality tag.
 - Release idle WebAssembly engines after a request fails to serialize.
 
 ## 0.5.2 — 2026-11-23

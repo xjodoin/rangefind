@@ -2529,10 +2529,9 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
         response = await searchNearestWithBudgetFallback(engine, {
           ...params,
           ...(params.shards == null && categoryScope.length ? { shards: categoryScope } : {}),
-          q: nearbyCategory.query,
-          // The category lexicon already resolved the user's wording to the
-          // exact OSM type. Safe unsigned facet summaries let the geo tree
-          // reject irrelevant cells before fetching their point pages.
+          // Distance orders the matches. Requiring a text posting as well
+          // would exclude places whose category label was not indexed.
+          q: categoryFacetSafe ? "" : nearbyCategory.query,
           ...(categoryFacetSafe ? {
             filters: {
               ...(params.filters || {}),
@@ -2862,11 +2861,9 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
   const response = await searchNearestWithBudgetFallback(engine, {
     ...params,
     ...(params.shards == null && localityShard ? { shards: [localityShard] } : {}),
-    q: intent.category.query,
-    // The category lexicon resolves the user's alias to the corpus's exact
-    // OSM `type` value. Supplying it as a facet lets the geo tree reject
-    // cells that cannot contain the category before opening their range
-    // pages; the text term remains for compatibility and scoring.
+    // The exact type is sufficient for distance ranking. Only legacy
+    // scopes need to match the category through text postings.
+    q: categoryFacetSafe ? "" : intent.category.query,
     ...(categoryFacetSafe ? {
       filters: {
         ...(params.filters || {}),

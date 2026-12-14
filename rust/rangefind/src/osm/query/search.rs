@@ -959,7 +959,7 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     if nullish(field(&params, "shards")) && !shard.is_empty() {
         request = set(request, vec![("shards", json!([shard]))]);
     }
-    request = set(request, vec![("q", json!(intent.category.query))]);
+    request = set(request, vec![("q", json!(if facet_safe { "" } else { intent.category.query.as_str() }))]);
     request = with_category(request, facet_safe, &intent.category);
     let radius = locality_radius_meters(locality.get("type"));
     let mut near = Obj::new();
@@ -1022,7 +1022,7 @@ async fn search_without_intent(
             if nullish(field(params, "shards")) && !scope.is_empty() {
                 request = set(request, vec![("shards", strings(&scope))]);
             }
-            request = set(request, vec![("q", json!(nearby.query))]);
+            request = set(request, vec![("q", json!(if facet_safe { "" } else { nearby.query.as_str() }))]);
             request = with_category(request, facet_safe, nearby);
             request = set(request, vec![("geo", near_geo(anchor, radius, true))]);
             response = search_nearest_with_budget_fallback(ctx, request).await?;
