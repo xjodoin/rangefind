@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.6.1 — 2026-12-14
+
+### Added
+
+- Use `createOsmPlaceIndex` or `openOsmPlaceIndex` from `rangefind/osm` to
+  search a compact locality and hospital index. Matches handle accents,
+  province aliases and city qualifiers. Street addresses return candidate
+  shards for a full search.
+- Offline builds can opt into Rust for road extraction, graph components,
+  routing shortcuts, gzip compression and streaming snapshot comparisons.
+  The package includes the addon source. Run `npm run build:indexer` in the
+  package directory to compile it locally. Existing readers and portable
+  builds continue to work without Rust.
+
+### Performance
+
+- Across five regional extracts, building car, bicycle and pedestrian
+  graphs took 45% less time and used 1.5% fewer output bytes in a paired
+  benchmark. All 120 route comparisons matched. Peak worker memory rose
+  24% for Québec. See the [benchmark and setup](docs/native-indexer.md).
+
 ## 0.6.0 — 2026-12-14
 
 ### Added

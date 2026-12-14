@@ -1,6 +1,6 @@
 [package]
 name = "rangefind"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT"
 description = "Rangefind query engine: range-packed static search for native and WebAssembly hosts."
