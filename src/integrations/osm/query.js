@@ -1401,6 +1401,12 @@ function typePriority(type) {
   return LOCALITY_TYPE_PRIORITY.get(type) || 0;
 }
 
+// A guessed category such as "case" → "cafe" cannot override an exact
+// place name. Keep explicit category and connector queries on their own path.
+function allowsExactLocality(intent) {
+  return !intent || (!intent.connector && intent.category.correctedFrom);
+}
+
 function possibleLocalityQuery(value, lexicon) {
   const surface = String(value || "").trim();
   const normalized = fold(surface);
@@ -1747,7 +1753,7 @@ export async function suggestOsmQuery(engine, rawParams = {}) {
   // region. Reuse its suggestion page and keep the other completions.
   const routed = engine.manifest?.suggest_routing || engine.localityShardHint;
   const match = routed && anchor && params.shards == null && inputOffset === originalQ.length
-    && !intent && possibleLocalityQuery(q, lexicon) ? await exactLocalityHit(engine, params) : null;
+    && allowsExactLocality(intent) && possibleLocalityQuery(q, lexicon) ? await exactLocalityHit(engine, params) : null;
   const exact = match?.local && match.winner.count === 1 ? match : null;
   if (exact) coverage = [exact.winner.docShard];
   const response = exact?.local ?? await engine.suggest({
@@ -2526,7 +2532,10 @@ async function exactLocalityHit(engine, params) {
     const item = { doc, docShard, generation };
     await hydrateOsmSuggestions(engine, [item]);
     const hit = item.result;
-    if (hit?.category !== "place" || !["city", "town", "municipality"].includes(hit.type)
+    // Smaller settlements share names frequently. Accept them only when
+    // the exact spelling has one owner, even if one village is more populous.
+    if (hit?.category !== "place" || !LOCALITY_TYPES.has(hit.type)
+      || (["village", "hamlet"].includes(hit.type) && (!uniqueAtRoot || winner.count !== 1))
       || (hit.index != null && hit.index !== doc)
       || (docShard && hit.shard != null && hit.shard !== docShard)
       || (generation != null && hit.generation != null && hit.generation !== generation)
@@ -2591,7 +2600,7 @@ async function searchOsmQueryBase(engine, rawParams = {}) {
   const nearbyCategory = parseNearbyCategoryIntent(q, lexicon);
   const intent = nearbyCategory ? null : parseOsmQueryIntent(q, lexicon);
   // A map center is advisory. An explicit geo constraint is binding.
-  if (!intent && !nearbyCategory && possibleLocalityQuery(q, lexicon)) {
+  if (!nearbyCategory && allowsExactLocality(intent) && possibleLocalityQuery(q, lexicon)) {
     const match = await exactLocalityHit(engine, params);
     if (match) return localityExactResponse(match.place, params, q);
   }

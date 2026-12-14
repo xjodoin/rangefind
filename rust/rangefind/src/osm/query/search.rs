@@ -795,7 +795,7 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let lexicon = engine_category_lexicon(ctx).await;
     let nearby = parse_nearby_category_intent(&q, &lexicon);
     let intent = if nearby.is_some() { None } else { parse_osm_query_intent(&q, &lexicon) };
-    if intent.is_none() && nearby.is_none() && possible_locality_query(&q, &lexicon) {
+    if nearby.is_none() && allows_exact_locality(intent.as_ref()) && possible_locality_query(&q, &lexicon) {
         if let Some(exact) = exact_locality_hit(ctx, &params).await {
             return Ok(locality_exact_response(&exact.place, &params, &q));
         }
@@ -1258,6 +1258,10 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     ))
 }
 
+fn allows_exact_locality(intent: Option<&QueryIntent>) -> bool {
+    intent.is_none_or(|intent| !intent.has_connector() && intent.category.corrected_from.is_some())
+}
+
 struct ExactLocality {
     place: Locality,
     winner: Value,
@@ -1339,7 +1343,9 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
     let mut item = json!({ "doc": winner["doc"], "docShard": winner["docShard"], "generation": winner["generation"] });
     hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
     let hit = item.get("result")?;
-    if hit["category"] != "place" || !matches!(hit["type"].as_str()?, "city" | "town" | "municipality")
+    let kind = hit["type"].as_str()?;
+    if hit["category"] != "place" || !LOCALITY_TYPES.contains(&kind)
+        || (matches!(kind, "village" | "hamlet") && (!unique_at_root || !unique))
         || (!hit["index"].is_null() && hit["index"] != winner["doc"])
         || (!winner["docShard"].is_null() && !hit["shard"].is_null() && hit["shard"] != winner["docShard"])
         || (!winner["generation"].is_null() && !hit["generation"].is_null() && hit["generation"] != winner["generation"])
@@ -1647,7 +1653,7 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     // Prefer a verified complete place name to the advisory map center.
     let exact = if is_truthy(field(&ctx.manifest, "suggest_routing")) && anchor.is_some()
         && nullish(field(&params, "shards")) && input_offset == original_len
-        && intent.is_none() && possible_locality_query(&q, &lexicon)
+        && allows_exact_locality(intent.as_ref()) && possible_locality_query(&q, &lexicon)
     {
         exact_locality_hit(ctx, &params).await.filter(|hit| hit.winner["count"].as_f64() == Some(1.0))
     } else {

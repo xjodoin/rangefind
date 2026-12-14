@@ -2432,3 +2432,21 @@ test("OSM autocomplete ranks a verified exact alias above addresses outside the 
   }
   assert.deepEqual(calls.slice(2), [["quebec"], ["quebec"], ["quebec"]]);
 });
+
+test("OSM promotes a unique village or hamlet alias but leaves shared names to ordinary ranking", async () => {
+  const q = "Pas de la case";
+  const ordinary = { name: "Coll de les Cases", category: "natural", type: "saddle" };
+  for (const type of ["village", "hamlet"]) {
+    for (const count of [1, 2]) {
+      const place = { name: "Pas de la Casa", category: "place", type, lat: 42.54, lon: 1.73 };
+      const engine = {
+        manifest: { meta: { source: "OpenStreetMap" } },
+        async authorityLookup() { return { matches: [{ full: true, text: q, count, weight: 2996, doc: 52 }] }; },
+        async hydrateRows() { return [place]; },
+        async search() { return { total: 1, results: [ordinary] }; }
+      };
+      const response = await searchOsmQuery(engine, { q });
+      assert.deepEqual(response.results, [count === 1 ? { ...place, matchedAlias: q } : ordinary]);
+    }
+  }
+});
