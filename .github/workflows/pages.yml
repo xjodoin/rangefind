@@ -15,6 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -82,5 +83,19 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+      # The upload can finish before the Pages action can list its artifact.
+      - name: Wait for the Pages artifact to become visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for delay in 3 5 10 15 20; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages" \
+              --jq '.artifacts[] | select(.expired == false) | .id' | grep -Eq '^[0-9]+$'; then
+              exit 0
+            fi
+          done
+          echo "::error::The Pages artifact is still unavailable after upload"
+          exit 1
       - id: deployment
         uses: actions/deploy-pages@v5
