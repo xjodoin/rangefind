@@ -106,7 +106,10 @@ impl IndexEngine {
 
     /// `docPagePlan`.
     pub fn doc_page_plan(&self, indexes: &[i32], context: &ResultContext) -> Option<DocPagePlan> {
-        let hard_forced = context.prefer_doc_pages == PreferDocPages::Force;
+        // A page-only shard cannot fall back to individual payloads when a
+        // caller disables adaptive hydration or a sparse result exceeds budget.
+        let page_only = !truthy(&self.manifest_at(&["docs", "pointers", "file"]));
+        let hard_forced = page_only || context.prefer_doc_pages == PreferDocPages::Force;
         let forced = hard_forced || context.prefer_doc_pages == PreferDocPages::Yes;
         let adaptive = self.options.text_doc_page_hydration
             && (context.prefer_doc_pages == PreferDocPages::Auto || (context.prefer_doc_pages == PreferDocPages::Unset && context.has_text_terms));
@@ -114,30 +117,30 @@ impl IndexEngine {
         if path(&meta, &["pointers", "file"]).as_str().map(str::is_empty).unwrap_or(true) || (!forced && !adaptive) {
             return None;
         }
-        let mut unique: Vec<i32> = Vec::new();
-        for index in indexes {
-            if !unique.contains(index) {
-                unique.push(*index);
-            }
-        }
-        if unique.is_empty() {
+        if indexes.is_empty() && !page_only {
             return None;
         }
         let page_size = self.doc_page_size();
-        let mut pages: Vec<usize> = unique.iter().map(|index| (*index).max(0) as usize / page_size).collect();
+        // Only the adaptive planner needs the distinct document count.
+        let mut pages: Vec<usize> = indexes.iter().map(|index| (*index).max(0) as usize).collect();
         pages.sort_unstable();
         pages.dedup();
-        let payload_docs = pages.len() * page_size;
+        let unique_docs = pages.len();
+        for index in &mut pages {
+            *index /= page_size;
+        }
+        pages.dedup();
+        let payload_docs = pages.len().saturating_mul(page_size);
         let configured = {
             let value = to_number(meta.get("max_overfetch_docs").unwrap_or(&Value::Null));
             if truthy(meta.get("max_overfetch_docs").unwrap_or(&Value::Null)) { value } else { 16.0 }.max(1.0)
         };
         let max_overfetch = if forced { configured } else { self.options.text_doc_page_max_overfetch_docs.unwrap_or(configured).max(1.0) };
-        let max_payload_docs = (page_size as f64).max(unique.len() as f64 * max_overfetch);
+        let max_payload_docs = (page_size as f64).max(unique_docs as f64 * max_overfetch);
         if !hard_forced && payload_docs as f64 > max_payload_docs {
             return None;
         }
-        if !forced && pages.len() * 2 >= unique.len() * 3 {
+        if !forced && pages.len() * 2 >= unique_docs * 3 {
             return None;
         }
         Some(DocPagePlan { pages, page_size, payload_docs, adaptive: !forced, forced: hard_forced })

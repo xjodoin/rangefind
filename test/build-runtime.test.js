@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -98,6 +98,56 @@ test("builder reads gzip-compressed JSONL input", async () => {
   await build({ configPath });
   const manifest = JSON.parse(await readFile(join(root, "public/rangefind/manifest.json"), "utf8"));
   assert.equal(manifest.total, 2);
+});
+
+test("page-only indexes hydrate sparse, repeated and partial pages without dense payloads", async t => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-page-only-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const docs = Array.from({ length: 19 }, (_, i) => ({
+    id: `node/${i}`, title: `Café Rose ${i}`, tags: ["café", "rose"], details: { number: i }
+  }));
+  const configPath = join(root, "rangefind.config.json");
+  await writeFile(join(root, "docs.jsonl"), docs.map(JSON.stringify).join("\n"));
+  await writeFile(configPath, JSON.stringify({
+    input: "docs.jsonl", output: "rangefind",
+    fields: [{ name: "title", path: "title", weight: 1 }],
+    display: ["title", "details", "tags"],
+    docPageSize: 8, docPageMaxOverfetchDocs: 1
+  }));
+  await build({ configPath });
+  const server = await serveStatic(root);
+  t.after(() => server.close());
+  const options = { baseUrl: server.baseUrl, textDocPageHydration: false };
+  const legacy = await createSearch(options);
+  const rows = [[18, 5], [0, 4], [8, 3], [8, 2], [7, 1]];
+  const packedContext = { preferDocPages: false };
+  const packed = await legacy.hydrateRows(rows, packedContext);
+  assert.equal(packedContext.docPayloadLane, "packedDocs");
+  assert.deepEqual(packed.map(doc => [doc.details.number, doc.score]), rows);
+  const baseline = await legacy.search({ q: "rose", size: 10 });
+
+  const manifest = structuredClone(legacy.manifest);
+  delete manifest.docs.pointers;
+  delete manifest.object_store.pointers.docs;
+  delete manifest.object_store.pack_table.docs;
+  manifest.docs.packs = 0;
+  manifest.features.denseDocPointers = false;
+  const start = server.requests.length;
+  const grouped = await createSearch({ ...options, manifest });
+  assert.deepEqual(await grouped.hydrateRows([]), []);
+  assert.equal(server.requests.length, start);
+  const context = { preferDocPages: false };
+  assert.deepEqual(await grouped.hydrateRows(rows, context), packed);
+  assert.equal(context.docPayloadLane, "docPages");
+  assert.equal(context.docPayloadPages, 3);
+  assert.equal(context.docPayloadForced, true);
+  const received = await grouped.search({ q: "rose", size: 10 });
+  assert.deepEqual(received.results, baseline.results);
+  assert.equal(received.stats.docPayloadLane, "docPages");
+  const paths = server.requests.slice(start).map(r => r.pathname);
+  assert.ok(paths.some(path => path.includes("/docs/pages/")));
+  assert.ok(paths.some(path => path.includes("/docs/page-packs/")));
+  assert.ok(paths.every(path => !/\/docs\/(pointers|packs)\//u.test(path)));
 });
 
 test("zero-hit typo recovery prioritizes the rare conflicting token", async () => {

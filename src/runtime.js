@@ -2355,12 +2355,10 @@ export async function createSearch(options = {}) {
   }
 
   async function loadPackedDocs(indexes) {
-    const wanted = [];
     const pending = [];
     const unique = [...new Set(indexes)];
     await loadDocPointers(unique);
     for (const index of unique) {
-      wanted.push(index);
       if (packedDocCache.has(index)) continue;
       let resolveDoc;
       let rejectDoc;
@@ -2391,7 +2389,8 @@ export async function createSearch(options = {}) {
       }
     );
 
-    return Promise.all(wanted.map(index => packedDocCache.get(index)));
+    // Fetch each payload once, but keep repeated rows and their separate scores.
+    return Promise.all(indexes.map(index => packedDocCache.get(index)));
   }
 
   function docPageSize() {
@@ -2408,13 +2407,16 @@ export async function createSearch(options = {}) {
   }
 
   function docPagePlan(indexes, context = {}) {
-    const hardForced = context.preferDocPages === "force";
+    // A page-only shard has no single-document fallback. Preferences and
+    // overfetch budgets select between layouts only when both are available.
+    const pageOnly = !docPointers?.file;
+    const hardForced = pageOnly || context.preferDocPages === "force";
     const forced = hardForced || context.preferDocPages === true;
     const adaptive = options.textDocPageHydration !== false
       && (context.preferDocPages === "auto" || (context.preferDocPages == null && context.hasTextTerms));
     if (!docPages?.pointers?.file || (!forced && !adaptive)) return null;
     const unique = [...new Set(indexes)];
-    if (!unique.length) return null;
+    if (!unique.length && !pageOnly) return null;
     const pages = [...new Set(unique.map(docPageIndex))].sort((a, b) => a - b);
     const payloadDocs = pages.length * docPageSize();
     const configuredMaxOverfetchDocs = Math.max(1, Number(docPages.max_overfetch_docs || 16));

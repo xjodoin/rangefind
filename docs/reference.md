@@ -800,8 +800,11 @@ early-stopped totals and sampled facet counts.
   13.6 MB for two documents on a 339k-document index, versus 0.43 MB through
   doc pages). Pass `{ preferDocPages: "force" }` — or use the exported
   `suggestionHydrationContext(count)`, which applies exactly this rule and is
-  what the built-in hydration paths use. Search results cluster and are
-  unaffected.
+  what the built-in hydration paths use. A manifest with only
+  `docs.pages.pointers` and no `docs.pointers` stores each result once in
+  columnar pages. On these shards all hydration uses pages, even with
+  `preferDocPages: false` or a smaller overfetch budget. The reader uses
+  `docs.pages.page_size` to locate each row, including the final partial page.
 - **`engine.loadBuildTelemetry()`**, **`loadIndexOptimizer()`**, and
   **`loadSegmentManifest()`** — lazily load optional diagnostics. These are
   available on a single/generational engine when the corresponding artifacts

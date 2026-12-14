@@ -284,7 +284,36 @@ async function buildSharded(root, index) {
   });
 }
 
+// Exercise the native builder's page-only layout with the same JS encoder
+// used by dual-layout indexes. Remove the dense files as well as their metadata
+// so any accidental fallback fails on both cold and warm reads.
+async function buildPageOnly(root, index) {
+  const configPath = join(root, "rangefind.config.json");
+  await writeDocs(join(root, "docs.jsonl"), index.docs());
+  await writeFile(configPath, JSON.stringify(index.config));
+  await quietBuild({ configPath });
+  for (const name of ["manifest.json", "manifest.min.json", "manifest.full.json"]) {
+    const file = join(root, "index", name);
+    const manifest = JSON.parse(await readFile(file, "utf8"));
+    delete manifest.docs.pointers;
+    delete manifest.docs.layout;
+    manifest.docs.packs = 0;
+    manifest.features.denseDocPointers = false;
+    manifest.features.docLocalityLayout = false;
+    delete manifest.object_store.pointers.docs;
+    delete manifest.object_store.pack_table.docs;
+    await writeFile(file, JSON.stringify(manifest));
+  }
+  for (const dir of ["packs", "pointers"]) await rm(join(root, "index/docs", dir), { recursive: true });
+}
+
 const INDEXES = [
+  {
+    name: "pageOnly",
+    docs: () => syntheticDocs(179, 41, { geo: true, vectors: 16 }),
+    config: { ...SHARDED_CONFIG, docPageSize: 8, docPageMaxOverfetchDocs: 1 },
+    build: buildPageOnly
+  },
   {
     name: "names",
     docs: () => [
@@ -625,6 +654,10 @@ function edgeCases(add, texts, docs) {
     add("search", { q: "zzzznotaword", size: 5, exact: true, filters: { facets: { category: value } } });
   }
   const last = docs.length - 1;
+  if (docs.length) {
+    add("hydrateRows", { rows: [] });
+    add("hydrateRows", { rows: [[last, 1], [0, 2], [last, 3]], context: { preferDocPages: false } });
+  }
   for (const rows of [[[0, 1], [last, 2.5]], [[3, 0]], [[1.5, 0]], [[-1, 0]], [[docs.length, 0]], [[1e20, 0]], [["3", 0]], [[null, 0]], [[true, 0]]]) {
     if (docs.length) add("hydrateRows", { rows });
   }
