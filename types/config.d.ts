@@ -38,6 +38,8 @@ export interface RangefindConfig {
   suggest: Array<Record<string, unknown>>;
   vectors: Array<Record<string, unknown>>;
   display: Array<string | Record<string, unknown>>;
+  /** Omit empty strings from display fields. Disabled by default. */
+  omitEmptyDisplayFields?: boolean;
   /** Frozen scoring-stats artifact path (sharded builds). */
   scoringStats?: string;
   /** Provenance copied verbatim into the manifest. */

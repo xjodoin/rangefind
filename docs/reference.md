@@ -1262,6 +1262,22 @@ small result capsule rather than a general-purpose vector-tile replacement.
 
 ### OSM schema compatibility
 
+OSM schema v6 uses the place name as the result title and returns population
+when available. For same-type localities with the same normalized name, the
+resolver prefers the larger recorded population. The builder now omits empty
+display strings from OSM records. Treat optional fields as absent when empty.
+Set `overrides.omitEmptyDisplayFields` to `false` to keep empty strings.
+Generic indexes retain the previous default. Zero, false and structured
+values survive either setting. The existing page and JSON readers support
+both forms.
+
+The updated JavaScript resolver skips a second population search on complete
+place pages. On an unrestricted multiword miss it can also verify a unique
+autocomplete record against its stored primary name. These query changes can
+run on existing indexes. Rebuilding or compacting each shard applies the new
+display fields and storage savings to its older records. See the
+[local size and query comparison](osm-geo-benchmarks.md#osm-schema-v6-comparison).
+
 Runtime intent code degrades to generic text/geo routing when optional
 artifacts are missing, but indexed data cannot be invented. Typed details,
 constraint verification, wildcard brand-route cells, and result geometry need

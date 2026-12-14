@@ -787,6 +787,88 @@ test("OSM exact locality search returns the city instead of matching addresses",
   assert.deepEqual(warm.stats.trace.spans, []);
 });
 
+test("OSM recovers a unique full name only on an unrestricted first-page miss", async () => {
+  const q = "Casino de Monte-Carlo";
+  const hit = { id: "node/1", name: "Casino de Monte Carlo" };
+  const match = { text: hit.name, count: 1, doc: 0, full: true };
+  const engine = {
+    async search() { return { total: 0, results: [] }; },
+    async authorityLookup() { return { matches: [match] }; },
+    async hydrateRows() { return [hit]; }
+  };
+  const response = await searchOsmQuery(engine, { q });
+  assert.equal(response.stats.plannerLane, "osmExactNameFallback");
+  assert.deepEqual(response.results, [hit]);
+  for (const extra of [
+    { page: 2 }, { filters: { facets: { type: ["cafe"] } } }, { geo: { box: {} } },
+    { shards: ["other"] }, { authority: false }, { includeResults: false }
+  ]) {
+    const result = await searchOsmQuery(engine, { q, ...extra });
+    assert.deepEqual(result.results, []);
+  }
+  for (const patch of [
+    { async hydrateRows() { return [{ name: "Another Casino" }]; } },
+    { async hydrateRows() { throw new Error("unavailable"); } },
+    { async authorityLookup() { return { matches: [{ ...match, count: 2 }] }; } },
+    { async authorityLookup() { return { matches: [{ ...match, full: false }] }; } }
+  ]) {
+    const result = await searchOsmQuery({ ...engine, ...patch }, { q });
+    assert.deepEqual(result.results, []);
+  }
+});
+
+test("OSM name recovery scopes generation lookup to one owner and hydrates the live ordinal", async () => {
+  const q = "Hôtel de Paris";
+  const calls = [];
+  const engine = {
+    async search() { return { total: 0, results: [] }; },
+    async authorityLookup() { return { matches: [{ text: q, full: true, count: 1, shards: ["monaco"] }] }; },
+    async suggest(params) {
+      calls.push(params.shards);
+      return { suggestions: [{ text: q, doc: 12, docShard: "monaco", generation: 2, count: 1 }] };
+    },
+    async hydrateRows(rows, context) {
+      calls.push([rows, context.shard, context.generation]);
+      return [{ name: q }];
+    }
+  };
+  const response = await searchOsmQuery(engine, { q });
+  assert.equal(response.results[0].name, q);
+  assert.deepEqual(calls, [["monaco"], [[[12, 0]], "monaco", 2]]);
+
+  const updated = await searchOsmQuery({
+    ...engine,
+    manifest: { generations: [{}, {}] },
+    authorityLookup: undefined,
+    async suggest() { return { suggestions: [{ text: q, doc: 8, generation: 1, count: 1 }] }; }
+  }, { q });
+  assert.equal(updated.results[0].name, q);
+  assert.deepEqual(calls.at(-1), [[[8, 0]], undefined, 1]);
+});
+
+test("OSM skips the population retry only for a complete, uncorrected place page", async () => {
+  for (const [extra, expectedCalls] of [
+    [{}, 1], [{ approximate: true }, 2], [{ total: 33 }, 2],
+    [{ correctedQuery: "Brouche" }, 2], [{ stats: { totalExact: false } }, 2]
+  ]) {
+    let calls = 0;
+    const engine = {
+      async search(params) {
+        calls++;
+        if (params.filters?.numbers?.population) return { total: 0, results: [] };
+        return {
+          approximate: false, total: 1,
+          results: [{ name: "Brouch", type: "village", lat: 49.7, lon: 6 }],
+          ...extra
+        };
+      }
+    };
+    const response = await searchOsmQuery(engine, { q: "Brouch" });
+    assert.equal(response.results[0].name, "Brouch");
+    assert.equal(calls, expectedCalls, JSON.stringify(extra));
+  }
+});
+
 test("OSM locality resolution prefers the populous bearer of a common name", async () => {
   const calls = [];
   const engine = {

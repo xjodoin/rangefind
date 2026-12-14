@@ -9283,6 +9283,16 @@ async function createGenerationalSearch(root, options, baseUrl) {
     const results = await hydrateMergedRows(pageRows);
 
     const response = mergedResponseShell(responses, results, page, size);
+    // A complete text window gives us every matching ordinal, including
+    // which tombstones actually matched. Count surviving rows before paging
+    // so locality resolution can trust a short page even on updated shards.
+    if (tombstoneTotal && q && !activeParams.facets && responses.every(item => (
+      item.approximate === false && item.stats?.totalExact !== false
+      && item.total === item.results?.length
+    ))) {
+      response.total = merged.length;
+      response.approximate = false;
+    }
     // Each generation applies the authority prior to its own candidates before
     // the merge (linkRank is normalized per generation); surface that in the
     // merged stats so the federation lane is as observable as the monolithic one.
