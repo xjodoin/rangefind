@@ -119,6 +119,11 @@ function cleanText(value) {
 }
 
 function firstCategory(tags) {
+  // Airports can also carry a generic place label. Keep them eligible for
+  // airport searches without changing the priority of cities and towns.
+  if (tags.get("place") === "locality" && tags.get("aeroway") === "aerodrome") {
+    return { category: "aeroway", type: "aerodrome" };
+  }
   for (const key of CATEGORY_KEYS) {
     const value = tags.get(key);
     if (value && !NOISE_TYPES.has(value)) return { category: key, type: value };

@@ -237,7 +237,8 @@ Parity: the OSM suite (`node rust/tools/parity/osm_fixtures.mjs`, then
 `cargo test --release --test osm_parity` and `node rust/tools/wasm/osm_parity.mjs`)
 records 3,223 calls on a Luxembourg index built from the local extract (single
 and 3-shard), the synthetic indexes the JS tests use, and replays of the JS
-unit tests — 10,871 comparisons, natively and in wasm. CI runs the parts that
+unit tests. Native Rust checks over 10,800 comparisons, including engine calls.
+WebAssembly checks the 3,223 responses. CI runs the parts that
 need no OSM extract. The supporting modules have their own fixtures
 (`rust/tools/fixtures/osm_modules.mjs`, about 90,000 cases).
 

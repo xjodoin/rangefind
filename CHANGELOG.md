@@ -31,6 +31,7 @@
 - Correct sorted results with missing values, booleans and ties across pages,
   multi-term bundle selection and lazy facet loading. Older sort indexes
   fall back to exact evaluation where needed.
+- Keep airports tagged as both a locality and an aerodrome searchable by airport type.
 - Release idle WebAssembly engines after a request fails to serialize.
 
 ## 0.5.2 — 2026-11-23

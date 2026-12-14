@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { scanPbf } from "../scripts/osm_pbf.mjs";
 import { extractOsmPlaces } from "../scripts/osm_fixture.mjs";
-import { boundaryContourGeometry, enrichDocLocality } from "../src/integrations/osm/documents.js";
+import { boundaryContourGeometry, enrichDocLocality, placeDoc } from "../src/integrations/osm/documents.js";
 import { assembleRings, createLocalityIndex } from "../src/integrations/osm/locality_index.js";
 
 // --- minimal OSM PBF encoder (enough for scanPbf's subset) -----------------
@@ -362,6 +362,17 @@ test("boundaryContourGeometry simplifies, prunes islets, and encodes multi-ring 
   // Broken coordinates discard the ring, never the extraction.
   assert.equal(boundaryContourGeometry([Float64Array.from([91, 0, 91, 1, 92, 1, 91, 0])]), null);
   assert.equal(boundaryContourGeometry([]), null);
+});
+
+test("an airport tagged as a locality remains searchable as an aerodrome", () => {
+  const tags = new Map([["name", "Aéroport de Luxembourg"], ["name:en", "Luxembourg Airport"],
+    ["place", "locality"], ["aeroway", "aerodrome"]]);
+  const airport = placeDoc("way", 389958279, 49.6267, 6.2112, tags);
+  assert.equal(airport.category, "aeroway");
+  assert.equal(airport.type, "aerodrome");
+  assert.ok(airport.aliases.includes("Luxembourg Airport"));
+  tags.delete("aeroway");
+  assert.equal(placeDoc("node", 1, 49.63, 6.21, tags).type, "locality");
 });
 
 test("enrichDocLocality stamps city and search text without touching addresses", () => {
