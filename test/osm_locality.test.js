@@ -346,6 +346,9 @@ test("boundaryContourGeometry simplifies, prunes islets, and encodes multi-ring 
   assert.deepEqual(single.bbox, [45.0, -73.2, 45.2, -73.0]);
   assert.deepEqual(single.geometry.bbox, [-73.2, 45.0, -73.0, 45.2]);
 
+  const large = boundaryContourGeometry([flatSquare(45, -73, 46, -72, 40_000)]);
+  assert.deepEqual(large.bbox, [45, -73, 46, -72]);
+
   // A second island keeps the contour a MultiPolygon; a speck far below half
   // a percent of the main ring's extent is display noise and is dropped.
   const multi = boundaryContourGeometry([

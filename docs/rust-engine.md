@@ -325,7 +325,7 @@ five times. Reproduce with `rangefind-rs bench` and
   file handles, as the JS runtime does after a cache reset). It is slightly slower warm, because each
   call serializes parameters and the response as JSON across the boundary,
   which dominates sub-millisecond cached queries.
-- **Size is the tradeoff in browsers.** The wasm module is 1.4 MB gzipped (engine plus OSM layer)
+- **Size is the tradeoff in browsers.** The wasm module is about 1.75 MB gzipped (engine plus OSM layer)
   (`npm run build:wasm -- --small` is about 24% smaller and 20% slower), against 128 KB
   for `dist/runtime.browser.js`. For a typical website the JS runtime remains
   the lighter choice. Use wasm when cold-query CPU matters (large indexes,

@@ -61,6 +61,7 @@ function callShape(method, args) {
 export function prunedManifest(manifest) {
   if (!manifest || typeof manifest !== "object") return null;
   const out = {};
+  if (Array.isArray(manifest.generations)) out.generations = [];
   if (manifest.features !== undefined) out.features = manifest.features;
   if (manifest.facets && typeof manifest.facets === "object") {
     out.facets = Object.fromEntries(Object.keys(manifest.facets).map(key => [key, {}]));

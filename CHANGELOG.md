@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-14
+
+### Added
+
+- The Rust query engine reads the same indexes as JavaScript, including OSM,
+  sharded and generational indexes. Use the optional `rangefind/wasm` export
+  in JavaScript. The native library, C ABI and CLI ship as source in the
+  GitHub release. JavaScript remains the default engine and builds the indexes.
+- OSM extraction schema 12 adds simplified municipal boundary contours.
+  Large rings are processed without passing every vertex as a function argument.
+
+### Changed
+
+- OSM integration schema 6 omits empty display strings, uses the place name
+  as the title and returns recorded population. Set
+  `overrides.omitEmptyDisplayFields` to `false` to retain empty strings.
+  Existing indexes remain readable. Rebuild or compact to update stored rows.
+- New OSM indexes were 14.2% smaller in a comparison across 406,334 documents
+  from Luxembourg, Liechtenstein and Monaco. Complete place pages avoid an
+  extra population lookup. See [the benchmark](docs/osm-geo-benchmarks.md#osm-schema-v6-comparison).
+
+### Fixed
+
+- Prefer larger same-name localities of the same type. Recover a unique
+  primary name on unrestricted multiword misses and count live text matches
+  correctly when all generations return complete pages.
+- Correct sorted results with missing values, booleans and ties across pages,
+  multi-term bundle selection and lazy facet loading. Older sort indexes
+  fall back to exact evaluation where needed.
+- Release idle WebAssembly engines after a request fails to serialize.
+
 ## 0.5.2 — 2026-11-23
 
 ### Fixed

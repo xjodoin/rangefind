@@ -403,6 +403,7 @@ export function boundaryContourGeometry(flatRings) {
   for (const flat of flatRings || []) {
     if (!flat || flat.length < 8) continue;
     const points = [];
+    let minLat = Infinity, minLon = Infinity, maxLat = -Infinity, maxLon = -Infinity;
     let valid = true;
     for (let i = 0; i < flat.length; i += 2) {
       const lat = Number(flat[i]);
@@ -412,14 +413,17 @@ export function boundaryContourGeometry(flatRings) {
         valid = false;
         break;
       }
+      // Large administrative rings exceed the argument limit of Math.max(...values).
+      minLat = Math.min(minLat, lat);
+      minLon = Math.min(minLon, lon);
+      maxLat = Math.max(maxLat, lat);
+      maxLon = Math.max(maxLon, lon);
       points.push({ lat, lon });
     }
     if (!valid || points.length < 4) continue;
-    const lats = points.map(point => point.lat);
-    const lons = points.map(point => point.lon);
     rings.push({
-      points,
-      span: (Math.max(...lats) - Math.min(...lats)) * (Math.max(...lons) - Math.min(...lons))
+      points, minLat, minLon, maxLat, maxLon,
+      span: (maxLat - minLat) * (maxLon - minLon)
     });
   }
   if (!rings.length) return null;
@@ -427,9 +431,8 @@ export function boundaryContourGeometry(flatRings) {
   const kept = rings
     .filter(ring => ring.span >= rings[0].span * 0.005)
     .slice(0, BOUNDARY_CONTOUR_MAX_RINGS);
-  const spans = kept.flatMap(ring => ring.points);
-  const spanLat = Math.max(...spans.map(point => point.lat)) - Math.min(...spans.map(point => point.lat));
-  const spanLon = Math.max(...spans.map(point => point.lon)) - Math.min(...spans.map(point => point.lon));
+  const spanLat = Math.max(...kept.map(ring => ring.maxLat)) - Math.min(...kept.map(ring => ring.minLat));
+  const spanLon = Math.max(...kept.map(ring => ring.maxLon)) - Math.min(...kept.map(ring => ring.minLon));
   const tolerance = Math.max(0.0001, Math.max(spanLat, spanLon) / 1024);
   const encoded = [];
   let minLat = Infinity;

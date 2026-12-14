@@ -1292,8 +1292,8 @@ Generic indexes retain the previous default. Zero, false and structured
 values survive either setting. The existing page and JSON readers support
 both forms.
 
-The updated JavaScript resolver skips a second population search on complete
-place pages. On an unrestricted multiword miss it can also verify a unique
+The JavaScript and Rust resolvers skip a second population search on complete
+place pages. On an unrestricted multiword miss they can verify a unique
 autocomplete record against its stored primary name. These query changes can
 run on existing indexes. Rebuilding or compacting each shard applies the new
 display fields and storage savings to its older records. See the

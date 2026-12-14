@@ -349,12 +349,24 @@ impl GenerationalEngine {
         if !q.is_empty() {
             merged.sort_by(compare_merged_ties);
         }
+        let live_count = merged.len();
         let page_rows = js_slice(merged, offset, offset + size);
         let mut results = self.hydrate_merged_rows(&page_rows).await?;
         let refs: Vec<&Value> = responses.iter().collect();
         let corrected = first_correction(&refs).map(|(corrected, _)| corrected);
         self.apply_merged_highlights(&active, &q, &mut results, corrected.as_ref());
         let mut response = self.merged_response_shell(&refs, results, page, size);
+        // Every child returned every match. Count only tombstones in the
+        // match set, before slicing the surviving rows into pages.
+        if self.tombstone_total > 0 && !q.is_empty() && !truthy(active.get("facets").unwrap_or(&NULL))
+            && responses.iter().all(|item| {
+                item["approximate"] == false && item["stats"]["totalExact"] != false
+                    && item["total"].as_f64() == Some(results_of(item).len() as f64)
+            })
+        {
+            response.insert("total".into(), unum(live_count));
+            response.insert("approximate".into(), Value::Bool(false));
+        }
         if let Some(stats) = response.get_mut("stats").and_then(Value::as_object_mut) {
             merge_boost_stats(stats, &refs);
         }

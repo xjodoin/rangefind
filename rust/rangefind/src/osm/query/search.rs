@@ -1253,6 +1253,67 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     ))
 }
 
+// Only a unique primary name can recover an unrestricted first-page miss.
+// The winning ordinal belongs to one shard and, for updates, one generation.
+async fn recover_exact_name(ctx: &Ctx<'_>, params: &Value, response: &Value) -> Option<Value> {
+    if response["total"].as_f64() != Some(0.0) || response["results"].as_array().is_some_and(|rows| !rows.is_empty())
+        || number_nullish(field(params, "page"), 1.0) != 1.0 || !nullish(field(params, "shards"))
+        || ["geo", "near", "filters", "facets", "vector", "sort"].iter().any(|key| is_truthy(field(params, key)))
+        || params["includeResults"] == false || params["authority"] == false || !ctx.has("hydrateRows")
+    {
+        return None;
+    }
+    let q = params["q"].as_str()?;
+    let name = fold(q);
+    if !name.contains(' ') || has_ascii_digit(&name) {
+        return None;
+    }
+    let unique = |items: &Value, full: bool| -> Option<Value> {
+        let mut exact = items.as_array()?.iter().filter(|item| {
+            (!full || is_truthy(field(item, "full"))) && fold_value(field(item, "text")) == name
+        });
+        let item = exact.next()?;
+        (exact.next().is_none() && item["count"].as_f64() == Some(1.0)).then(|| item.clone())
+    };
+    let mut candidate = Value::Null;
+    if !ctx.manifest["generations"].is_array() {
+        let lookup = authority_lookup_cached(ctx, q).await.ok()?;
+        candidate = unique(&lookup["matches"], true)?;
+        if candidate["doc"].is_null() && candidate["shards"].as_array()?.len() != 1 {
+            return None;
+        }
+    }
+    if candidate["doc"].is_null() {
+        if !ctx.has("suggest") {
+            return None;
+        }
+        let mut request = json!({ "q": q, "size": 8 });
+        if let Some(shards) = candidate.get("shards") {
+            request["shards"] = shards.clone();
+        }
+        let local = ctx.suggest(request).await.ok()?;
+        candidate = unique(&local["suggestions"], false)?;
+    }
+    if candidate["doc"].is_null() {
+        return None;
+    }
+    let mut item = json!({ "doc": candidate["doc"], "docShard": candidate["docShard"], "generation": candidate["generation"] });
+    hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
+    let hit = item.get("result")?;
+    if fold_value(field(hit, "name")) != name {
+        return None;
+    }
+    let mut stats = stats_of(response);
+    stats.insert("plannerLane".into(), json!("osmExactNameFallback"));
+    for key in ["exact", "topKProven", "totalExact"] {
+        stats.insert(key.into(), Value::Bool(false));
+    }
+    Some(json!({
+        "total": 1, "page": 1, "size": params["size"], "approximate": true,
+        "results": [hit], "resolvedQuery": hit["name"], "stats": stats
+    }))
+}
+
 /// `searchOsmQuery(engine, rawParams)`.
 pub async fn search_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     if is_truthy(field(raw, "route")) {
@@ -1266,7 +1327,7 @@ pub async fn search_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let params = with_constraint_filters(params, &parsed.constraints, ctx);
     let response = search_osm_query_base(ctx, &params).await?;
     if !active {
-        return Ok(response);
+        return Ok(recover_exact_name(ctx, &params, &response).await.unwrap_or(response));
     }
     constrained_response(&response, &parsed.constraints, raw, requested_size)
 }

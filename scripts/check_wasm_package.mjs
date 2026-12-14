@@ -23,6 +23,11 @@ if (readFileSync(glue, "utf8") !== readFileSync(source, "utf8")) {
   process.exit(1);
 }
 const { createWasmSearch, loadRangefindWasm } = await import(glue.href);
-await loadRangefindWasm();
+const wasmExports = await loadRangefindWasm();
+const version = wasmExports.rf_version();
+const nativeVersion = [version >>> 16, (version >>> 8) & 255, version & 255].join(".");
+if (nativeVersion !== pkg.version) {
+  throw new Error(`Wasm version ${nativeVersion} differs from package version ${pkg.version}`);
+}
 if (typeof createWasmSearch !== "function") process.exit(1);
 console.log(`wasm package ok (${statSync(wasm).size} bytes)`);

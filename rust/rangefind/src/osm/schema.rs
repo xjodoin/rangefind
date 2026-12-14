@@ -9,7 +9,7 @@ use crate::osm::constraints::js::{is_truthy, js_number, nullish, prop, spread_in
 use crate::util::json::{num, truthy};
 
 /// `OSM_INTEGRATION_SCHEMA_VERSION`.
-pub const OSM_INTEGRATION_SCHEMA_VERSION: u32 = 5;
+pub const OSM_INTEGRATION_SCHEMA_VERSION: u32 = 6;
 
 /// `OSM_DISPLAY_FIELDS`.
 pub const OSM_DISPLAY_FIELDS: &[&str] = &[
@@ -33,6 +33,7 @@ pub const OSM_DISPLAY_FIELDS: &[&str] = &[
     "bbox",
     "address_count",
     "sample_count",
+    "population",
     "prominence",
     "details",
     "geometry",
@@ -96,6 +97,8 @@ pub fn create_osm_index_config(options: &Value) -> Value {
     let output = or_default("output", "public/rangefind");
     let canonical = strings(OSM_CANONICAL_TYPES);
     let build_progress = js_number(nullish(prop(options, "buildProgressLogMs"), Some(&json!(15000))));
+    let mut display: Vec<Value> = OSM_DISPLAY_FIELDS.iter().map(|name| json!(name)).collect();
+    display.push(json!({ "name": "title", "path": "name" }));
     let mut config = json!({
         "meta": meta,
         "input": input,
@@ -169,16 +172,17 @@ pub fn create_osm_index_config(options: &Value) -> Value {
         }],
         "geoCapsules": true,
         "geoCapsuleFields": [
-            "id", "name", "address", "house_number", "street", "unit", "suburb",
+            "id", "title", "name", "address", "house_number", "street", "unit", "suburb",
             "city", "district", "state", "postcode", "country", "url", "category",
             "source", "type", "lat", "lon", "bbox", "address_count", "sample_count",
-            "prominence", "details", "geometry"
+            "population", "prominence", "details", "geometry"
         ],
         "suggest": [
             { "path": "search_name", "weightPath": "population" },
             { "path": "aliases", "weightPath": "population" }
         ],
-        "display": strings(OSM_DISPLAY_FIELDS),
+        "omitEmptyDisplayFields": true,
+        "display": display,
         "buildProgressLogMs": num(build_progress)
     });
     let map = config.as_object_mut().expect("config object");

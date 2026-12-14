@@ -269,7 +269,10 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                 Some(stats) if truthy_value(stats) => stats.clone(),
                 _ => json!({}),
             };
-            if !postal_intent && number(field(&response, "total")) > 0.0 && type_priority(resolved.as_ref().and_then(|r| field(r, "type"))) <= 2.0 {
+            let complete_page = response["approximate"] == false && response["stats"]["totalExact"] != false
+                && !is_truthy(field(&response, "correctedQuery"))
+                && response["total"].as_f64() == response["results"].as_array().map(|rows| rows.len() as f64);
+            if !postal_intent && !complete_page && number(field(&response, "total")) > 0.0 && type_priority(resolved.as_ref().and_then(|r| field(r, "type"))) <= 2.0 {
                 let mut request = Obj::new();
                 request.insert("q".into(), Value::String(surface.to_string()));
                 request.insert("filters".into(), json!({ "facets": { "category": ["place"] }, "numbers": { "population": { "min": 25000 } } }));

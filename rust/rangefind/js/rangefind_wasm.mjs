@@ -509,8 +509,11 @@ export async function createWasmSearch(options = {}) {
   let handle = null;
   const call = (method, params) => {
     if (closed) return Promise.reject(new Error("Rangefind engine is closed."));
-    session.owner = handle;
-    return session.call(engineId, method, params);
+    const pending = session.call(engineId, method, params);
+    // Serialization can reject before a waiter exists and pump() runs.
+    // Pin the handle only for operations that still need a completion.
+    if (session.waiters.size) session.owner = handle;
+    return pending;
   };
   handle = {
     summary: opened.summary,
