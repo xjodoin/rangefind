@@ -12,7 +12,8 @@
 
 import { closeSync, fstatSync, fsyncSync, openSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { routePortalColumns } from "../src/route_portals.js";
-import { scanPbf } from "./osm_pbf.mjs";
+import { nativeIndexer } from "../src/native_indexer.js";
+import { roadScanner } from "./native_roads.mjs";
 
 export const ROAD_SOURCE_FORMAT = "rfroutesrc-v8";
 
@@ -2064,6 +2065,7 @@ export function collectFederationPortals({ junctionIds, usedIds, graphNodeByUsed
 export function extractRoadGraph(pbfPath, options = {}) {
   const log = options.log || (() => {});
   const profileName = options.profile || "car";
+  const scanPbf = roadScanner(pbfPath, options.roadCache, log);
   const profile = PROFILES[profileName];
   if (!profile) throw new Error(`Unknown routing profile "${profileName}" (car, bike, foot).`);
   const classTable = Object.keys(profile.speeds);
@@ -2733,6 +2735,9 @@ export function extractRoadGraph(pbfPath, options = {}) {
   kindCode = null;
   kindFaces = null;
   exitRefByNode.clear();
+  // V8 cannot see all native allocations. Release the spent way tables
+  // before expanding turns in a country-scale worker.
+  if (nativeIndexer && edgeFrom.length > 250_000) options.collectGarbage?.("ways");
 
   // A painted centre turn lane is a left turn the road allows and the two
   // drawn lines deny. Opened before turn handling, so restrictions and turn
@@ -2886,6 +2891,7 @@ export function extractRoadGraph(pbfPath, options = {}) {
     geomBytes = null;
     laneOffsets = null;
     laneBytes = null;
+    if (nativeIndexer && prepared.edgeFrom.length > 250_000) options.collectGarbage?.("turns");
     return filterLargestScc(prepared, log);
   }
 
@@ -4013,7 +4019,10 @@ export function filterLargestScc(graph, log) {
   // Keep both CSR traversals and their DFS scratch in a block so they become
   // unreachable before the retained component is materialized. For Brazil
   // this releases roughly two GiB at exactly the former peak boundary.
-  {
+  if (nativeIndexer && graph.edgeFrom instanceof Uint32Array && graph.edgeTo instanceof Uint32Array) {
+    ({ component, componentCount, bestComponent, bestSize } =
+      nativeIndexer.components(nodeCount, graph.edgeFrom, graph.edgeTo));
+  } else {
     const forward = buildCsr(nodeCount, graph.edgeFrom, graph.edgeTo);
     const backward = buildCsr(nodeCount, graph.edgeTo, graph.edgeFrom);
     const order = new Uint32Array(nodeCount);

@@ -10,7 +10,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gzipSync as portableGzip } from "node:zlib";
+import { nativeIndexer, indexGzip } from "./native_indexer.js";
 import { createPackWriter, finalizePackWriter, writePackedShard } from "./packs.js";
 import {
   MinHeap,
@@ -348,6 +349,31 @@ function boundaryClique(
   limitTable
 ) {
   if (boundary.length < 2) return new Uint32Array(0);
+  if (nativeIndexer && limitTable) {
+    // Send one cell at a time. Intern returned limits in exactly the same
+    // order as the portable builder, including ties between equal paths.
+    let limits;
+    for (let i = 0; i < edgeLimits.length; i++) {
+      const limit = edgeLimits[i];
+      if (!limit) continue;
+      limits ??= new Uint32Array(edgeLimits.length * 4);
+      limits[4 * i] = limit.heightCm;
+      limits[4 * i + 1] = limit.widthCm;
+      limits[4 * i + 2] = limit.lengthCm;
+      limits[4 * i + 3] = limit.weightKg;
+    }
+    const raw = nativeIndexer.shortcuts(rowStart, targets, weights, Uint32Array.from(boundary),
+      edgeFlagsAlong, limits || new Uint32Array(0), nodeCount >= heaps.radixMinNodes);
+    const result = new Uint32Array(raw.length / 8 * 5);
+    for (let i = 0, j = 0; i < raw.length; i += 8) {
+      result[j++] = globalNodes ? globalNodes[raw[i]] : globalOffset + raw[i];
+      result[j++] = globalNodes ? globalNodes[raw[i + 1]] : globalOffset + raw[i + 1];
+      result[j++] = raw[i + 2];
+      result[j++] = limitTable.idFor(raw[i + 3], raw[i + 4], raw[i + 5], raw[i + 6]);
+      result[j++] = raw[i + 7];
+    }
+    return result;
+  }
   arenas.ensure(nodeCount);
   const { dist, boundaryMask, witnessed } = arenas;
   const heap = nodeCount >= heaps.radixMinNodes ? heaps.radix : heaps.binary;
@@ -394,6 +420,7 @@ function boundaryClique(
 }
 
 export function buildRouteGraph(graph, outDir, options = {}) {
+  const gzipSync = options.nativeCompression === false ? portableGzip : indexGzip;
   const leafNodes = Math.max(64, Math.floor(options.leafNodes ?? 1280));
   const fanout = Math.max(2, Math.floor(options.fanout ?? 8));
   // A small top keeps the always-fetched top overlay tiny; deeper levels
@@ -881,6 +908,11 @@ export function buildRouteGraph(graph, outDir, options = {}) {
   for (let leaf = 0; leaf < leaves.length; leaf++) {
     const [start, end] = leaves[leaf];
     const size = end - start;
+    // Native compression allocates fewer JS objects, so V8 may otherwise
+    // keep hundreds of MB of spent leaf buffers until overlay construction.
+    if (nativeIndexer && options.releaseSource && leaf && leaf % 512 === 0) {
+      options.collectGarbage?.("leaf-batch");
+    }
     const cellLat = latE7.subarray(start, end);
     const cellLon = lonE7.subarray(start, end);
     const rowStart = new Uint32Array(size + 1);

@@ -45,3 +45,4 @@ site/_site/
 rust/target/
 rust/rangefind/target/
 rust/rangefind/js/rangefind_wasm.wasm
+/rust/indexer/rangefind_indexer.node
