@@ -1803,6 +1803,51 @@ function streetIdentity(value) {
   return /^[a-z0-9 ]+$/u.test(text) ? normalizeAddressKey(text) : text;
 }
 
+function siteKey(row) {
+  if (!row.house_number || !row.street || !Number.isFinite(row.lat) || !Number.isFinite(row.lon)) return null;
+  const street = streetIdentity(row.street);
+  if (!street || !String(row.house_number).trim()) return null;
+  return JSON.stringify([String(row.house_number).trim().toLowerCase(), street, String(row.unit ?? "").trim().toLowerCase()]);
+}
+
+// Preview hits keep their ranking and location annotations. Resolve the
+// owning generation and shard before copying only the deferred fields.
+export async function hydrateOsmDetails(engine, rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!row.detailsPending) continue;
+    const key = JSON.stringify([row.shard, row.generation]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  }
+  await Promise.all([...groups.values()].map(async group => {
+    const { shard, generation } = group[0];
+    const docs = await engine.hydrateRows(group.map(row => [row.index, row.score ?? 0]), { shard, generation, preview: false });
+    for (const [i, row] of group.entries()) {
+      const doc = docs[i];
+      if (!doc || doc.id !== row.id || doc.detailsPending) throw new Error("Rangefind place details unavailable.");
+      if (doc.details != null) row.details = doc.details;
+      if (doc.geometry != null) row.geometry = doc.geometry;
+      delete row.detailsPending;
+    }
+  }));
+}
+
+async function resolveSiteDetails(engine, response, all) {
+  const rows = response.results || [];
+  if (!rows.some(row => row.detailsPending)) return;
+  if (all) return hydrateOsmDetails(engine, rows);
+  // Contact fields and level are needed only when two rows might collapse.
+  const sites = new Map();
+  for (const row of rows) {
+    const key = siteKey(row);
+    if (!key) continue;
+    if (!sites.has(key)) sites.set(key, []);
+    sites.get(key).push(row);
+  }
+  await hydrateOsmDetails(engine, [...sites.values()].filter(group => group.length > 1).flat());
+}
+
 function collapseSiteDuplicates(response) {
   const results = response.results || [];
   if (results.length < 2) return response;
@@ -1810,12 +1855,10 @@ function collapseSiteDuplicates(response) {
   const dropped = new Set();
   let places = 0;
   for (const [index, row] of results.entries()) {
-    if (!row.house_number || !row.street || !Number.isFinite(row.lat) || !Number.isFinite(row.lon)) continue;
-    const street = streetIdentity(row.street);
-    if (!street || !String(row.house_number).trim()) continue;
+    const site = siteKey(row);
+    if (!site) continue;
     // Units and levels must match even if present on only one row.
-    const key = JSON.stringify([String(row.house_number).trim().toLowerCase(), street,
-      String(row.unit ?? "").trim().toLowerCase(), String(row.details?.level ?? "")]);
+    const key = JSON.stringify([site, String(row.details?.level ?? "")]);
     const group = groups.get(key) || [];
     let skip = false;
     for (const prior of group) {
@@ -3203,6 +3246,7 @@ export async function searchAlongRouteOsm(engine, rawParams = {}) {
   };
   params = withConstraintFilters(params, parsed.constraints, engine);
   const response = await engine.search(params);
+  await resolveSiteDetails(engine, response, dynamicConstraints);
   const constrained = constrainedResponse(response, parsed.constraints, rawParams, requestedSize);
   return {
     ...constrained,
@@ -3280,6 +3324,7 @@ export async function searchOsmQuery(engine, rawParams = {}) {
   };
   params = withConstraintFilters(params, parsed.constraints, engine);
   const response = await searchOsmQueryBase(engine, params);
+  await resolveSiteDetails(engine, response, constraintsActive);
   if (!constraintsActive) return recoverExactName(engine, params, collapseSiteDuplicates(response));
   return constrainedResponse(response, parsed.constraints, rawParams, requestedSize);
 }

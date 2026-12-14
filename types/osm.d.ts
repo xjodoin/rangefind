@@ -2,7 +2,9 @@
 // Typings cover the primary surface; the module re-exports further
 // document/query helpers from documents.js, query.js, and schema.js.
 
-import type { SearchEngine, SearchParams, SearchResponse, SuggestResponse } from "./runtime.js";
+import type { SearchResult, SearchEngine, SearchParams, SearchResponse, SuggestResponse } from "./runtime.js";
+
+export function hydrateOsmDetails(engine: SearchEngine, rows: SearchResult[]): Promise<void>;
 
 export const OSM_INTEGRATION_SCHEMA_VERSION: number;
 export const OSM_DISPLAY_FIELDS: readonly string[];

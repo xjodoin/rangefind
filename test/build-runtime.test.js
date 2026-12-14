@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import test from "node:test";
+import { mixedPages } from "../rust/tools/parity/extra/mixed_pages.mjs";
 import { build } from "../src/builder.js";
 import { parseDocPagePointerPage } from "../src/doc_pages.js";
 import { parseDocPointerPage } from "../src/doc_pointers.js";
@@ -150,6 +151,38 @@ test("page-only indexes hydrate sparse, repeated and partial pages without dense
   assert.ok(paths.some(path => path.includes("/docs/pages/")));
   assert.ok(paths.some(path => path.includes("/docs/page-packs/")));
   assert.ok(paths.every(path => !/\/docs\/(pointers|packs)\//u.test(path)));
+});
+
+test("mixed 8/16/32 pages keep previews independent of sparse details, geometry and cache order", async t => {
+  const root = await mkdtemp(join(tmpdir(), "rangefind-extras-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const docs = Array.from({ length: 121 }, (_, i) => ({ id: String(i), title: "Test " + i }));
+  const manifest = { total: docs.length, directory: { root: "terms/root", pages: "terms/pages/" }, docs: await mixedPages(join(root, "rangefind"), docs) };
+  const server = await serveStatic(root);
+  t.after(() => server.close());
+  const options = { baseUrl: server.baseUrl, manifest };
+  const engine = await createSearch({ ...options, preview: true });
+  const rows = [0, 1, 8, 10, 11, 27, 29, 30, 96, 120, 0].map((n, score) => [n, score]);
+  const preview = await engine.hydrateRows(rows);
+  assert.ok(server.requests.every(r => !r.pathname.includes("extra-")));
+  for (const [i, row] of preview.entries()) {
+    assert.equal(row.id, String(rows[i][0]));
+    assert.equal(row.detailsPending, row.index % 3 ? undefined : true);
+    assert.equal(row._extra, undefined);
+    assert.equal(row.details, undefined);
+  }
+  const full = await engine.hydrateRows(rows, { preview: false });
+  assert.ok(server.requests.some(r => r.pathname.includes("extra-packs/")));
+  assert.deepEqual(full, await (await createSearch(options)).hydrateRows(rows));
+  assert.deepEqual(await engine.hydrateRows(rows), preview);
+  for (const row of full) {
+    assert.equal(row.details?.level, row.index % 3 ? undefined : row.index);
+    assert.equal(row.geometry?.path, row.index % 6 ? undefined : String(row.index));
+    assert.equal(row._extra, undefined);
+    assert.equal(row.detailsPending, undefined);
+  }
+  manifest.docs.pages.segments[1].page_start++;
+  await assert.rejects(createSearch(options), /Invalid Rangefind doc page segment/);
 });
 
 test("zero-hit typo recovery prioritizes the rare conflicting token", async () => {

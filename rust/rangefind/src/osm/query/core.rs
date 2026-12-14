@@ -738,6 +738,17 @@ fn same_site(row: &Value, other: &Value, named_pair: bool, both_civic: bool) -> 
     haversine_meters(number(row.get("lat")), number(row.get("lon")), number(other.get("lat")), number(other.get("lon"))) <= limit
 }
 
+pub fn site_key(row: &Value) -> Option<(String, String, String)> {
+    if !is_truthy(row.get("house_number")) || !is_truthy(row.get("street"))
+        || finite_number(row.get("lat")).is_none() || finite_number(row.get("lon")).is_none() {
+        return None;
+    }
+    let street = street_identity(&js_string(row.get("street")));
+    let number = trim(&js_string(row.get("house_number"))).to_lowercase();
+    let unit = row.get("unit").filter(|x| !x.is_null()).map(|x| trim(&js_string(Some(x))).to_lowercase()).unwrap_or_default();
+    (!street.is_empty() && !number.is_empty()).then_some((number, street, unit))
+}
+
 /// `collapseSiteDuplicates(response)`.
 pub fn collapse_site_duplicates(mut response: Value) -> Value {
     let Some(rows) = response["results"].as_array().filter(|rows| rows.len() >= 2) else { return response };
@@ -745,19 +756,9 @@ pub fn collapse_site_duplicates(mut response: Value) -> Value {
     let mut dropped = vec![false; rows.len()];
     let mut places = 0;
     for (index, row) in rows.iter().enumerate() {
-        if !is_truthy(row.get("house_number")) || !is_truthy(row.get("street"))
-            || finite_number(row.get("lat")).is_none() || finite_number(row.get("lon")).is_none() {
-            continue;
-        }
-        let street = street_identity(&js_string(row.get("street")));
-        if street.is_empty() || trim(&js_string(row.get("house_number"))).is_empty() {
-            continue;
-        }
-        let key = (
-            trim(&js_string(row.get("house_number"))).to_lowercase(), street,
-            row.get("unit").filter(|x| !x.is_null()).map(|x| trim(&js_string(Some(x))).to_lowercase()).unwrap_or_default(),
-            row["details"].get("level").filter(|x| !x.is_null()).map(|x| js_string(Some(x))).unwrap_or_default()
-        );
+        let Some(site) = site_key(row) else { continue };
+        let level = row["details"].get("level").filter(|x| !x.is_null()).map(|x| js_string(Some(x))).unwrap_or_default();
+        let key = (site, level);
         let group: &mut Vec<usize> = groups.entry(key).or_default();
         for &prior in group.iter() {
             if dropped[prior] {

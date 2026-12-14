@@ -2575,3 +2575,32 @@ test("OSM ranks an exact multilingual alias before a partial place name near an 
   assert.equal(response.results[0].name, "Green Hill");
   assert.equal(response.results[0].matchedAlias, q);
 });
+
+test("OSM previews hydrate collision candidates by owner and constraints before filtering", async () => {
+  const row = { name: "Dépanneur Vert", category: "shop", type: "convenience", house_number: "211",
+    street: "Boulevard Cartier Ouest", city: "Laval", postcode: "H7N 1A1", lat: 45.57, lon: -73.74,
+    detailsPending: true, shard: "qc", generation: 0, matchedAlias: "Green" };
+  const hits = [
+    { ...row, id: "node/1", index: 0 },
+    { ...row, id: "way/2", index: 1, street: "Bd Cartier Ouest" },
+    { ...row, id: "way/3", index: 2, house_number: "210", generation: 1 }
+  ];
+  const batches = [];
+  const engine = {
+    async search() { return { total: hits.length, results: structuredClone(hits) }; },
+    async hydrateRows(rows, context) {
+      assert.equal(context.shard, "qc");
+      assert.equal(context.preview, false);
+      batches.push([context.generation, rows.map(r => r[0])]);
+      return rows.map(([i]) => ({ id: hits[i].id, details: { phone: String(i), wheelchair: i === 2 ? "yes" : "no" } }));
+    }
+  };
+  const preview = await searchOsmQuery(engine, { q: "211 Cartier" });
+  assert.deepEqual(batches, [[0, [0, 1]]]);
+  assert.equal(preview.results.length, 3, "different phone numbers prevent false collapse");
+  assert.equal(preview.results[0].matchedAlias, "Green");
+  assert.equal(preview.results[2].detailsPending, true);
+  const filtered = await searchOsmQuery(engine, { q: "211 Cartier", constraints: { wheelchair: true } });
+  assert.deepEqual(filtered.results.map(r => r.id), ["way/3"]);
+  assert.equal(filtered.results[0].detailsPending, undefined);
+});

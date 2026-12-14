@@ -66,7 +66,7 @@ import {
 import { decodeSegmentRows, parseSegmentTerms } from "./segment_codec.js";
 import { groupRanges, shardKey } from "./shards.js";
 import { parseMultipartByteRanges, selectMultipartByteRanges } from "./http_ranges.js";
-import { shardBboxDistanceMeters, shardBoxIntersects } from "./geo_shard_routing.js";
+import { shardBboxDistanceMeters, shardBoxIntersects, shardCoverage } from "./geo_shard_routing.js";
 import {
   bestMainIndexTypoDistance,
   isTypoCorrectionToken,
@@ -576,8 +576,8 @@ export async function createSearch(options = {}) {
   const segmentRowsCache = new Map();
   const docPointerCache = new Map();
   const packedDocCache = new Map();
-  const docPagePointerCache = new Map();
-  const docPageCache = new Map();
+  const primaryPages = createPageReader(docPages, "docs/page-packs/");
+  const extraPages = manifest.docs?.extras ? createPageReader(manifest.docs.extras, "docs/extra-packs/") : null;
   const docValueCache = new Map();
   const docValueSortDirectoryCache = new Map();
   const docValueSortPageCache = new Map();
@@ -2400,147 +2400,206 @@ export async function createSearch(options = {}) {
     return Promise.all(indexes.map(index => packedDocCache.get(index)));
   }
 
-  function docPageSize() {
-    return Math.max(1, Number(docPages?.page_size || 0));
-  }
-
-  function docPageIndex(index) {
-    return Math.floor(index / docPageSize());
-  }
-
-  function decodeDocPagePayload(inflated, pageIndexValue) {
-    if (docPages.encoding !== DOC_PAGE_ENCODING) throw new Error(`Unsupported Rangefind doc page encoding ${docPages.encoding || "unknown"}.`);
-    return decodeDocPageColumns(inflated, docPages.fields || [], pageIndexValue * docPageSize());
-  }
-
-  function docPagePlan(indexes, context = {}) {
-    // A page-only shard has no single-document fallback. Preferences and
-    // overfetch budgets select between layouts only when both are available.
-    const hardForced = pageOnly || context.preferDocPages === "force";
-    const forced = hardForced || context.preferDocPages === true;
-    const adaptive = options.textDocPageHydration !== false
-      && (context.preferDocPages === "auto" || (context.preferDocPages == null && context.hasTextTerms));
-    if (!docPages?.pointers?.file || (!forced && !adaptive)) return null;
-    const unique = [...new Set(indexes)];
-    if (!unique.length && !pageOnly) return null;
-    const pages = [...new Set(unique.map(docPageIndex))].sort((a, b) => a - b);
-    const payloadDocs = pages.length * docPageSize();
-    const configuredMaxOverfetchDocs = Math.max(1, Number(docPages.max_overfetch_docs || 16));
-    const maxOverfetchDocs = forced
-      ? configuredMaxOverfetchDocs
-      : Math.max(1, Number(options.textDocPageMaxOverfetchDocs || configuredMaxOverfetchDocs));
-    const maxPayloadDocs = Math.max(docPageSize(), unique.length * maxOverfetchDocs);
-    if (!hardForced && payloadDocs > maxPayloadDocs) return null;
-    if (!forced) {
-      const pageFetchEstimate = pages.length * 2;
-      const packedFetchEstimate = unique.length * 3;
-      if (pageFetchEstimate >= packedFetchEstimate) return null;
-    }
-    return {
-      pages,
-      pageSize: docPageSize(),
-      payloadDocs,
-      uniqueDocs: unique.length,
-      adaptive: !forced,
-      forced: hardForced
-    };
-  }
-
-  async function loadDocPagePointers(pageIndexes) {
-    const pointerMeta = docPages?.pointers;
-    if (!pointerMeta?.file) throw new Error("Rangefind index is missing dense doc page pointers.");
-    const pending = [];
-    const unique = [...new Set(pageIndexes)];
-    for (const pageIndexValue of unique) {
-      if (docPagePointerCache.has(pageIndexValue)) continue;
-      if (pageIndexValue < 0 || pageIndexValue >= pointerMeta.count) throw new Error(`Rangefind doc page ${pageIndexValue} is outside the index.`);
-      let resolvePointer;
-      let rejectPointer;
-      const promise = new Promise((resolvePromise, rejectPromise) => {
-        resolvePointer = resolvePromise;
-        rejectPointer = rejectPromise;
-      });
-      promise.catch(() => {});
-      docPagePointerCache.set(pageIndexValue, promise);
-      const offset = pointerMeta.dataOffset + pageIndexValue * pointerMeta.recordBytes;
-      pending.push({
-        pageIndex: pageIndexValue,
-        entry: { pack: pointerMeta.file, offset, length: pointerMeta.recordBytes },
-        resolve: resolvePointer,
-        reject: rejectPointer
-      });
-    }
-
-    await readRangeGroups(
-      rangeGroups(pending, "docPagePointers"),
-      group => new URL(group.pack, baseUrl),
-      (group, buffer) => {
-        for (const item of group.items) {
-          const pointer = decodeDocPagePointerRecord(buffer, item.entry.offset - group.start, pointerMeta, pointerMeta.pack_table || []);
-          item.resolve(pointer);
-        }
-      },
-      (group, error) => {
-        for (const item of group.items) {
-          docPagePointerCache.delete(item.pageIndex);
-          item.reject(error);
-        }
+  // The preview and optional sparse detail columns have independent ordinal
+  // spaces, pointer tables, and caches. A segment may end on a short page.
+  function createPageReader(docPages, defaultPath) {
+    const docPagePointerCache = new Map();
+    const docPageCache = new Map();
+    const packsPath = docPages?.packs_path || defaultPath;
+    const segments = docPages?.segments?.length ? docPages.segments
+      : [{ start: 0, page_start: 0, page_size: docPages?.page_size ?? 1 }];
+    for (const [i, row] of segments.entries()) {
+      const prev = segments[i - 1];
+      const expected = prev ? prev.page_start + Math.ceil((row.start - prev.start) / prev.page_size) : 0;
+      if (!Number.isSafeInteger(row.start) || !Number.isSafeInteger(row.page_size) || row.page_size < 1
+        || (prev ? row.start <= prev.start : row.start !== 0) || row.page_start !== expected) {
+        throw new Error("Invalid Rangefind doc page segment.");
       }
-    );
-  }
-
-  async function loadDocPages(indexes, plan) {
-    await loadDocPagePointers(plan.pages);
-    const pending = [];
-    for (const pageIndexValue of plan.pages) {
-      if (docPageCache.has(pageIndexValue)) continue;
-      let resolvePage;
-      let rejectPage;
-      const promise = new Promise((resolvePromise, rejectPromise) => {
-        resolvePage = resolvePromise;
-        rejectPage = rejectPromise;
-      });
-      promise.catch(() => {});
-      docPageCache.set(pageIndexValue, promise);
-      const entry = await docPagePointerCache.get(pageIndexValue);
-      pending.push({ pageIndex: pageIndexValue, entry, resolve: resolvePage, reject: rejectPage });
+    }
+    function segment(index, key) {
+      let low = 0;
+      let high = segments.length;
+      while (low + 1 < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (segments[mid][key] <= index) low = mid;
+        else high = mid;
+      }
+      return segments[low];
+    }
+    function docPageIndex(index) {
+      const row = segment(index, "start");
+      return row.page_start + Math.floor((index - row.start) / row.page_size);
+    }
+    function firstDoc(page) {
+      const row = segment(page, "page_start");
+      return row.start + (page - row.page_start) * row.page_size;
     }
 
-    await readRangeGroups(
-      rangeGroups(pending, "docPages"),
-      group => new URL(`docs/page-packs/${group.pack}`, baseUrl),
-      async (group, compressed) => {
-        await Promise.all(group.items.map(async (item) => {
-          const inflated = await inflateGroupItem(compressed, group.start, item, `doc page ${item.pageIndex}`);
-          item.resolve(traceSpanSync("docPages.decode", () => decodeDocPagePayload(inflated, item.pageIndex)));
-        }));
-      },
-      (group, error) => {
-        for (const item of group.items) {
-          docPageCache.delete(item.pageIndex);
-          item.reject(error);
-        }
-      }
-    );
+    function decodeDocPagePayload(inflated, pageIndexValue) {
+      if (docPages.encoding !== DOC_PAGE_ENCODING) throw new Error(`Unsupported Rangefind doc page encoding ${docPages.encoding || "unknown"}.`);
+      return decodeDocPageColumns(inflated, docPages.fields || [], firstDoc(pageIndexValue));
+    }
 
-    return Promise.all(indexes.map(async (index) => {
-      const pageIndexValue = docPageIndex(index);
-      const page = await docPageCache.get(pageIndexValue);
-      const doc = page[index - pageIndexValue * plan.pageSize];
-      if (!doc) throw new Error(`Rangefind doc page ${pageIndexValue} is missing document ${index}.`);
-      return doc;
-    }));
+    function docPagePlan(indexes, context = {}) {
+      // A page-only shard has no single-document fallback. Preferences and
+      // overfetch budgets select between layouts only when both are available.
+      const hardForced = pageOnly || context.preferDocPages === "force";
+      const forced = hardForced || context.preferDocPages === true;
+      const adaptive = options.textDocPageHydration !== false
+        && (context.preferDocPages === "auto" || (context.preferDocPages == null && context.hasTextTerms));
+      if (!docPages?.pointers?.file || (!forced && !adaptive)) return null;
+      const unique = [...new Set(indexes)];
+      if (!unique.length && !pageOnly) return null;
+      const pages = [...new Set(unique.map(docPageIndex))].sort((a, b) => a - b);
+      const payloadDocs = pages.reduce((sum, page) => sum + segment(page, "page_start").page_size, 0);
+      const configuredMaxOverfetchDocs = Math.max(1, Number(docPages.max_overfetch_docs || 16));
+      const maxOverfetchDocs = forced
+        ? configuredMaxOverfetchDocs
+        : Math.max(1, Number(options.textDocPageMaxOverfetchDocs || configuredMaxOverfetchDocs));
+      const maxPayloadDocs = Math.max(segments[0].page_size, unique.length * maxOverfetchDocs);
+      if (!hardForced && payloadDocs > maxPayloadDocs) return null;
+      if (!forced) {
+        const pageFetchEstimate = pages.length * 2;
+        const packedFetchEstimate = unique.length * 3;
+        if (pageFetchEstimate >= packedFetchEstimate) return null;
+      }
+      return {
+        pages,
+        payloadDocs,
+        uniqueDocs: unique.length,
+        adaptive: !forced,
+        forced: hardForced
+      };
+    }
+
+    async function loadDocPagePointers(pageIndexes) {
+      const pointerMeta = docPages?.pointers;
+      if (!pointerMeta?.file) throw new Error("Rangefind index is missing dense doc page pointers.");
+      const pending = [];
+      const unique = [...new Set(pageIndexes)];
+      for (const pageIndexValue of unique) {
+        if (docPagePointerCache.has(pageIndexValue)) continue;
+        if (pageIndexValue < 0 || pageIndexValue >= pointerMeta.count) throw new Error(`Rangefind doc page ${pageIndexValue} is outside the index.`);
+        let resolvePointer;
+        let rejectPointer;
+        const promise = new Promise((resolvePromise, rejectPromise) => {
+          resolvePointer = resolvePromise;
+          rejectPointer = rejectPromise;
+        });
+        promise.catch(() => {});
+        docPagePointerCache.set(pageIndexValue, promise);
+        const offset = pointerMeta.dataOffset + pageIndexValue * pointerMeta.recordBytes;
+        pending.push({
+          pageIndex: pageIndexValue,
+          entry: { pack: pointerMeta.file, offset, length: pointerMeta.recordBytes },
+          resolve: resolvePointer,
+          reject: rejectPointer
+        });
+      }
+
+      await readRangeGroups(
+        rangeGroups(pending, "docPagePointers"),
+        group => new URL(group.pack, baseUrl),
+        (group, buffer) => {
+          for (const item of group.items) {
+            const pointer = decodeDocPagePointerRecord(buffer, item.entry.offset - group.start, pointerMeta, pointerMeta.pack_table || []);
+            item.resolve(pointer);
+          }
+        },
+        (group, error) => {
+          for (const item of group.items) {
+            docPagePointerCache.delete(item.pageIndex);
+            item.reject(error);
+          }
+        }
+      );
+    }
+
+    async function loadDocPages(indexes, plan) {
+      await loadDocPagePointers(plan.pages);
+      const pending = [];
+      for (const pageIndexValue of plan.pages) {
+        if (docPageCache.has(pageIndexValue)) continue;
+        let resolvePage;
+        let rejectPage;
+        const promise = new Promise((resolvePromise, rejectPromise) => {
+          resolvePage = resolvePromise;
+          rejectPage = rejectPromise;
+        });
+        promise.catch(() => {});
+        docPageCache.set(pageIndexValue, promise);
+        const entry = await docPagePointerCache.get(pageIndexValue);
+        pending.push({ pageIndex: pageIndexValue, entry, resolve: resolvePage, reject: rejectPage });
+      }
+
+      await readRangeGroups(
+        rangeGroups(pending, "docPages"),
+        group => new URL(`${packsPath}${group.pack}`, baseUrl),
+        async (group, compressed) => {
+          await Promise.all(group.items.map(async (item) => {
+            const inflated = await inflateGroupItem(compressed, group.start, item, `doc page ${item.pageIndex}`);
+            item.resolve(traceSpanSync("docPages.decode", () => decodeDocPagePayload(inflated, item.pageIndex)));
+          }));
+        },
+        (group, error) => {
+          for (const item of group.items) {
+            docPageCache.delete(item.pageIndex);
+            item.reject(error);
+          }
+        }
+      );
+
+      return Promise.all(indexes.map(async (index) => {
+        const pageIndexValue = docPageIndex(index);
+        const page = await docPageCache.get(pageIndexValue);
+        const doc = page[index - firstDoc(pageIndexValue)];
+        if (!doc) throw new Error(`Rangefind doc page ${pageIndexValue} is missing document ${index}.`);
+        return doc;
+      }));
+    }
+
+    return { plan: docPagePlan, load: loadDocPages };
   }
 
   async function loadDocs(indexes, context = {}) {
-    const plan = docPagePlan(indexes, context);
+    const plan = primaryPages.plan(indexes, context);
     context.docPayloadLane = plan ? "docPages" : "packedDocs";
     context.docPayloadPages = plan?.pages.length || 0;
     context.docPayloadRows = indexes.length;
     context.docPayloadOverfetchDocs = plan?.payloadDocs || indexes.length;
     context.docPayloadAdaptive = Boolean(plan?.adaptive);
     context.docPayloadForced = Boolean(plan?.forced);
-    return plan ? loadDocPages(indexes, plan) : loadPackedDocs(indexes);
+    if (!plan) return loadPackedDocs(indexes);
+    const docs = await primaryPages.load(indexes, plan);
+    if (!extraPages) return docs;
+    const preview = (context.preview ?? options.preview) === true;
+    const ordinals = [];
+    const rows = [];
+    for (const [i, doc] of docs.entries()) {
+      if (!Object.hasOwn(doc, "_extra")) continue;
+      // Never mutate the shared page when materializing one projection.
+      const { _extra, ...primary } = doc;
+      docs[i] = primary;
+      if (_extra == null) continue;
+      if (!Number.isSafeInteger(_extra) || _extra < 0 || _extra >= manifest.docs.extras.total) {
+        throw new Error("Invalid Rangefind extra ordinal.");
+      }
+      if (preview) primary.detailsPending = true;
+      else {
+        ordinals.push(_extra);
+        rows.push(primary);
+      }
+    }
+    if (ordinals.length) {
+      const extraPlan = extraPages.plan(ordinals, { preferDocPages: "force" });
+      if (!extraPlan) throw new Error("Rangefind index is missing extra page pointers.");
+      const payloads = await extraPages.load(ordinals, extraPlan);
+      for (const [i, payload] of payloads.entries()) {
+        if (payload.details != null) rows[i].details = payload.details;
+        if (payload.geometry != null) rows[i].geometry = payload.geometry;
+      }
+    }
+    return docs;
   }
 
   async function rowsToResults(rows, context = {}) {
@@ -9198,6 +9257,7 @@ async function createGenerationalSearch(root, options, baseUrl) {
       : generation.manifest || "manifest.min.json";
     return createSearch({
       ...options,
+      manifest: undefined,
       baseUrl: new URL(path || "./", baseUrl).href,
       manifestName,
       maxPageSize: 1000
@@ -9822,13 +9882,8 @@ function mergeFederatedFacets(responses) {
   return facets;
 }
 
-// Shard routing must never exclude a shard that could hold a matching
-// document, so distance estimates are haversine to the coordinate-clamped
-// bbox point (antimeridian-aware) and every exclusion decision applies
-// SHARD_ROUTING_SLACK: the clamped point is not always the exact great-circle
-// argmin (high latitudes + wide longitude gaps), but the deviation is far
-// inside 5% + 10km. Per-shard geo lanes verify exact distances, so slack only
-// costs an occasional extra shard query.
+// Bound each shard using its geographic coverage, with a conservative
+// margin for rounding. The selected shards still check exact distances.
 const SHARD_ROUTING_SLACK_RATIO = 1.05;
 const SHARD_ROUTING_SLACK_METERS = 10000;
 const TEXT_ROUTING_PREFIX_MIN_LENGTH = 3;
@@ -9855,6 +9910,7 @@ async function createShardedSearch(root, options, baseUrl) {
     bbox: Array.isArray(shard.bbox) && shard.bbox.length === 4 ? shard.bbox.map(Number) : null,
     groups: Array.isArray(shard.groups) ? shard.groups.map(String) : []
   }));
+  for (const shard of shards) shard.coverage = shardCoverage(root.shards[shard.index].geo_coverage, shard.bbox);
   if (!shards.length) throw new Error("Rangefind: sharded manifest has no shards.");
 
   const engines = new Array(shards.length).fill(null);
@@ -9866,6 +9922,7 @@ async function createShardedSearch(root, options, baseUrl) {
         : shard.manifestName;
       engines[index] = createSearch({
         ...options,
+        manifest: undefined,
         baseUrl: new URL(shard.path || "./", baseUrl).href,
         manifestName,
         maxPageSize: 1000,
@@ -10262,7 +10319,7 @@ async function createShardedSearch(root, options, baseUrl) {
   function routeShards(geo, params) {
     const candidates = candidateShards(params);
     const all = candidates.map(shard => shard.index);
-    if (!geo || !candidates.some(shard => shard.bbox)) return { selected: all, expanding: null };
+    if (!geo || !candidates.some(shard => shard.coverage.length)) return { selected: all, expanding: null };
     if (geo.route) {
       try {
         const prepared = prepareRoute(geo.route, {
@@ -10277,7 +10334,7 @@ async function createShardedSearch(root, options, baseUrl) {
         }));
         return {
           selected: candidates
-            .filter(shard => !shard.bbox || boxes.some(box => shardBoxIntersects(shard.bbox, box)))
+            .filter(shard => !shard.coverage.length || shard.coverage.some(b => boxes.some(box => shardBoxIntersects(b, box))))
             .map(shard => shard.index),
           expanding: null
         };
@@ -10291,7 +10348,7 @@ async function createShardedSearch(root, options, baseUrl) {
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return { selected: all, expanding: null };
       const distances = candidates.map(shard => ({
         index: shard.index,
-        meters: shard.bbox ? shardBboxDistanceMeters(shard.bbox, lat, lon) : 0
+        meters: shard.coverage.length ? Math.min(...shard.coverage.map(b => shardBboxDistanceMeters(b, lat, lon))) : 0
       }));
       const radius = Number(geo.near.radiusMeters);
       if (Number.isFinite(radius) && radius > 0) {
@@ -10305,7 +10362,7 @@ async function createShardedSearch(root, options, baseUrl) {
     if (geo.box) {
       return {
         selected: candidates
-          .filter(shard => !shard.bbox || shardBoxIntersects(shard.bbox, geo.box))
+          .filter(shard => !shard.coverage.length || shard.coverage.some(b => shardBoxIntersects(b, geo.box)))
           .map(shard => shard.index),
         expanding: null
       };

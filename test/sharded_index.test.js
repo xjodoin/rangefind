@@ -496,6 +496,23 @@ test("geo queries route to intersecting shards only", { timeout: 120000 }, async
       "radius nearest ordering diverged"
     );
 
+    // A common region envelope overlaps every band. The complete cover
+    // should recover the original selection. An invalid cover must fail open.
+    const manifest = JSON.parse(await readFile(join(shardRoot,"public/rangefind/manifest.min.json")));
+    for (const shard of manifest.shards) {
+      shard.geo_coverage = [shard.bbox];
+      shard.bbox = [-90,-180,90,180];
+    }
+    const covered = await createSearch({ baseUrl: shardServer.baseUrl, manifest });
+    const narrowed = await covered.search({ q:"", geo: { near, sort:"distance" }, size:10 });
+    assert.equal(narrowed.stats.shardsQueried,1);
+    assert.deepEqual(narrowed.results.map(x => x.id), monoRadius.results.map(x => x.id));
+    for (const shard of manifest.shards) shard.geo_coverage = [[0,0,1,1], [0,null,1,1]];
+    const fallback = await createSearch({ baseUrl: shardServer.baseUrl, manifest });
+    const broad = await fallback.search({ q:"",geo:{ near,sort:"distance" },size:10 });
+    assert.equal(broad.stats.shardsQueried,3);
+    assert.deepEqual(broad.results.map(x=>x.id),monoRadius.results.map(x=>x.id));
+
     // Text+geo: same routing applies with a query.
     const textGeo = await sharded.search({ q: "glacier", geo: { near, sort: "distance" }, size: 10 });
     assert.equal(textGeo.stats.shardsQueried, 1);

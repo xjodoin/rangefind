@@ -793,8 +793,18 @@ early-stopped totals and sampled facet counts.
   carrying `doc`. Throws when a row index is not an integer document index
   in `[0, total)`.
 
-  **Lane note.** Hydrating *one* document is two small range reads and needs
-  no options. Hydrating *several suggestion* documents does: they are
+  **Preview results.** Engines return full documents by default. For indexes
+  with a sparse `docs.extras` table, `createSearch({ baseUrl, preview: true })`
+  defers geometry and details. Hits with deferred data have `detailsPending: true`.
+  Pass `preview: false` in the hydration context to fetch the selected row in
+  full. The OSM helper `await hydrateOsmDetails(engine, hits)` fills these
+  fields in place, retaining ranking, aliases and location metadata. OSM
+  searches load details before applying constraints or comparing contact
+  information and levels to detect duplicate sites.
+
+  **Lane note.** A single cold page typically needs two range reads, plus
+  a pointer and payload read for deferred fields when requested. Consider
+  the layout when hydrating *several suggestion* documents. They are
   scattered corpus-wide, so the default packed lane's per-document pointer
   reads merge into ranges covering most of the dense pointer file (measured
   13.6 MB for two documents on a 339k-document index, versus 0.43 MB through
@@ -804,7 +814,9 @@ early-stopped totals and sampled facet counts.
   `docs.pages.pointers` and no `docs.pointers` stores each result once in
   columnar pages. On these shards all hydration uses pages, even with
   `preferDocPages: false` or a smaller overfetch budget. The reader uses
-  `docs.pages.page_size` to locate each row, including the final partial page.
+  `docs.pages.page_size` by default. With `docs.pages.segments`, each
+  segment supplies its own zero-based document `start`, `page_start` and
+  `page_size`. Any segment may end with a partial page.
 - **`engine.loadBuildTelemetry()`**, **`loadIndexOptimizer()`**, and
   **`loadSegmentManifest()`** — lazily load optional diagnostics. These are
   available on a single/generational engine when the corresponding artifacts

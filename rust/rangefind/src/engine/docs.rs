@@ -28,6 +28,7 @@ pub enum PreferDocPages {
 /// `resultContext`: hints in, payload-lane stats out.
 #[derive(Clone, Debug)]
 pub struct ResultContext {
+    pub preview: Option<bool>,
     pub has_text_terms: bool,
     pub prefer_doc_pages: PreferDocPages,
     pub lane: String,
@@ -41,6 +42,7 @@ pub struct ResultContext {
 impl ResultContext {
     pub fn new(has_text_terms: bool, prefer_doc_pages: PreferDocPages) -> Self {
         ResultContext {
+            preview: None,
             has_text_terms,
             prefer_doc_pages,
             lane: String::new(),
@@ -60,7 +62,9 @@ impl ResultContext {
             Some(Value::Bool(false)) => PreferDocPages::No,
             _ => PreferDocPages::Unset,
         };
-        ResultContext::new(truthy(value.get("hasTextTerms").unwrap_or(&Value::Null)), prefer)
+        let mut context = ResultContext::new(truthy(value.get("hasTextTerms").unwrap_or(&Value::Null)), prefer);
+        context.preview = value.get("preview").and_then(Value::as_bool);
+        context
     }
 
     /// Stats every hydrating lane reports.
@@ -79,58 +83,97 @@ impl ResultContext {
     }
 }
 
-pub struct DocPagePlan {
-    pub pages: Vec<usize>,
-    pub page_size: usize,
-    pub payload_docs: usize,
-    pub adaptive: bool,
-    pub forced: bool,
+struct PageSegment {
+    start: usize,
+    page_start: usize,
+    size: usize,
+}
+
+struct PageLayout(Vec<PageSegment>);
+
+impl PageLayout {
+    fn parse(meta: &Value) -> Result<Self> {
+        let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| Error::new("Invalid Rangefind doc page segment."));
+        let mut segments: Vec<PageSegment> = Vec::new();
+        if let Some(rows) = meta["segments"].as_array() {
+            for row in rows {
+                let start = number(&row["start"])?;
+                let page_start = number(&row["page_start"])?;
+                let size = number(&row["page_size"])?;
+                let valid = match segments.last() {
+                    None => start == 0 && page_start == 0,
+                    Some(prev) => start > prev.start && prev.page_start.checked_add((start - prev.start).div_ceil(prev.size)) == Some(page_start),
+                };
+                if !valid || size == 0 {
+                    return Err(Error::new("Invalid Rangefind doc page segment."));
+                }
+                segments.push(PageSegment { start, page_start, size });
+            }
+        }
+        if segments.is_empty() {
+            let size = number(&meta["page_size"])?;
+            if size == 0 {
+                return Err(Error::new("Invalid Rangefind doc page size."));
+            }
+            segments.push(PageSegment { start: 0, page_start: 0, size });
+        }
+        Ok(Self(segments))
+    }
+
+    fn page(&self, index: usize) -> usize {
+        let s = &self.0[self.0.partition_point(|row| row.start <= index) - 1];
+        s.page_start + (index - s.start) / s.size
+    }
+
+    fn segment(&self, page: usize) -> &PageSegment {
+        &self.0[self.0.partition_point(|row| row.page_start <= page) - 1]
+    }
+
+    fn first(&self, page: usize) -> usize {
+        let s = self.segment(page);
+        s.start + (page - s.page_start) * s.size
+    }
+}
+
+struct DocPagePlan {
+    pages: Vec<usize>,
+    layout: PageLayout,
+    payload_docs: usize,
+    adaptive: bool,
+    forced: bool,
 }
 
 /// A ranked row: document id and score.
 pub type Row = (i32, f64);
 
 impl IndexEngine {
-    fn doc_pages_meta(&self) -> Value {
-        self.manifest_at(&["docs", "pages"])
-    }
-
-    fn doc_page_size(&self) -> usize {
-        let size = to_number(&self.manifest_at(&["docs", "pages", "page_size"]));
-        if size.is_finite() && size >= 1.0 {
-            size as usize
-        } else {
-            1
-        }
-    }
-
     /// `docPagePlan`.
-    pub fn doc_page_plan(&self, indexes: &[i32], context: &ResultContext) -> Option<DocPagePlan> {
+    fn doc_page_plan(&self, indexes: &[i32], context: &ResultContext, meta: &Value, extra: bool) -> Result<Option<DocPagePlan>> {
         // A page-only shard cannot fall back to individual payloads when a
         // caller disables adaptive hydration or a sparse result exceeds budget.
-        let page_only = !truthy(&self.manifest_at(&["docs", "pointers", "file"]));
+        let page_only = extra || !truthy(&self.manifest_at(&["docs", "pointers", "file"]));
         let hard_forced = page_only || context.prefer_doc_pages == PreferDocPages::Force;
         let forced = hard_forced || context.prefer_doc_pages == PreferDocPages::Yes;
         let adaptive = self.options.text_doc_page_hydration
             && (context.prefer_doc_pages == PreferDocPages::Auto || (context.prefer_doc_pages == PreferDocPages::Unset && context.has_text_terms));
-        let meta = self.doc_pages_meta();
-        if path(&meta, &["pointers", "file"]).as_str().map(str::is_empty).unwrap_or(true) || (!forced && !adaptive) {
-            return None;
+        if path(meta, &["pointers", "file"]).as_str().map(str::is_empty).unwrap_or(true) || (!forced && !adaptive) {
+            return Ok(None);
         }
         if indexes.is_empty() && !page_only {
-            return None;
+            return Ok(None);
         }
-        let page_size = self.doc_page_size();
+        let layout = PageLayout::parse(meta)?;
+        let page_size = layout.0[0].size;
         // Only the adaptive planner needs the distinct document count.
         let mut pages: Vec<usize> = indexes.iter().map(|index| (*index).max(0) as usize).collect();
         pages.sort_unstable();
         pages.dedup();
         let unique_docs = pages.len();
         for index in &mut pages {
-            *index /= page_size;
+            *index = layout.page(*index);
         }
         pages.dedup();
-        let payload_docs = pages.len().saturating_mul(page_size);
+        let payload_docs = pages.iter().fold(0usize, |sum, page| sum.saturating_add(layout.segment(*page).size));
         let configured = {
             let value = to_number(meta.get("max_overfetch_docs").unwrap_or(&Value::Null));
             if truthy(meta.get("max_overfetch_docs").unwrap_or(&Value::Null)) { value } else { 16.0 }.max(1.0)
@@ -138,12 +181,12 @@ impl IndexEngine {
         let max_overfetch = if forced { configured } else { self.options.text_doc_page_max_overfetch_docs.unwrap_or(configured).max(1.0) };
         let max_payload_docs = (page_size as f64).max(unique_docs as f64 * max_overfetch);
         if !hard_forced && payload_docs as f64 > max_payload_docs {
-            return None;
+            return Ok(None);
         }
         if !forced && pages.len() * 2 >= unique_docs * 3 {
-            return None;
+            return Ok(None);
         }
-        Some(DocPagePlan { pages, page_size, payload_docs, adaptive: !forced, forced: hard_forced })
+        Ok(Some(DocPagePlan { pages, layout, payload_docs, adaptive: !forced, forced: hard_forced }))
     }
 
     async fn load_doc_pointers(&self, indexes: &[usize]) -> Result<()> {
@@ -199,8 +242,13 @@ impl IndexEngine {
         Ok(out)
     }
 
-    async fn load_doc_pages(&self, indexes: &[i32], plan: &DocPagePlan) -> Result<Vec<Value>> {
-        let meta_value = self.doc_pages_meta();
+    async fn load_doc_pages(&self, indexes: &[i32], plan: &DocPagePlan, meta_value: &Value, extra: bool) -> Result<Vec<Value>> {
+        let (pointers, cache, default_path) = if extra {
+            (&self.extra_page_pointer_cache, &self.extra_page_cache, "docs/extra-packs/")
+        } else {
+            (&self.doc_page_pointer_cache, &self.doc_page_cache, "docs/page-packs/")
+        };
+        let packs_path = meta_value.get("packs_path").and_then(Value::as_str).unwrap_or(default_path);
         let pointer_meta_value = meta_value.get("pointers").cloned().unwrap_or(Value::Null);
         let Some(file) = pointer_meta_value.get("file").and_then(Value::as_str).map(str::to_string) else {
             return Err(Error::new("Rangefind index is missing dense doc page pointers."));
@@ -214,7 +262,7 @@ impl IndexEngine {
             }
             items.push((*page, Pointer::new(&file, pointer_meta.data_offset as u64 + (*page * pointer_meta.record_bytes) as u64, pointer_meta.record_bytes as u64)));
         }
-        self.load_batch(&self.doc_page_pointer_cache, items, &self.options.range_plans.doc_page_pointers, |pack| self.url(pack), |_, _, slice| {
+        self.load_batch(pointers, items, &self.options.range_plans.doc_page_pointers, |pack| self.url(pack), |_, _, slice| {
             doc_pages::decode_doc_page_pointer_record(&slice, 0, &pointer_meta, &pack_table)
         })
         .await?;
@@ -228,31 +276,30 @@ impl IndexEngine {
         let fields: Vec<Value> = meta_value.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut page_items = Vec::new();
         for page in &plan.pages {
-            if self.doc_page_cache.has(page) {
+            if cache.has(page) {
                 continue;
             }
-            let pointer = self.doc_page_pointer_cache.get(page).ok_or_else(|| Error::new("doc page pointer missing"))?.await?;
+            let pointer = pointers.get(page).ok_or_else(|| Error::new("doc page pointer missing"))?.await?;
             page_items.push((*page, pointer));
         }
         let verify = self.verify_checksums;
-        let page_size = plan.page_size;
         self.load_batch(
-            &self.doc_page_cache,
+            cache,
             page_items,
             &self.options.range_plans.doc_pages,
-            |pack| self.url(&format!("docs/page-packs/{pack}")),
+            |pack| self.url(&format!("{packs_path}{pack}")),
             |page, pointer, slice| {
                 let inflated = inflate_object(&slice, pointer, &format!("doc page {page}"), verify)?;
-                Ok(Rc::new(doc_pages::decode_doc_page_columns(&inflated, &fields, page * page_size)?))
+                Ok(Rc::new(doc_pages::decode_doc_page_columns(&inflated, &fields, plan.layout.first(*page))?))
             },
         )
         .await?;
         let mut out = Vec::with_capacity(indexes.len());
         for index in indexes {
             let index = (*index).max(0) as usize;
-            let page_index = index / plan.page_size;
-            let page = self.doc_page_cache.get(&page_index).ok_or_else(|| Error::new("doc page missing"))?.await?;
-            match page.get(index - page_index * plan.page_size) {
+            let page_index = plan.layout.page(index);
+            let page = cache.get(&page_index).ok_or_else(|| Error::new("doc page missing"))?.await?;
+            match page.get(index - plan.layout.first(page_index)) {
                 Some(doc) if !doc.is_null() => out.push(doc.clone()),
                 _ => return Err(Error::new(format!("Rangefind doc page {page_index} is missing document {index}."))),
             }
@@ -262,17 +309,49 @@ impl IndexEngine {
 
     /// `loadDocs`.
     pub async fn load_docs(&self, indexes: &[i32], context: &mut ResultContext) -> Result<Vec<Value>> {
-        let plan = self.doc_page_plan(indexes, context);
+        let pages = self.manifest_at(&["docs", "pages"]);
+        let plan = self.doc_page_plan(indexes, context, &pages, false)?;
         context.lane = if plan.is_some() { "docPages" } else { "packedDocs" }.to_string();
         context.pages = plan.as_ref().map(|p| p.pages.len()).unwrap_or(0);
         context.rows = indexes.len();
         context.overfetch_docs = plan.as_ref().map(|p| p.payload_docs).unwrap_or(indexes.len());
         context.adaptive = plan.as_ref().map(|p| p.adaptive).unwrap_or(false);
         context.forced = plan.as_ref().map(|p| p.forced).unwrap_or(false);
-        match plan {
-            Some(plan) => self.load_doc_pages(indexes, &plan).await,
-            None => self.load_packed_docs(indexes).await,
+        let Some(plan) = plan else { return self.load_packed_docs(indexes).await };
+        let mut docs = self.load_doc_pages(indexes, &plan, &pages, false).await?;
+        let extras = self.manifest_at(&["docs", "extras"]);
+        if extras.is_null() {
+            return Ok(docs);
         }
+        let preview = context.preview.unwrap_or_else(|| self.options.raw["preview"] == Value::Bool(true));
+        let mut ordinals = Vec::new();
+        let mut slots = Vec::new();
+        for (slot, doc) in docs.iter_mut().enumerate() {
+            let Some(value) = doc.as_object_mut().and_then(|row| row.shift_remove("_extra")) else { continue };
+            if value.is_null() {
+                continue;
+            }
+            let ordinal = value.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n <= i32::MAX as f64
+                && *n < extras["total"].as_f64().unwrap_or(f64::INFINITY)).ok_or_else(|| Error::new("Invalid Rangefind extra ordinal."))?;
+            if preview {
+                doc["detailsPending"] = Value::Bool(true);
+            } else {
+                ordinals.push(ordinal as i32);
+                slots.push(slot);
+            }
+        }
+        if !ordinals.is_empty() {
+            let plan = self.doc_page_plan(&ordinals, context, &extras, true)?.ok_or_else(|| Error::new("Rangefind index is missing extra page pointers."))?;
+            let payloads = self.load_doc_pages(&ordinals, &plan, &extras, true).await?;
+            for (slot, mut payload) in slots.into_iter().zip(payloads) {
+                for field in ["details", "geometry"] {
+                    if !payload[field].is_null() {
+                        docs[slot][field] = payload[field].take();
+                    }
+                }
+            }
+        }
+        Ok(docs)
     }
 
     /// `rowsToResults`: `{ ...doc, score, index }`.

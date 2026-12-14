@@ -46,13 +46,27 @@ fn e7_or_zero(value: Option<i64>) -> f64 {
 /// `shardBboxDistanceMeters(bbox, lat, lon)`: meters from the point to the
 /// nearest point of the shard bbox (0 inside).
 pub fn shard_bbox_distance_meters(bbox: &[f64; 4], lat: f64, lon: f64) -> f64 {
-    let clamped_lat = js_min(js_max(lat, bbox[0]), bbox[2]);
+    let mut clamped_lat = js_min(js_max(lat, bbox[0]), bbox[2]);
     let mut clamped_lon = lon;
     if !longitude_contains(bbox[1], bbox[3], lon) {
         clamped_lon = if wrap_lon_delta(lon, bbox[1]).abs() <= wrap_lon_delta(lon, bbox[3]).abs() {
             bbox[1]
         } else {
             bbox[3]
+        };
+    }
+    if clamped_lon != lon {
+        let rad = std::f64::consts::PI / 180.0;
+        let y = (lat * rad).sin();
+        let x = (lat * rad).cos() * ((lon - clamped_lon) * rad).cos();
+        let best = y.atan2(x) / rad;
+        let dot = |phi: f64| y * (phi * rad).sin() + x * (phi * rad).cos();
+        clamped_lat = if best >= bbox[0] && best <= bbox[2] {
+            best
+        } else if dot(bbox[0]) > dot(bbox[2]) {
+            bbox[0]
+        } else {
+            bbox[2]
         };
     }
     haversine_meters_e7(
@@ -75,4 +89,17 @@ pub fn shard_box_intersects(bbox: &[f64; 4], query: &LatLonBox) -> bool {
     shard_intervals
         .iter()
         .any(|shard| query_intervals.iter().any(|q| shard[1] >= q[0] && shard[0] <= q[1]))
+}
+
+/// Keep the legacy rectangle unless every part of the optional cover is valid.
+pub fn shard_coverage(raw: &serde_json::Value, bbox: Option<[f64; 4]>) -> Vec<[f64; 4]> {
+    if let Some(rows) = raw.as_array().filter(|a| (1..=8).contains(&a.len())) {
+        let boxes: Option<Vec<_>> = rows.iter().map(|row| {
+            if row.as_array()?.len() != 4 { return None; }
+            let b = [row[0].as_f64()?, row[1].as_f64()?, row[2].as_f64()?, row[3].as_f64()?];
+            (b[0] >= -90. && b[2] <= 90. && b[0] <= b[2] && b[1] >= -180. && b[3] <= 180. && b[1] <= b[3]).then_some(b)
+        }).collect();
+        if let Some(cover) = boxes { return cover; }
+    }
+    bbox.into_iter().collect()
 }

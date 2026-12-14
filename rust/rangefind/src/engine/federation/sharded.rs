@@ -16,7 +16,7 @@ use crate::authority::suggest_routing::{active_suggest_routing, remap_suggest_ro
 use crate::codec::text_routing::TEXT_ROUTING_FORMAT;
 use crate::error::{Error, Result};
 use crate::geo::route::prepare_route;
-use crate::geo::shard_routing::{shard_bbox_distance_meters, shard_box_intersects, LatLonBox};
+use crate::geo::shard_routing::{shard_bbox_distance_meters, shard_box_intersects, shard_coverage, LatLonBox};
 use crate::rt::{join2, try_join_all, PromiseSlot, Runtime};
 use crate::transport::resolve_url;
 use crate::typo::normalize_main_index_typo_options;
@@ -51,6 +51,7 @@ pub struct ShardDescriptor {
     pub manifest_name: String,
     pub total: Value,
     pub bbox: Option<[f64; 4]>,
+    pub coverage: Vec<[f64; 4]>,
     pub groups: Vec<String>,
 }
 
@@ -144,6 +145,7 @@ impl ShardedEngine {
                                 .unwrap_or_else(|| "manifest.min.json".to_string()),
                             total: shard.get("total").filter(|value| truthy(value)).cloned().unwrap_or(json!(0)),
                             bbox,
+                            coverage: shard_coverage(&shard["geo_coverage"], bbox),
                             groups: shard.get("groups").and_then(Value::as_array).map(|groups| groups.iter().map(js_string).collect()).unwrap_or_default(),
                         }
                     })
@@ -281,10 +283,10 @@ impl ShardedEngine {
     fn route_shards(&self, geo: &Value, params: &Value) -> Result<Route> {
         let candidates = self.candidate_shards(params)?;
         let all = Route::Selected(candidates.clone());
-        if !truthy(geo) || !candidates.iter().any(|index| self.shards[*index].bbox.is_some()) {
+        if !truthy(geo) || !candidates.iter().any(|index| !self.shards[*index].coverage.is_empty()) {
             return Ok(all);
         }
-        let bbox_of = |index: usize| self.shards[index].bbox;
+        let cover = |index: usize| self.shards[index].coverage.as_slice();
         if truthy(geo.get("route").unwrap_or(&NULL)) {
             let mut route_options = Map::new();
             if let Some(corridor) = geo.get("corridorMeters") {
@@ -307,10 +309,7 @@ impl ShardedEngine {
             return Ok(Route::Selected(
                 candidates
                     .into_iter()
-                    .filter(|index| match bbox_of(*index) {
-                        None => true,
-                        Some(bbox) => boxes.iter().any(|item| shard_box_intersects(&bbox, item)),
-                    })
+                    .filter(|index| cover(*index).is_empty() || cover(*index).iter().any(|b| boxes.iter().any(|item| shard_box_intersects(b, item))))
                     .collect(),
             ));
         }
@@ -322,7 +321,7 @@ impl ShardedEngine {
             }
             let mut distances: Vec<(usize, f64)> = candidates
                 .iter()
-                .map(|index| (*index, bbox_of(*index).map(|bbox| shard_bbox_distance_meters(&bbox, lat, lon)).unwrap_or(0.0)))
+                .map(|index| (*index, cover(*index).iter().map(|b| shard_bbox_distance_meters(b, lat, lon)).reduce(f64::min).unwrap_or(0.0)))
                 .collect();
             let radius = js_number(near.get("radiusMeters"));
             if radius.is_finite() && radius > 0.0 {
@@ -341,7 +340,7 @@ impl ShardedEngine {
                 max_lon: js_number(query.get("maxLon")),
             };
             return Ok(Route::Selected(
-                candidates.into_iter().filter(|index| bbox_of(*index).map(|bbox| shard_box_intersects(&bbox, &query)).unwrap_or(true)).collect(),
+                candidates.into_iter().filter(|index| cover(*index).is_empty() || cover(*index).iter().any(|b| shard_box_intersects(b, &query))).collect(),
             ));
         }
         Ok(all)

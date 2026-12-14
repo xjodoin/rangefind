@@ -1147,6 +1147,48 @@ fn with_constraint_filters(params: Value, constraints: &OsmConstraints, ctx: &Ct
     with_facet_filter(&params, facets.into_iter().collect())
 }
 
+// Contact data, levels and dynamic constraint fields live in optional
+// sparse pages. Resolve only candidates requiring them, batched by owner.
+async fn resolve_site_details(ctx: &Ctx<'_>, response: &mut Value, all: bool) -> Result<()> {
+    let Some(rows) = response.get_mut("results").and_then(Value::as_array_mut) else { return Ok(()) };
+    if !rows.iter().any(|row| row["detailsPending"] == true) {
+        return Ok(());
+    }
+    let mut counts = std::collections::HashMap::new();
+    if !all {
+        for site in rows.iter().filter_map(site_key) {
+            *counts.entry(site).or_insert(0usize) += 1;
+        }
+    }
+    let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+    for (slot, row) in rows.iter().enumerate() {
+        if row["detailsPending"] != true || !(all || site_key(row).is_some_and(|key| counts[&key] > 1)) {
+            continue;
+        }
+        groups.entry(json_key(&[row["shard"].clone(), row["generation"].clone()])).or_default().push(slot);
+    }
+    for slots in groups.into_values() {
+        let first = &rows[slots[0]];
+        let context = json!({"shard": first["shard"], "generation": first["generation"], "preview": false});
+        let request: Vec<_> = slots.iter().map(|&i| json!([rows[i]["index"], rows[i]["score"].as_f64().unwrap_or(0.0)])).collect();
+        let docs = ctx.engine.call("hydrateRows", json!({"rows": request, "context": context})).await?;
+        for (i, slot) in slots.into_iter().enumerate() {
+            let row = &mut rows[slot];
+            let doc = &docs[i];
+            if doc.is_null() || row["id"] != doc["id"] || doc["detailsPending"] == true {
+                return Err(Error::new("Rangefind place details unavailable."));
+            }
+            for field in ["geometry", "details"] {
+                if !doc[field].is_null() {
+                    row[field] = doc[field].clone();
+                }
+            }
+            row.as_object_mut().unwrap().shift_remove("detailsPending");
+        }
+    }
+    Ok(())
+}
+
 fn constrained_response(response: &Value, constraints: &OsmConstraints, raw: &Value, requested_size: f64) -> Result<Value> {
     let options = ConstraintOptions::from_params(raw);
     let mut evaluated: Vec<(bool, Value)> = Vec::new();
@@ -1247,7 +1289,8 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     geo.insert("sort".into(), json!("route"));
     params = set(params, vec![("geo", Value::Object(geo))]);
     params = with_constraint_filters(params, &parsed.constraints, ctx);
-    let response = ctx.search(params).await?;
+    let mut response = ctx.search(params).await?;
+    resolve_site_details(ctx, &mut response, !parsed.constraints.is_empty()).await?;
     let constrained = constrained_response(&response, &parsed.constraints, raw, requested_size)?;
     let resolved = match &category {
         Some(category) if !category.label.is_empty() => category.label.clone(),
@@ -1454,7 +1497,8 @@ pub async fn search_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let candidate_size = if active { js_min(100.0, js_max(32.0, requested_size * 4.0)) } else { requested_size };
     let params = with(raw, vec![("q", Value::String(parsed.query.clone())), ("size", num(candidate_size))]);
     let params = with_constraint_filters(params, &parsed.constraints, ctx);
-    let response = search_osm_query_base(ctx, &params).await?;
+    let mut response = search_osm_query_base(ctx, &params).await?;
+    resolve_site_details(ctx, &mut response, active).await?;
     if !active {
         let response = collapse_site_duplicates(response);
         return Ok(recover_exact_name(ctx, &params, &response).await.unwrap_or(response));

@@ -64,6 +64,7 @@ export interface SearchParams {
 }
 
 export interface SearchResult {
+  detailsPending?: boolean;
   id: string;
   /** Verified alternative locality name. The canonical name remains in name. */
   matchedAlias?: string;
@@ -241,6 +242,8 @@ export interface SearchEngine {
 }
 
 export interface CreateSearchOptions {
+  /** Skip sparse details and geometry. Rehydrate detailsPending hits with hydrateRows(..., {preview: false}). */
+  preview?: boolean;
   /** Index root URL or path prefix (default "./rangefind/"). */
   baseUrl?: string;
   manifestName?: string;

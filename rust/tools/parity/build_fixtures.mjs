@@ -26,6 +26,7 @@ import { build } from "../../../src/builder.js";
 import { createNodeSearch, resetNodeRuntimeCaches } from "../../../src/runtime.node.js";
 import { addressCases, buildAddressIndex } from "./extra/address.mjs";
 import { buildLegacyTitleIndex, legacyTitleCases } from "./extra/legacy_title.mjs";
+import { mixedPages } from "./extra/mixed_pages.mjs";
 import { dateParseCases } from "./extra/dates.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -292,9 +293,11 @@ async function buildPageOnly(root, index) {
   await writeDocs(join(root, "docs.jsonl"), index.docs());
   await writeFile(configPath, JSON.stringify(index.config));
   await quietBuild({ configPath });
+  const mixed = index.name === "mixedPages" ? await mixedPages(join(root, "index"), index.docs()) : null;
   for (const name of ["manifest.json", "manifest.min.json", "manifest.full.json"]) {
     const file = join(root, "index", name);
     const manifest = JSON.parse(await readFile(file, "utf8"));
+    if (mixed) Object.assign(manifest.docs, mixed);
     delete manifest.docs.pointers;
     delete manifest.docs.layout;
     manifest.docs.packs = 0;
@@ -308,6 +311,16 @@ async function buildPageOnly(root, index) {
 }
 
 const INDEXES = [
+  {
+    name: "mixedPages",
+    docs: () => syntheticDocs(179, 41, { geo: true, vectors: 16 }),
+    config: { ...SHARDED_CONFIG, docPageSize: 8 },
+    build: buildPageOnly,
+    cases: () => [true, false, true].map(preview => ({
+      method: "hydrateRows",
+      params: { rows: [0, 1, 8, 10, 11, 27, 29, 30, 96, 178, 0].map((i, j) => [i, j]), context: { preview } }
+    }))
+  },
   {
     name: "pageOnly",
     docs: () => syntheticDocs(179, 41, { geo: true, vectors: 16 }),

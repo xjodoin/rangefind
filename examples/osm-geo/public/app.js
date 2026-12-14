@@ -2,6 +2,7 @@ import { localityShardHint } from "./locality_hints.js";
 import { createSearch } from "./runtime.browser.js";
 import {
   decodePolyline,
+  hydrateOsmDetails,
   hydrateOsmSuggestions,
   matchPointToRoute,
   prepareRoute,
@@ -673,7 +674,11 @@ function setPanelCollapsed(collapsed, selection = "") {
   requestAnimationFrame(() => map.resize());
 }
 
+let placeSelection = 0;
+let displayedResults = [];
+
 function hidePlaceLens() {
+  placeSelection++;
   placeLens.hidden = true;
   selectedPlace = null;
 }
@@ -700,6 +705,24 @@ function setMapPickActive(active) {
 function openPlaceLens(item) {
   if (!Number.isFinite(item?.lat) || !Number.isFinite(item?.lon)) return;
   selectedPlace = item;
+  const selection = ++placeSelection;
+  paintPlaceLens(item);
+  placeLens.focus({ preventScroll: true });
+  if (!item.detailsPending) return;
+  appendFact("Details", "Loading…");
+  hydrateOsmDetails(engine, [item]).then(() => {
+    if (selection !== placeSelection || selectedPlace !== item) return;
+    paintPlaceLens(item);
+    const features = displayedResults.map(row => resultGeometryFeature(row, decodePolyline)).filter(Boolean);
+    map.getSource("resultGeometries")?.setData({ type: "FeatureCollection", features });
+  }).catch(() => {
+    if (selection !== placeSelection || selectedPlace !== item) return;
+    paintPlaceLens(item);
+    appendFact("Details", "Unavailable. Select again to retry.");
+  });
+}
+
+function paintPlaceLens(item) {
   const title = item.name || item.title || item.id;
   const location = resultLocation(item);
   const kind = semanticLabel(item);
@@ -765,7 +788,6 @@ function openPlaceLens(item) {
   appendPlaceLink("Wikidata", wikidataUrl(details.wikidata));
   appendPlaceLink("View on OSM", safeWebUrl(item.url));
   placeLens.hidden = false;
-  placeLens.focus({ preventScroll: true });
 }
 
 function runDiscoveryOrbit(query, label) {
@@ -846,6 +868,7 @@ function renderResults(results, { fit = false, query = "" } = {}) {
   resultList.replaceChildren();
   const bounds = new maplibregl.LngLatBounds();
   const visibleResults = results.slice(0, resultLimit());
+  displayedResults = visibleResults;
   const geometryFeatures = visibleResults.map(item => resultGeometryFeature(item, decodePolyline)).filter(Boolean);
   const geometryById = new Map(geometryFeatures.map(feature => [String(feature.id), feature]));
   map.getSource("resultGeometries")?.setData({
@@ -1236,7 +1259,7 @@ async function runEntitySelection(item, query) {
     if (!response.results.length) throw new Error("entity suggestion resolved to no document");
     const place = response.results[0];
     if (item.result?.matchedAlias && item.result.id && item.result.id === place.id) {
-      response.results[0] = { ...place, matchedAlias: item.result.matchedAlias };
+      place.matchedAlias = item.result.matchedAlias;
     }
     anchoredQueryActive = false;
     setResultsLoading(false);
@@ -6839,7 +6862,7 @@ async function boot() {
   // so probing multi-range would waste one guaranteed round trip on the very
   // first grouped read; the runtime's per-origin downgrade only kicks in
   // after that first failure.
-  engine = await createSearch({ baseUrl: OSM_INDEX_BASE_URL, multiRangeRequests: false });
+  engine = await createSearch({ baseUrl: OSM_INDEX_BASE_URL, multiRangeRequests: false, preview: true });
   if (engine.manifest.shards && !engine.manifest.suggest_routing) {
     engine.localityShardHint = localityShardHint(engine.manifest.shards);
   }

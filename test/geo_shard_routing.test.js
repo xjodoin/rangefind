@@ -31,3 +31,8 @@ test("wrapped shard bboxes intersect only matching map viewports", () => {
     maxLon: -72
   }), false);
 });
+
+test("the nearest point on a distant meridian can be farther north", () => {
+  const meters = shardBboxDistanceMeters([60, 60, 89, 63], 60, 0);
+  assert.ok(meters > 2800000 && meters < 2900000, meters);
+});
