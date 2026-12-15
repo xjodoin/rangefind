@@ -299,9 +299,17 @@ fn typo_pairs_distances_overlap_scores() {
 fn typo_log1p_matches_v8() {
     let fixture = load("typo.json");
     let cases = fixture["log1pCases"].as_array().unwrap();
+    // As with cosine, Node 24.10 x64 rounds the product before
+    // addition. Select the unfused reference by exact input bits.
+    let unfused: Value = serde_json::from_str(include_str!("log1p-x64.json")).unwrap();
     for case in cases {
         let x = num(&case[0]);
-        assert_f64(js_log1p(x), &case[1], &format!("log1p({x:e})"));
+        let expected = if cfg!(target_arch = "aarch64") {
+            &case[1]
+        } else {
+            unfused.get(format!("{:016x}", x.to_bits())).unwrap_or(&case[1])
+        };
+        assert_f64(js_log1p(x), expected, &format!("log1p({x:e})"));
     }
     assert!(cases.len() > 7000);
 }
