@@ -1,7 +1,7 @@
 use crate::{io::Source, places};
 use rangefind::host::Session;
 use serde_json::{json, Value};
-use std::thread;
+mod reads;
 
 pub struct Search {
     session: Session,
@@ -145,46 +145,20 @@ impl Search {
         loop {
             let mut poll = self.session.poll();
             let requests = poll["requests"].as_array().ok_or("Invalid poll")?;
-            for batch in requests.chunks(6) {
-                let responses = thread::scope(|scope| {
-                    let jobs: Vec<_> = batch
-                        .iter()
-                        .map(|r| {
-                            let url = r["url"].as_str().unwrap_or_default();
-                            let source = self
-                                .hints
-                                .as_ref()
-                                .filter(|h| url.starts_with(h.base.as_str()))
-                                .unwrap_or(&self.source);
-                            let id = r["id"].as_u64().unwrap_or(0) as u32;
-                            (
-                                id,
-                                scope.spawn(move || {
-                                    let ranges = r["ranges"].as_array().ok_or("Missing ranges")?;
-                                    if ranges.is_empty() {
-                                        return source.read(url, None).map(|v| vec![v]);
-                                    }
-                                    ranges
-                                        .iter()
-                                        .map(|range| {
-                                            source.read(
-                                                url,
-                                                Some((
-                                                    range[0].as_u64().ok_or("Invalid offset")?,
-                                                    range[1].as_u64().ok_or("Invalid length")?,
-                                                )),
-                                            )
-                                        })
-                                        .collect()
-                                }),
-                            )
-                        })
-                        .collect();
-                    jobs.into_iter()
-                        .map(|(id, j)| (id, j.join().unwrap_or_else(|_| Err("Read failed".into()))))
-                        .collect::<Vec<_>>()
+            let mut pending = requests.as_slice();
+            while !pending.is_empty() {
+                let (batch, rest) = pending.split_at(reads::window(pending));
+                pending = rest;
+                let source = &self.source;
+                let hints = self.hints.as_ref();
+                let responses = reads::batch(batch, |url, range| {
+                    hints
+                        .filter(|h| url.starts_with(h.base.as_str()))
+                        .unwrap_or(source)
+                        .read(url, range)
                 });
-                for (id, response) in responses {
+                for (request, response) in batch.iter().zip(responses) {
+                    let id = request["id"].as_u64().unwrap_or(0) as u32;
                     match response {
                         Ok(parts) => self.session.complete(id, parts),
                         Err(e) if e == "missing" => self.session.complete_missing(id),
