@@ -662,6 +662,46 @@ pub fn decode_geo_branch_page(
 
 /// `decodeGeoLeafPage(buffer, { name })`.
 pub fn decode_geo_leaf_page(bytes: &[u8], expected_name: Option<&str>) -> Result<GeoLeafPage> {
+    let mut leaf = decode_cached_leaf(bytes, expected_name)?;
+    if leaf.columns.is_some() {
+        leaf.page.capsules = Some((0..leaf.count).map(|i| leaf.row(i)).collect::<Result<_>>()?);
+    }
+    Ok(leaf.page)
+}
+
+// The search cache keeps the validated column payload and offsets, avoiding
+// a JSON map and dozens of strings per point on every visited page.
+pub(crate) struct CachedLeaf {
+    pub page: GeoLeafPage,
+    pub columns: Option<CapsuleColumns>,
+}
+
+pub(crate) struct CapsuleColumns {
+    pub data: Vec<u8>,
+    pub offsets: Vec<u32>,
+}
+
+impl std::ops::Deref for CachedLeaf {
+    type Target = GeoLeafPage;
+    fn deref(&self) -> &Self::Target { &self.page }
+}
+
+impl CachedLeaf {
+    pub fn row(&self, index: usize) -> Result<Map<String, Value>> {
+        let columns = self.columns.as_ref().ok_or_else(|| Error::new("Missing geo capsules."))?;
+        let mut row = Map::new();
+        for (col, field) in self.capsule_fields.iter().enumerate() {
+            let at = columns.offsets[col * self.count + index] as usize;
+            let value = doc_decode_value(&mut Reader::at(&columns.data, at), true)?;
+            if !value.is_null() && field != "index" {
+                js_object_set(&mut row, field.clone(), value);
+            }
+        }
+        Ok(row)
+    }
+}
+
+pub(crate) fn decode_cached_leaf(bytes: &[u8], expected_name: Option<&str>) -> Result<CachedLeaf> {
     const TRAILING: &str = "Rangefind geo leaf page has trailing bytes.";
     assert_magic(bytes, &GEO_LEAF_PAGE_MAGIC, "Unsupported Rangefind geo leaf page")?;
     let mut reader = Reader::at(bytes, GEO_LEAF_PAGE_MAGIC.len());
@@ -732,25 +772,20 @@ pub fn decode_geo_leaf_page(bytes: &[u8], expected_name: Option<&str>) -> Result
         docs.push(read_fixed_int(bytes, pos, doc_width) as u32);
         pos += doc_width;
     }
-    let mut capsules = None;
-    if version >= GEO_LEAF_CAPSULE_VERSION {
-        let mut rows = decode_doc_page_columns(&bytes[pos..], &capsule_fields)?;
-        if rows.len() != count {
+    let columns = if version >= GEO_LEAF_CAPSULE_VERSION {
+        let (rows, columns) = decode_doc_page_columns(&bytes[pos..], &capsule_fields)?;
+        if rows != count {
             return Err(Error::new(format!(
-                "Rangefind geo leaf capsule row count {} does not match point count {count}.",
-                rows.len()
+                "Rangefind geo leaf capsule row count {rows} does not match point count {count}."
             )));
         }
-        for row in &mut rows {
-            row.shift_remove("index");
-        }
-        capsules = Some(rows);
-        pos = bytes.len();
-    }
-    if pos != bytes.len() {
-        return Err(Error::new(TRAILING));
-    }
-    Ok(GeoLeafPage { field, count, bbox, lats_e7, lons_e7, docs, capsule_fields, capsules })
+        Some(columns)
+    } else {
+        if pos != bytes.len() { return Err(Error::new(TRAILING)); }
+        None
+    };
+    let page = GeoLeafPage { field, count, bbox, lats_e7, lons_e7, docs, capsule_fields, capsules: None };
+    Ok(CachedLeaf { page, columns })
 }
 
 // ---------------------------------------------------- capsule doc columns
@@ -774,7 +809,7 @@ fn doc_read_bytes<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8]> {
     Ok(&reader.bytes[start..reader.pos])
 }
 
-fn doc_decode_value(reader: &mut Reader<'_>) -> Result<Value> {
+fn doc_decode_value(reader: &mut Reader<'_>, materialize: bool) -> Result<Value> {
     let kind = reader.bytes.get(reader.pos).copied();
     reader.pos += 1;
     match kind {
@@ -787,16 +822,20 @@ fn doc_decode_value(reader: &mut Reader<'_>) -> Result<Value> {
             }
             Ok(num(reader.f64_le()))
         }
-        Some(VALUE_STRING) => Ok(Value::String(decode_utf8(doc_read_bytes(reader)?))),
+        Some(VALUE_STRING) => {
+            let bytes = doc_read_bytes(reader)?;
+            Ok(if materialize { Value::String(decode_utf8(bytes)) } else { Value::Null })
+        }
         Some(VALUE_STRING_ARRAY) => {
             let count = reader.varint();
             if count > reader.bytes.len().saturating_sub(reader.pos) as u64 {
                 // Every element needs at least its length byte.
                 return Err(Error::new("Rangefind doc page payload ended inside a value."));
             }
-            let mut items = Vec::with_capacity(count as usize);
+            let mut items = Vec::with_capacity(if materialize { count as usize } else { 0 });
             for _ in 0..count {
-                items.push(Value::String(decode_utf8(doc_read_bytes(reader)?)));
+                let bytes = doc_read_bytes(reader)?;
+                if materialize { items.push(Value::String(decode_utf8(bytes))); }
             }
             Ok(Value::Array(items))
         }
@@ -804,16 +843,16 @@ fn doc_decode_value(reader: &mut Reader<'_>) -> Result<Value> {
             let text = decode_utf8(doc_read_bytes(reader)?);
             let parsed: Value = serde_json::from_str(&text)
                 .map_err(|error| Error::new(format!("Rangefind doc page JSON value is invalid: {error}")))?;
-            Ok(js_json_value(parsed))
+            Ok(if materialize { js_json_value(parsed) } else { Value::Null })
         }
         Some(other) => Err(Error::new(format!("Unsupported Rangefind doc page value type {other}."))),
         None => Err(Error::new("Unsupported Rangefind doc page value type undefined.")),
     }
 }
 
-/// `decodeDocPageColumns(buffer, fields, 0)` (rows keep their `index` key;
-/// the caller removes it).
-fn decode_doc_page_columns(bytes: &[u8], fields: &[String]) -> Result<Vec<Map<String, Value>>> {
+// Validate even projected-out cells, including embedded JSON, before
+// admitting a leaf to the cache. Each value consumes at least one byte.
+fn decode_doc_page_columns(bytes: &[u8], fields: &[String]) -> Result<(usize, CapsuleColumns)> {
     assert_magic(bytes, &DOC_PAGE_PAYLOAD_MAGIC, "Unsupported Rangefind doc page payload")?;
     let mut reader = Reader::at(bytes, DOC_PAGE_PAYLOAD_MAGIC.len());
     let version = reader.varint();
@@ -826,37 +865,17 @@ fn decode_doc_page_columns(bytes: &[u8], fields: &[String]) -> Result<Vec<Map<St
         return Err(Error::new("Rangefind doc page field count does not match the manifest."));
     }
     let count = check_array_length(count)?;
-    let new_row = |row: usize| {
-        let mut map = Map::new();
-        map.insert("index".to_string(), num(row as f64));
-        map
-    };
-    let Some((first, rest)) = fields.split_first() else {
-        return Ok((0..count).map(new_row).collect());
-    };
-    // Rows are materialized while the first column decodes: every value
-    // consumes its type byte, so a corrupt count fails before it allocates.
-    let mut docs: Vec<Map<String, Value>> = Vec::with_capacity(count.min(bytes.len()));
-    for row in 0..count {
-        let value = doc_decode_value(&mut reader)?;
-        let mut doc = new_row(row);
-        if !value.is_null() {
-            js_object_set(&mut doc, first.clone(), value);
-        }
-        docs.push(doc);
-    }
-    for field in rest {
-        for doc in docs.iter_mut() {
-            let value = doc_decode_value(&mut reader)?;
-            if !value.is_null() {
-                js_object_set(doc, field.clone(), value);
-            }
+    let mut offsets = Vec::with_capacity(count.saturating_mul(fields.len()).min(bytes.len()));
+    for _ in fields {
+        for _ in 0..count {
+            offsets.push(u32::try_from(reader.pos).map_err(|_| Error::new("Oversize geo capsule page."))?);
+            doc_decode_value(&mut reader, false)?;
         }
     }
-    if reader.pos != bytes.len() {
+    if !fields.is_empty() && reader.pos != bytes.len() {
         return Err(Error::new("Rangefind doc page payload has trailing bytes."));
     }
-    Ok(docs)
+    Ok((count, CapsuleColumns { data: bytes.to_vec(), offsets }))
 }
 
 /// True for canonical array-index property names, which JS objects order
@@ -921,6 +940,21 @@ mod tests {
         assert_eq!(lon_to_e7(&json!(180)), Some(LON_E7_MIN));
         assert_eq!(lat_to_e7_f64(-2.5e-7), Some(-2));
         assert_eq!(lat_to_e7_f64(2.5e-7), Some(3));
+    }
+
+    #[test]
+    fn compact_leaf_validates_even_the_rows_we_do_not_project() {
+        let mut bytes = b"RFGL\x02\x01p\x02".to_vec();
+        bytes.extend([0, 0, 0, 0, 1, 1, 1]); // bbox and coordinate/doc widths
+        bytes.extend(b"\x02\x04name\x03tag");
+        bytes.extend([0, 0, 0, 0, 1, 2]);
+        bytes.extend(b"RFPC\x01\x02\x02\x04\x01A\x04\x01B\x00\x06\x02{}");
+        let leaf = decode_cached_leaf(&bytes, Some("p")).unwrap();
+        assert!(leaf.capsules.is_none());
+        assert_eq!(Value::Object(leaf.row(0).unwrap()), json!({"name":"A"}));
+        assert_eq!(Value::Object(leaf.row(1).unwrap()), json!({"name":"B","tag":{}}));
+        *bytes.last_mut().unwrap() = b'!';
+        assert!(decode_cached_leaf(&bytes, Some("p")).is_err());
     }
 
     #[test]

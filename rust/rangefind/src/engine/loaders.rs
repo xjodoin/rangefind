@@ -821,21 +821,18 @@ impl IndexEngine {
         if rows.is_empty() {
             return Ok(());
         }
-        let mut ranges: Vec<crate::transport::ByteRange> = Vec::new();
-        for row in rows {
-            match ranges.last_mut() {
-                Some(last) if row * row_bytes == last.offset + last.length => last.length += row_bytes,
-                _ => ranges.push(crate::transport::ByteRange { offset: row * row_bytes, length: row_bytes }),
-            }
-        }
+        let ranges = checksum_ranges(&rows, row_bytes)?;
         let buffers = self.io.fetch_ranges(&self.url(&rows_meta.file), ranges.clone()).await?;
         let mut by_row = std::collections::HashMap::new();
+        let mut requested = rows.into_iter().peekable();
         for (range, buffer) in ranges.iter().zip(buffers) {
-            let mut at = 0usize;
-            while at + row_bytes as usize <= buffer.len() {
-                let value = crate::util::bytes::hex(&buffer[at..at + row_bytes as usize]);
-                by_row.insert((range.offset + at as u64) / row_bytes, value);
-                at += row_bytes as usize;
+            if buffer.len() as u64 != range.length {
+                return Err(Error::new("Invalid doc-value checksum range length."));
+            }
+            // Skip gap bytes. Only explicitly requested rows become checksums.
+            while let Some(row) = requested.next_if(|row| *row * row_bytes < range.offset + range.length) {
+                let at = (row * row_bytes - range.offset) as usize;
+                by_row.insert(row, crate::util::bytes::hex(&buffer[at..at + row_bytes as usize]));
             }
         }
         for (_, pointer) in items.iter_mut() {
@@ -1061,4 +1058,35 @@ mod tests {
             assert!(seen.insert(entry_key(&next)), "a cache key was reused");
         }
     }
+}
+
+/// Coalesce nearby checksum rows within one batch. A sparse request can
+/// bridge at most 2 KiB per gap and stays within a 16 KiB window.
+fn checksum_ranges(rows: &[u64], width: u64) -> Result<Vec<crate::transport::ByteRange>> {
+    let mut ranges: Vec<crate::transport::ByteRange> = Vec::new();
+    for &row in rows {
+        let end = row.checked_add(1).and_then(|n| n.checked_mul(width))
+            .ok_or_else(|| Error::new("Invalid doc-value checksum offset."))?;
+        let offset = end - width;
+        if let Some(last) = ranges.last_mut() {
+            let gap = offset - (last.offset + last.length);
+            let span = end - last.offset;
+            if gap == 0 || (gap <= 2048 && span <= 16 * 1024) {
+                last.length = span;
+                continue;
+            }
+        }
+        ranges.push(crate::transport::ByteRange { offset, length: width });
+    }
+    Ok(ranges)
+}
+
+#[cfg(test)]
+#[test]
+fn checksum_windows_preserve_row_offsets_and_limit_overfetch() {
+    let ranges = checksum_ranges(&[1, 2, 6, 80, 81], 32).unwrap();
+    assert_eq!(ranges.iter().map(|r| (r.offset, r.length)).collect::<Vec<_>>(), [(32, 192), (2560, 64)]);
+    let rows: Vec<_> = (0..1000).step_by(32).collect();
+    assert!(checksum_ranges(&rows, 32).unwrap().iter().all(|r| r.length <= 16 * 1024));
+    assert!(checksum_ranges(&[u64::MAX], 32).is_err());
 }

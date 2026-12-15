@@ -120,6 +120,13 @@ pub struct BitmapStore {
     pub covered: HashSet<String>,
 }
 
+impl BitmapStore {
+    pub(super) fn matches_doc(&self, doc: i32) -> bool {
+        self.facets.iter().all(|(_, maps)| maps.iter().any(|m| m.has(doc as i64)))
+            && self.booleans.iter().all(|(_, map)| map.has(doc as i64))
+    }
+}
+
 /// `codeData` in the JS runtime: where per-doc values come from.
 #[derive(Clone, Default)]
 pub struct ValueStore {
@@ -1127,7 +1134,7 @@ impl IndexEngine {
                     bitmaps.push(bitmap);
                 }
             }
-            if bitmaps.is_empty() {
+            if bitmaps.is_empty() || bitmaps.len() != selected.len() {
                 continue;
             }
             store.facets.push((field.clone(), bitmaps));

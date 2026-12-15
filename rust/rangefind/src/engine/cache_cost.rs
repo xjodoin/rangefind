@@ -211,6 +211,14 @@ impl CacheCost for GeoBranchPage {
     }
 }
 
+impl CacheCost for crate::geo::tree::CachedLeaf {
+    fn cache_cost(&self) -> usize {
+        self.page.cache_cost() + size_of::<Self>() - size_of::<GeoLeafPage>()
+            + self.capsule_fields.iter().map(String::capacity).sum::<usize>()
+            + self.columns.as_ref().map_or(0, |cols| vec_bytes(&cols.data) + vec_bytes(&cols.offsets))
+    }
+}
+
 impl CacheCost for GeoLeafPage {
     fn cache_cost(&self) -> usize {
         let capsules = self
