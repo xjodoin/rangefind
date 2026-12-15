@@ -234,3 +234,31 @@ fn bench_mobile_pack() {
         assert!(!failed);
     });
 }
+
+#[test]
+fn large_range_leaves_room_for_cache_metadata() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    // Berlin suggestion pack. With geometric buffer growth this used all
+    // 2 MiB, so selecting the suggestion made a second GET inside this span.
+    const SIZE: usize = 1_142_849;
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", server.local_addr().unwrap());
+    let source = crate::io::Source::new(&base).unwrap();
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        for line in BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{SIZE}\r\nContent-Length: {SIZE}\r\nConnection: close\r\n\r\n", SIZE - 1).unwrap();
+        socket.write_all(&vec![42; SIZE]).unwrap();
+    });
+    let data = source.read("pack", Some((0, SIZE as u64))).unwrap();
+    worker.join().unwrap();
+    assert_eq!(data.len(), SIZE);
+    assert!(data.capacity() < 2 * 1024 * 1024 - 1024);
+}

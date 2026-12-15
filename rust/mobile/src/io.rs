@@ -99,6 +99,12 @@ impl Source {
             } else if res.status() != StatusCode::OK {
                 return Err(format!("HTTP {}", res.status()));
             }
+            // Keep validated small pack reads inside the shared range cache.
+            // Geometric growth can round a 1.1 MiB read up to the entire
+            // 2 MiB cache before metadata. Allow one byte for the size check.
+            if range.is_some() && limit <= 2 * 1024 * 1024 && res.content_length() == Some(limit) {
+                bytes.reserve_exact(limit as usize + 1);
+            }
             res.take(limit + 1)
                 .read_to_end(&mut bytes)
                 .map_err(message)?;

@@ -193,6 +193,17 @@ impl OsmEngine for ReplayEngine {
 
 // ---------------------------------------------------------------- running
 
+fn recorded_time(function: &str, params: &mut Value) -> bool {
+    // Match the recorded closed-hour state independently of the CI clock.
+    if function == "searchOsmQuery" && params["at"].is_null() && params["now"].is_null()
+        && params["q"].as_str().is_some_and(|q| q.contains("open now"))
+    {
+        params["now"] = json!("2026-12-15T08:00:00Z");
+        return true;
+    }
+    false
+}
+
 fn run_with(engine: &dyn OsmEngine, function: &str, args: &[Value]) -> std::result::Result<Value, String> {
     let runtime = rangefind::rt::Runtime::new();
     let arg = args.first().cloned().unwrap_or(json!({}));
@@ -369,7 +380,7 @@ fn limit() -> usize {
 fn replay_cases(name: &str, file: &Value, report: &mut Report) {
     for case in file["cases"].as_array().unwrap().iter().take(limit()) {
         let function = case["fn"].as_str().unwrap();
-        let args = case["args"].as_array().cloned().unwrap_or_default();
+        let mut args = case["args"].as_array().cloned().unwrap_or_default();
         let label = format!("{name}#{} {function}({})", case["id"], short(&Value::Array(args.clone())));
         if case.get("warm").is_none() {
             match run_pure(function, &args) {
@@ -382,9 +393,16 @@ fn replay_cases(name: &str, file: &Value, report: &mut Report) {
             continue;
         }
         let caches = Rc::new(OsmCaches::new());
+        let pinned = args.first_mut().is_some_and(|p| recorded_time(function, p));
         for phase in ["cold", "warm"] {
             let record = &case[phase];
             let engine = ReplayEngine::new(&record["engine"], &record["calls"], caches.clone());
+            // The engine forwards an explicit clock to each underlying search.
+            if pinned {
+                for call in engine.calls.borrow_mut().iter_mut().filter(|c| c.method == "search") {
+                    call.params["now"] = args[0]["now"].clone();
+                }
+            }
             let rust = run_with(&engine, function, &args);
             let unexpected = engine.unexpected.borrow().clone();
             report.unexpected_calls += unexpected.len();
@@ -458,7 +476,8 @@ fn run_live(engine: &Engine, function: &str, args: &[Value]) -> std::result::Res
         other if other.starts_with("maps.") => other,
         other => return Err(format!("unknown function {other}")),
     };
-    let params = if function == "hydrateOsmSuggestions" { json!({ "suggestions": args[0] }) } else { args.first().cloned().unwrap_or(json!({})) };
+    let mut params = if function == "hydrateOsmSuggestions" { json!({ "suggestions": args[0] }) } else { args.first().cloned().unwrap_or(json!({})) };
+    recorded_time(function, &mut params);
     let handle = engine.clone();
     let method = method.to_string();
     engine.block_on(async move { osm::dispatch(&handle, &method, params).await }).map_err(|error| error.message().to_string())

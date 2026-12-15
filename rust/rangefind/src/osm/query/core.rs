@@ -874,6 +874,17 @@ pub fn parse_intersection_surface(value: &str) -> Option<(ParsedStreet, String)>
 
 // ------------------------------------------------------------ suggestions
 
+// Keep the highest-ranked spelling and its complete selection provenance.
+// Deduplicate before truncation so lower-ranked distinct labels can fill the page.
+pub fn unique_suggestions(mut items: Vec<Value>, size: f64) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|row| {
+        let key = fold_value(row.get("text"));
+        key.is_empty() || seen.insert(key)
+    });
+    slice_to(items, size)
+}
+
 /// `collapseStreetSuggestions(response, params)`.
 pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
     let size = js_max(1.0, js_min(50.0, number_or(field(params, "size"), 8.0).floor()));
@@ -882,7 +893,7 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
         _ => Vec::new(),
     };
     if has_house_number(&js_string_or_empty(field(params, "q"))) {
-        return with(response, vec![("suggestions", Value::Array(slice_to(suggestions, size)))]);
+        return with(response, vec![("suggestions", Value::Array(unique_suggestions(suggestions, size)))]);
     }
     struct Group {
         key: String,
@@ -958,7 +969,7 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
         }
         cmp16(&js_string(field(left, "text")), &js_string(field(right, "text")))
     });
-    let out = with(response, vec![("suggestions", Value::Array(slice_to(merged, size)))]);
+    let out = with(response, vec![("suggestions", Value::Array(unique_suggestions(merged, size)))]);
     with_stats(&out, vec![("osmStreetSuggestionsCollapsed", num(street_count as f64))])
 }
 
@@ -1147,6 +1158,15 @@ pub fn available_facet_names(manifest: &Value) -> Vec<String> {
     for shard in at(manifest, "shards").as_array().into_iter().flatten() {
         add(at(shard, "facets"));
     }
+    // Older OSM roots omitted the schema to keep shard descriptors small.
+    // Each leaf resolves these names against its own dictionaries, ignoring
+    // unsupported fields. The final detail check still enforces every constraint.
+    if names.is_empty()
+        && matches!(manifest["meta"]["generator"].as_str(), Some("osm-rangefind-index" | "osm-rangefind-index-rust"))
+        && (manifest["shards"].is_array() || manifest["generations"].is_array())
+    {
+        names.extend(crate::osm::constraints::OSM_CONSTRAINT_DEFINITIONS.iter().map(|d| d.facet.to_owned()));
+    }
     names
 }
 
@@ -1166,4 +1186,33 @@ pub fn with_facet_filter(params: &Value, entries: Vec<(String, Value)>) -> Value
 
 pub fn with_type_facet(params: &Value, type_: &str) -> Value {
     with_facet_filter(params, vec![("type".to_string(), json!([type_]))])
+}
+
+#[cfg(test)]
+mod facet_tests {
+    use super::*;
+    use crate::osm::constraints::{evaluate_osm_constraints, ConstraintOptions};
+    use crate::osm::query::deps::{compile_osm_constraint_filters, parse_osm_constraints};
+
+    #[test]
+    fn legacy_osm_roots_filter_before_nearest_candidate_limit() {
+        let parsed = parse_osm_constraints("wheelchair-accessible cafe with contactless", None);
+        assert_eq!(parsed.query, "cafe");
+        for mut manifest in [json!({"shards":[{"id":"x"}]}), json!({"generations":[{"path":""}]})] {
+            assert!(available_facet_names(&manifest).is_empty());
+            manifest["meta"] = json!({"generator":"osm-rangefind-index"});
+            let compile = |m: &Value| compile_osm_constraint_filters(&parsed.constraints, &available_facet_names(m));
+            assert_eq!(Value::Object(compile(&manifest)), json!({"wheelchair":["yes","designated"],"payment_contactless":["yes"]}));
+            manifest["facets"] = json!({"wheelchair":{}});
+            assert_eq!(Value::Object(compile(&manifest)), json!({"wheelchair":["yes","designated"]}));
+        }
+        for (details, expected) in [
+            (json!({"wheelchair":"yes","payment_contactless":"yes"}), true),
+            (json!({"wheelchair":"yes","payment_cards":"yes"}), false),
+            (json!({"wheelchair":"limited","payment_contactless":"yes"}), false),
+        ] {
+            let evaluated = evaluate_osm_constraints(&json!({"details":details}), &parsed.constraints, &ConstraintOptions::default()).unwrap();
+            assert_eq!(evaluated.matches, expected);
+        }
+    }
 }

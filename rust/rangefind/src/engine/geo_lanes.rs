@@ -932,6 +932,11 @@ impl IndexEngine {
             _ => None,
         };
         let residual_fields = residual_filter_fields(effective_plan.as_ref(), bitmap_store.as_deref());
+        let chunk_size = if residual_fields.is_empty() {
+            None
+        } else {
+            self.ensure_doc_values_manifest().await?.map(|meta| meta.chunk_size_or(self.total()).max(1))
+        };
         let text_set: Option<HashSet<i32>> = text_match_docs.map(|docs| docs.iter().copied().collect());
 
         let mut best: Vec<BestItem> = Vec::new();
@@ -982,11 +987,30 @@ impl IndexEngine {
             }
             points_scanned += leaf_page.count;
             let mut code_data: Option<ValueStore> = bitmap_store.clone().map(|bitmaps| ValueStore { bitmaps: Some(bitmaps), ..Default::default() });
+            // A routed page can contain hundreds of unrelated points. Fetch
+            // residual doc values only for possible matches, then apply the
+            // full filter plan to those exact same ordinals.
+            let mut selected = Vec::new();
             if !residual_fields.is_empty() {
-                let docs: Vec<i32> = leaf_page.docs.iter().map(|d| *d as i32).collect();
+                let mut docs = Vec::new();
+                for (i, &id) in leaf_page.docs.iter().enumerate() {
+                    let doc = id as i32;
+                    if cell_routing.as_ref().is_some_and(|routing| !routing.ordinals_by_leaf.get(&candidate.item.index).is_some_and(|set| set.contains(&i)))
+                        || text_set.as_ref().is_some_and(|set| !set.contains(&doc))
+                        || chunk_size.is_some_and(|size| !self.chunk_may_pass(doc as usize / size, effective_plan.as_ref()))
+                    {
+                        continue;
+                    }
+                    selected.push(i);
+                    docs.push(doc);
+                }
+                if docs.is_empty() {
+                    continue;
+                }
                 code_data = merge_value_stores(self.value_store_for_docs(&residual_fields, &docs).await?, bitmap_store.clone());
             }
-            for i in 0..leaf_page.count {
+            let unfiltered = if residual_fields.is_empty() { leaf_page.count } else { 0 };
+            for i in (0..unfiltered).chain(selected) {
                 let lat_e7 = leaf_page.lats_e7[i] as i64;
                 let lon_e7 = leaf_page.lons_e7[i] as i64;
                 if !candidate.geo_definite && !geo.point_matches_e7(lat_e7, lon_e7) {

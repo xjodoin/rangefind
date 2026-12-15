@@ -43,6 +43,32 @@ pub fn shard_routing_budget(meters: f64) -> f64 {
     meters * SHARD_ROUTING_SLACK_RATIO + SHARD_ROUTING_SLACK_METERS
 }
 
+/// Keep nearby ties parallel without opening distant shards just to fill
+/// a batch. Until the page fills, the next batch always starts at the
+/// nearest remaining candidate, even when a large gap separates them.
+fn nearest_batch(front: &[(usize, f64)], worst: Option<f64>) -> &[(usize, f64)] {
+    let Some((_, first)) = front.first() else { return front };
+    let budget = shard_routing_budget(worst.unwrap_or(*first));
+    let count = front.iter().take(4).take_while(|(_, meters)| meters.partial_cmp(&budget) != Some(Ordering::Greater)).count();
+    &front[..count]
+}
+
+/// The final merger collapses duplicate public IDs. Stop only when the
+/// page is full of distinct results. A later, closer copy can only lower
+/// the true cutoff, so retaining its first distance is conservative.
+fn distinct_distance(result: &Value, seen: &mut std::collections::HashSet<String>) -> Option<f64> {
+    let distance = to_number(present(result.get("distanceMeters"))?);
+    if !distance.is_finite() || distance < 0.0 {
+        return None;
+    }
+    if let Some(id) = present(result.get("id")).map(js_string) {
+        if !id.is_empty() && !seen.insert(id) {
+            return None;
+        }
+    }
+    Some(distance)
+}
+
 #[derive(Clone, Debug)]
 pub struct ShardDescriptor {
     pub id: String,
@@ -415,24 +441,40 @@ impl ShardedEngine {
     /// distance order until the next cannot beat the page's worst kept
     /// distance.
     async fn expanding_nearest_query(&self, front: &[(usize, f64)], params: &Value, need: f64) -> Result<(Vec<(usize, Value)>, bool)> {
-        const BATCH_SIZE: usize = 4;
         let mut queried: Vec<(usize, Value)> = Vec::new();
         let mut distances: Vec<f64> = Vec::new();
+        let by_distance = geo_sort_is(params, "distance");
+        let mut seen = std::collections::HashSet::new();
         let mut cursor = 0usize;
         while cursor < front.len() {
-            if distances.len() as f64 >= need {
+            let worst = if distances.len() as f64 >= need {
                 distances.sort_by(|a, b| ordering_of(a - b));
-                let worst = distances[need as usize - 1];
-                if front[cursor].1 > shard_routing_budget(worst) {
+                distances.get((need as usize).saturating_sub(1)).copied()
+            } else {
+                None
+            };
+            // Older indexes have only administrative bounding boxes. Keep
+            // their original fanout and reported totals. Only narrow the
+            // next batch when it starts with a data-derived spatial cover.
+            let covered = self.root["shards"][front[cursor].0]["geo_coverage"].is_array();
+            let batch = if by_distance && covered {
+                nearest_batch(&front[cursor..], worst)
+            } else {
+                if worst.is_some_and(|meters| front[cursor].1 > shard_routing_budget(meters)) {
                     break;
                 }
+                &front[cursor..(cursor + 4).min(front.len())]
+            };
+            if batch.is_empty() {
+                break;
             }
-            let batch: Vec<usize> = front[cursor..(cursor + BATCH_SIZE).min(front.len())].iter().map(|(index, _)| *index).collect();
             cursor += batch.len();
-            let results = try_join_all(batch.iter().map(|index| self.search_shard(*index, params.clone()))).await?;
+            let results = try_join_all(batch.iter().map(|(index, _)| self.search_shard(*index, params.clone()))).await?;
             for item in results {
                 for result in results_of(&item.1) {
-                    if let Some(distance) = present(result.get("distanceMeters")) {
+                    if by_distance {
+                        distances.extend(distinct_distance(result, &mut seen));
+                    } else if let Some(distance) = present(result.get("distanceMeters")) {
                         distances.push(to_number(distance));
                     }
                 }
@@ -1204,5 +1246,38 @@ fn set_shard_docs(entry: &mut Map<String, Value>, item: &Value, shard_id: &str) 
     entry.insert("docShard".into(), Value::String(shard_id.to_string()));
     if let Some(generation) = present(item.get("generation")) {
         entry.insert("generation".into(), generation.clone());
+    }
+}
+
+#[cfg(test)]
+mod shard_batch_tests {
+    use super::*;
+
+    #[test]
+    fn speculative_queries_stop_at_the_gap_and_resume_if_the_page_is_short() {
+        let front = [(0, 0.), (1, 0.), (2, 90_000.), (3, 95_000.), (4, 300_000.)];
+        assert_eq!(nearest_batch(&front, None), &front[..2]);
+        assert_eq!(nearest_batch(&front[2..], None), &front[2..4]);
+        assert!(nearest_batch(&front[2..], Some(100.)).is_empty());
+        assert_eq!(nearest_batch(&front[2..], Some(80_000.)), &front[2..3]);
+    }
+
+    #[test]
+    fn equal_distances_remain_eligible_across_batch_boundaries() {
+        let front: Vec<_> = (0..7).map(|i| (i, shard_routing_budget(15.))).collect();
+        assert_eq!(nearest_batch(&front, Some(15.)), &front[..4]);
+        assert_eq!(nearest_batch(&front[4..], Some(15.)), &front[4..]);
+        assert!(nearest_batch(&[], None).is_empty());
+    }
+
+    #[test]
+    fn overlapping_shards_cannot_fill_the_page_with_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        let row = json!({"id":"road","distanceMeters":12});
+        assert_eq!(distinct_distance(&row, &mut seen), Some(12.));
+        assert_eq!(distinct_distance(&row, &mut seen), None);
+        let other = json!({"distanceMeters":15});
+        assert_eq!(distinct_distance(&other, &mut seen), Some(15.));
+        assert_eq!(distinct_distance(&other, &mut seen), Some(15.));
     }
 }

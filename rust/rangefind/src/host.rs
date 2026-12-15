@@ -22,6 +22,8 @@ use crate::rt::{Promise, Runtime};
 use crate::transport::{FetchResponse, HostTransport, Transport};
 use crate::util::bytes::Bytes;
 
+pub mod http;
+
 pub struct Session {
     runtime: Runtime,
     transport: Rc<HostTransport>,

@@ -216,8 +216,25 @@ pub unsafe extern "C" fn rf_sync(session: u32, request: *const u8, len: usize) -
 /// Poll the session; returns a pointer to the JSON event buffer.
 #[no_mangle]
 pub extern "C" fn rf_poll(session: u32) -> *const u8 {
+    poll_events(session, false)
+}
+
+/// The built-in web fetcher understands optional shared span coordinates.
+/// Custom transports and older bindings retain the exact two-field ranges.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+pub extern "C" fn rf_poll_http(session: u32) -> *const u8 {
+    poll_events(session, true)
+}
+
+fn poll_events(session: u32, http: bool) -> *const u8 {
     with_session(session, std::ptr::null(), |slot| {
-        let value = slot.session.poll();
+        let mut value = slot.session.poll();
+        if http {
+            if let Some(requests) = value["requests"].as_array_mut() {
+                crate::host::http::annotate(requests);
+            }
+        }
         slot.result = serde_json::to_vec(&value).unwrap_or_default();
         slot.result.as_ptr()
     })

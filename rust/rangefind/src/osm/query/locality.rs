@@ -407,6 +407,44 @@ pub async fn resolve_ambiguous_category_locality(
 
 // ------------------------------------------------------------ named probes
 
+// The name index can retain aliases omitted from the token postings. Only
+// hydrate exact suggestions from the requested shard and verify the live
+// document. This path must never bypass user filters or a generation boundary.
+async fn named_category_aliases(ctx: &Ctx<'_>, params: &Value, scope: &[String], name: &str, kind: &str, city: &str) -> Vec<Value> {
+    if scope.len() != 1 || !ctx.has("suggest") || !ctx.has("hydrateRows")
+        || ["geo", "filters", "sort", "vector", "facets"].iter().any(|key| is_truthy(params.get(key)))
+        || number_nullish(params.get("page"), 1.0) != 1.0
+    {
+        return Vec::new();
+    }
+    let Ok(page) = ctx.suggest(json!({"q": name, "shards": scope, "size": 16})).await else { return Vec::new() };
+    let key = compact_fold(name);
+    let mut items = Vec::new();
+    for row in page["suggestions"].as_array().into_iter().flatten() {
+        if row["docShard"] != scope[0] || compact_fold_value(row.get("text")) != key {
+            continue;
+        }
+        for doc in row.get("doc").into_iter().chain(row["docs"].as_array().into_iter().flatten()) {
+            if items.len() >= 8 || doc.as_u64().is_none() || items.iter().any(|item: &Value| item["doc"] == *doc) {
+                continue;
+            }
+            items.push(json!({"doc": doc, "docShard": scope[0], "generation": row["generation"]}));
+        }
+    }
+    super::search::hydrate_osm_suggestions(ctx, &mut items).await;
+    items.into_iter().filter_map(|mut item| {
+        let hit = item["result"].take();
+        if hit["shard"] != scope[0] || hit["index"] != item["doc"] || hit["generation"] != item["generation"]
+            || hit["type"] != kind || !result_matches_locality(&hit, city) || lat_lon_of(&hit).is_none()
+        {
+            return None;
+        }
+        let matches = compact_fold_value(name_or_title(&hit)) == key
+            || hit["aliases"].as_array().is_some_and(|aliases| aliases.iter().any(|a| compact_fold_value(Some(a)) == key));
+        matches.then_some(hit)
+    }).collect()
+}
+
 /// `resolveNamedCategoryLocality(engine, intent, params)`.
 pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent, params: &Value) -> Result<Option<Value>> {
     if intent.has_connector() || intent.order != "category-locality" {
@@ -435,17 +473,31 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
     if candidates.is_empty() {
         return Ok(None);
     }
-    let full = exact_authority_scope(ctx, &intent.locality).await;
-    if full.map(|authority| !authority.shards.is_empty()).unwrap_or(false) {
+    let explicit = explicit_shard_scope(params);
+    // A scoped shard can have a complete locality index even when the root
+    // omits global authority data. First rule out a multi-word city name.
+    let scoped = explicit.len() == 1;
+    if scoped {
+        if resolve_locality(ctx, &intent.locality, params, LocalityOptions::default()).await?.is_some() {
+            return Ok(None);
+        }
+    } else if exact_authority_scope(ctx, &intent.locality).await.is_some_and(|a| !a.shards.is_empty()) {
         return Ok(None);
     }
-    let authorities = join_all(candidates.iter().map(|candidate| exact_authority_scope(ctx, &candidate.locality_surface))).await;
+    let authorities = if scoped { vec![None; candidates.len()] } else {
+        join_all(candidates.iter().map(|candidate| exact_authority_scope(ctx, &candidate.locality_surface))).await
+    };
     let requested_size = number_or(field(params, "size"), 10.0);
-    let explicit = explicit_shard_scope(params);
     let mut proven_miss: Option<Value> = None;
     for (candidate, authority) in candidates.iter().zip(authorities) {
-        let Some(authority) = authority.filter(|authority| !authority.shards.is_empty()) else { continue };
-        let scope = if explicit.is_empty() { authority.shards.clone() } else { explicit.clone() };
+        let (scope, locality_label, locality_type) = if scoped {
+            let Some(place) = resolve_locality(ctx, &candidate.locality_surface, params, LocalityOptions::default()).await? else { continue };
+            (explicit.clone(), value_or(place.get("name"), &candidate.locality_surface), value_or(place.get("type"), ""))
+        } else {
+            let Some(authority) = authority.filter(|a| !a.shards.is_empty()) else { continue };
+            let scope = if explicit.is_empty() { authority.shards } else { explicit.clone() };
+            (scope, value_or(Some(&authority.text), &candidate.locality_surface), json!("authority"))
+        };
         let facet_safe = shard_scope_supports_feature(ctx, &scope, "facetSummaryUint32");
         let mut request = without(
             &with(
@@ -464,19 +516,24 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
         }
         let response = ctx.search(request).await?;
         let category_type = fold(&intent.category.type_);
-        let results: Vec<Value> = results_of(&response)
+        let mut results: Vec<Value> = results_of(&response)
             .into_iter()
             .filter(|result| {
                 let name = fold_value(name_or_title(result));
                 let compact = compact_fold_value(name_or_title(result));
                 let type_or_category = if is_truthy(field(result, "type")) { field(result, "type") } else { field(result, "category") };
-                let category_matches = facet_safe || fold_value(type_or_category) == category_type;
+                let category_matches = fold_value(type_or_category) == category_type;
                 category_matches
                     && candidate.distinctive.iter().all(|token| name.contains(token.as_str()) || compact.contains(&compact_fold(token)))
                     && result_matches_locality(result, &candidate.locality_surface)
             })
             .collect();
-        let locality_label = value_or(Some(&authority.text), &candidate.locality_surface);
+        if results.is_empty() {
+            if let Some(prefix) = params["q"].as_str().and_then(|q| q.split_whitespace().next()) {
+                let surface = format!("{prefix} {}", candidate.name_surface);
+                results = named_category_aliases(ctx, params, &scope, &surface, &intent.category.type_, &candidate.locality_surface).await;
+            }
+        }
         let mut stats = vec![
             ("plannerLane", json!("osmNamedCategoryLocality")),
             ("osmIntentCategory", json!(intent.category.query)),
@@ -487,8 +544,8 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
         }
         stats.extend([
             ("osmIntentLocality", locality_label.clone()),
-            ("osmIntentLocalityType", json!("authority")),
-            ("osmIntentLocalityAuthority", json!(true)),
+            ("osmIntentLocalityType", locality_type),
+            ("osmIntentLocalityAuthority", json!(!scoped)),
             ("osmIntentNameTokens", strings(&candidate.distinctive)),
             ("osmIntentCoverageShards", strings(&scope)),
         ]);
@@ -516,6 +573,46 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
         }
     }
     Ok(proven_miss)
+}
+
+// Explicit shards bypass the global authority router. Verify complete names
+// and structured locality matches against the scoped text page. Stable
+// promotion preserves the remaining hits, total and pagination.
+pub fn scoped_named_text(params: &Value, mut response: Value) -> Value {
+    let scope = explicit_shard_scope(params);
+    let query = params["q"].as_str().unwrap_or_default();
+    let tokens = split_ws(query);
+    if scope.is_empty() || !(2..=9).contains(&tokens.len()) || has_ascii_digit(query)
+        || number_nullish(params.get("page"), 1.0) != 1.0 || params["rerank"] == false
+        || ["near", "geo", "sort", "vector", "facets", "filters"].iter().any(|key| is_truthy(params.get(key)))
+    {
+        return response;
+    }
+    let Some(rows) = response["results"].as_array_mut().filter(|r| !r.is_empty()) else { return response };
+    let key = fold(query);
+    let exact = |r: &Value| !is_locality_type(r.get("type")) && fold_value(name_or_title(r)) == key;
+    if rows.iter().any(exact) {
+        rows.sort_by_cached_key(|row| !exact(row));
+        return with_stats(&response, vec![("plannerLane", json!("osmGlobalExactText")), ("osmIntentCoverageShards", strings(&scope))]);
+    }
+    let allow_typo = params["typo"] != false && params["exact"] != true;
+    for n in (1..=4.min(tokens.len() - 1)).rev() {
+        let (name, suffix) = tokens.split_at(tokens.len() - n);
+        for (city, name) in [(suffix, name), tokens.split_at(n)] {
+            let (city, name) = (city.join(" "), name.join(" "));
+            let matches = |row: &Value| result_matches_locality(row, &city) && result_name_matches_surface(row, &name, allow_typo);
+            if rows.iter().any(matches) {
+                rows.sort_by_cached_key(|row| !matches(row));
+                return with_stats(&response, vec![
+                    ("plannerLane", json!("osmNamedTextLocality")),
+                    ("osmIntentCoverageShards", strings(&scope)),
+                    ("osmIntentName", json!(name)),
+                    ("osmIntentLocality", json!(city)),
+                ]);
+            }
+        }
+    }
+    response
 }
 
 /// `resolveGlobalNamedText(engine, surface, params, { exactOnly })`.
@@ -1130,7 +1227,13 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             };
             let address = format!("{} {}, {}", js_string(field(civic, "house_number")), js_string(field(civic, "street")), js_string(Some(&civic_city)));
             let trace = merge_runtime_traces(&[locality.trace(), trace_of(response)]);
-            let result = without(&with(civic, vec![("address", Value::String(address.clone())), ("city", civic_city)]), &["distanceMeters"]);
+            let mut result = without(&with(civic, vec![("address", Value::String(address.clone())), ("city", civic_city)]), &["distanceMeters"]);
+            if let Some(label) = civic_label(civic, &locality_surface) {
+                if result["title"].is_null() {
+                    result["title"] = civic["name"].clone();
+                }
+                result["name"] = json!(label);
+            }
             let mut stats = stats_of(response);
             if let Some(trace) = trace {
                 stats.insert("trace".into(), trace);
@@ -1187,4 +1290,26 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
 /// `fold(`${result.house_number} ${result.street}`)`.
 fn civic_key(result: &Value) -> String {
     street_identity(&format!("{} {}", js_string(field(result, "house_number")), js_string(field(result, "street"))))
+}
+
+// Prefer the indexed street label when it agrees with both the structured
+// address and the requested city. Never invent a display label for a POI
+// from an inferred address or a near match in another municipality.
+fn civic_label<'a>(row: &'a Value, city: &str) -> Option<&'a str> {
+    let label = row["address"].as_str()?.split(',').next()?.trim();
+    let key = civic_key(row);
+    (!key.is_empty() && street_identity(label) == key && result_matches_locality(row, city)
+        && street_identity(&js_string_or_empty(name_or_title(row))) != key).then_some(label)
+}
+
+#[cfg(test)]
+#[test]
+fn civic_display_requires_a_verified_label() {
+    let mut row = json!({"name":"University", "city":"Oxford", "house_number":"18", "street":"Main Road"});
+    assert_eq!(civic_label(&row, "Oxford"), None);
+    row["address"] = json!("18 Main Road, Oxford");
+    assert_eq!(civic_label(&row, "Oxford"), Some("18 Main Road"));
+    assert_eq!(civic_label(&row, "Cambridge"), None);
+    row["address"] = json!("18 Side Road, Oxford");
+    assert_eq!(civic_label(&row, "Oxford"), None);
 }

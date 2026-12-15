@@ -264,7 +264,7 @@ async function cancelBody(response) {
 }
 
 /**
- * Byte transport over a fetch-compatible function. Each range is one
+ * Byte transport over a fetch-compatible function. Each planned span is one
  * `Range: bytes=a-b` request. Like the JS runtime, a server that ignores
  * Range (HTTP 200) is salvaged by slicing only when the whole object is
  * small (≤ max(4× the range, 1 MiB)); larger bodies are cancelled unread and
@@ -275,9 +275,13 @@ export function fetchTransport(fetchFn) {
   const fileFetch = fetchFn ? null : createFileFetch();
   const doFetch = fetchFn || ((url, init) => (String(url).startsWith("file:") ? fileFetch(url, init) : fetch(url, init)));
 
-  async function range(url, offset, length) {
+  async function range(url, offset, length, merged = false) {
     for (let attempt = 0; ; attempt++) {
       const response = await doFetch(url, { headers: { Range: `bytes=${offset}-${offset + length - 1}` } });
+      if (merged && (response.status === 413 || response.status === 416)) {
+        await cancelBody(response);
+        return null;
+      }
       if (response.status === 206) {
         const contentRange = headerValue(response.headers, "Content-Range");
         const match = contentRange && /^bytes\s+(\d+)-/iu.exec(contentRange);
@@ -300,14 +304,27 @@ export function fetchTransport(fetchFn) {
     }
   }
 
-  async function transport(url, ranges) {
+  // Rust annotates ranges that can share one GET. Scope the promises to a
+  // single poll so a completed or failed read is never cached across queries.
+  async function read(url, [offset, length, start, span], shared) {
+    if (span === undefined || !shared) return range(url, offset, length);
+    const key = `${start}:${span}:${url}`;
+    if (!shared.has(key)) shared.set(key, range(url, start, span, true));
+    const data = await shared.get(key);
+    // Retry exact reads only for a rejected span or a short/oversized body.
+    // A network failure or a rate limit must not fan out into more traffic.
+    if (data?.length !== span) return range(url, offset, length);
+    return data.subarray(offset - start, offset - start + length);
+  }
+
+  async function transport(url, ranges, shared) {
     if (!ranges.length) {
       const response = await doFetch(url);
       if (response.status === 404 || response.status === 410) return null;
       if (!response.ok) throw new Error(`Unable to fetch ${url}`);
       return [new Uint8Array(await response.arrayBuffer())];
     }
-    return Promise.all(ranges.map(([offset, length]) => range(url, offset, length)));
+    return Promise.all(ranges.map(part => read(url, part, shared)));
   }
   transport.close = () => fileFetch?.close();
   return transport;
@@ -316,7 +333,8 @@ export function fetchTransport(fetchFn) {
 // ------------------------------------------------------------------ session
 
 class Session {
-  constructor(exports, transport) {
+  constructor(exports, transport, builtin) {
+    this.pollHttp = builtin && exports.rf_poll_http;
     this.exports = exports;
     this.transport = transport;
     this.id = exports.rf_session_new();
@@ -339,7 +357,7 @@ class Session {
 
   poll() {
     const { exports } = this;
-    const ptr = exports.rf_poll(this.id) >>> 0;
+    const ptr = (this.pollHttp || exports.rf_poll)(this.id) >>> 0;
     const len = exports.rf_result_len(this.id) >>> 0;
     if (!ptr && !len) throw new Error("Rangefind session is no longer available.");
     return JSON.parse(decoder.decode(new Uint8Array(exports.memory.buffer, ptr, len)));
@@ -361,7 +379,8 @@ class Session {
           waiter.reject(error);
         }
       }
-      for (const request of events.requests) this.perform(request);
+      const shared = this.pollHttp && events.requests.length ? new Map() : null;
+      for (const request of events.requests) this.perform(request, shared);
     } catch (error) {
       this.fail(error);
     } finally {
@@ -438,9 +457,11 @@ class Session {
     }
   }
 
-  perform(request) {
+  perform(request, shared) {
     Promise.resolve()
-      .then(() => this.transport(request.url, request.ranges))
+      .then(() => shared
+        ? this.transport(request.url, request.ranges, shared)
+        : this.transport(request.url, request.ranges))
       .then(parts => {
         if (this.freed) return;
         try {
@@ -527,7 +548,7 @@ const sessionRegistry = typeof FinalizationRegistry === "function"
 export async function createWasmSearch(options = {}) {
   const { wasm, fetch: fetchFn, transport, baseUrl, ...engineOptions } = options;
   const exports = await loadRangefindWasm(wasm);
-  const session = new Session(exports, transport || fetchTransport(fetchFn));
+  const session = new Session(exports, transport || fetchTransport(fetchFn), !transport);
   let opened;
   try {
     opened = await session.open(absoluteBase(baseUrl), engineOptions);

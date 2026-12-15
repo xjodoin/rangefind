@@ -450,17 +450,20 @@ async fn anchored_exact_text(
         }
     }
 
-    let speculative = if intent.is_some() && !direct_scope.is_empty() && viewport.is_none() {
+    let mut intent_authority: Option<Option<super::host::ExactAuthority>> = None;
+    if intent.is_some() && allow_ungated_fuzzy {
+        intent_authority = Some(exact_authority_scope(ctx, q).await);
+    }
+
+    // Both consumers of the eager nearest search require a confirmed
+    // authority. Skip this unfiltered request on a known authority miss.
+    let speculative = if !matches!(intent_authority, Some(None)) && intent.is_some() && !direct_scope.is_empty() && viewport.is_none() {
         ctx.prefetch_shards(&direct_scope, true);
         let request = with(params, vec![("shards", shards_or(params, &direct_scope)), ("geo", near_geo(anchor, NEAR_TEXT_RADIUS_METERS, true))]);
         Some(Speculative::new(ctx.start_search(request)))
     } else {
         None
     };
-    let mut intent_authority: Option<Option<super::host::ExactAuthority>> = None;
-    if intent.is_some() && allow_ungated_fuzzy {
-        intent_authority = Some(exact_authority_scope(ctx, q).await);
-    }
 
     if let Some(intent) = intent {
         if allow_ungated_fuzzy
@@ -728,7 +731,7 @@ async fn anchored_exact_text(
                 .then_with(|| by_distance(left, right))
         });
     } else {
-        exact.sort_by(by_distance);
+        rank_named_places(&mut exact);
     }
     fuzzy.sort_by(by_distance);
     other.sort_by(by_distance);
@@ -765,6 +768,24 @@ async fn anchored_exact_text(
         stats.push(("osmIntentAuthorityShards", strings(&authority.shards)));
     }
     Ok(Some(set_stats(Value::Object(out), stats)))
+}
+
+// Prefer a primary match over aliases shared by several related sites.
+// A prominent campus should outrank a nearby office with the same alias.
+// Keep the original label visible and retain the original title and ID.
+fn rank_named_places(exact: &mut [Value]) {
+    exact.sort_by(|a, b| match (a.get("matchedAlias"), b.get("matchedAlias")) {
+        (Some(_), Some(_)) => compare_numbers(number_or(b.get("prominence"), 0.0), number_or(a.get("prominence"), 0.0))
+            .then_with(|| by_distance(a, b)),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        _ => by_distance(a, b),
+    });
+    if let Some(best) = exact.first_mut() {
+        if let (Some(alias), Some(primary)) = (best["matchedAlias"].as_str(), best["name"].as_str()) {
+            best["name"] = json!(format!("{alias} ({primary})"));
+        }
+    }
 }
 
 // ------------------------------------------------------------ search cascade
@@ -916,6 +937,7 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     }
     let Some(locality) = locality else {
         let response = search_nearest_with_budget_fallback(ctx, params.clone()).await?;
+        let response = if map_anchor.is_none() { scoped_named_text(&params, response) } else { response };
         let trace = merge_runtime_traces(&[locality_probe_stats.as_ref().and_then(|stats| field(stats, "trace")), trace_of(&response)]);
         let mut entries = Vec::new();
         if let Some(trace) = trace {
@@ -1134,13 +1156,20 @@ async fn search_without_intent(
         entries.push(("osmNearFallback", json!(true)));
         return Ok(set_stats(global, entries));
     }
-    search_nearest_with_budget_fallback(ctx, params.clone()).await
+    let response = search_nearest_with_budget_fallback(ctx, params.clone()).await?;
+    Ok(if map_anchor.is_none() { scoped_named_text(params, response) } else { response })
 }
 
 // ------------------------------------------------------------ constraints
 
 fn with_constraint_filters(params: Value, constraints: &OsmConstraints, ctx: &Ctx<'_>) -> Value {
-    let facets = compile_osm_constraint_filters(constraints, &available_facet_names(&ctx.manifest));
+    if constraints.is_empty() {
+        return params;
+    }
+    let mut facets = compile_osm_constraint_filters(constraints, &available_facet_names(&ctx.manifest));
+    // Preserve narrower caller filters. Final detail checks enforce the
+    // intersection with the natural-language constraints.
+    facets.retain(|name, _| params["filters"]["facets"].get(name).is_none());
     if facets.is_empty() {
         return params;
     }
@@ -1707,7 +1736,7 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
                 .collect(),
             _ => Vec::new(),
         };
-        let suggestions = slice_to(suggestions, requested_size);
+        let suggestions = unique_suggestions(suggestions, requested_size);
         let mut stats = vec![("plannerLane", json!("osmSuggestCategoryLocality")), ("osmIntentCategory", json!(intent.category.query))];
         if !coverage.is_empty() {
             stats.push(("osmSuggestCoverageShards", strings(&coverage)));
@@ -1743,7 +1772,8 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let mut collapsed = collapse_street_suggestions(&response, &set(params, vec![("size", num(requested_size))]));
     let has_exact = verified.is_some();
     if let (Some(winner), Some(items)) = (verified, collapsed["suggestions"].as_array_mut()) {
-        items.retain(|item| item["text"] != winner["text"]);
+        let key = fold_value(winner.get("text"));
+        items.retain(|item| fold_value(item.get("text")) != key);
         items.insert(0, winner);
         items.truncate(requested_size as usize);
     }
@@ -1759,4 +1789,117 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         }
     }
     Ok(structured)
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+    use crate::osm::query::{OsmCaches, OsmEngine};
+    use crate::rt::Runtime;
+    use std::rc::Rc;
+
+    #[test]
+    fn unique_labels_keep_best_selection_and_refill() {
+        let page = json!({"suggestions":[
+            {"text":"Café Central","weight":12,"doc":3,"docShard":"x"},
+            {"text":"cafe central","weight":4,"doc":42,"docShard":"y"},
+            {"text":"Café Central Plaza","weight":2,"doc":10,"docShard":"x"}
+        ]});
+        let rows = collapse_street_suggestions(&page, &json!({"q":"cafe","size":2}));
+        assert_eq!(rows["suggestions"][0]["doc"], 3);
+        assert_eq!(rows["suggestions"][1]["doc"], 10);
+    }
+
+    #[test]
+    fn campus_alias_prefers_prominence_then_distance_but_never_outranks_primary() {
+        let mut rows = vec![
+            json!({"name":"College Office","matchedAlias":"Cedar College","distanceMeters":100,"prominence":0.1}),
+            json!({"name":"Collège Cèdre","title":"Collège Cèdre","matchedAlias":"Cedar College","distanceMeters":250,"prominence":0.3}),
+        ];
+        rank_named_places(&mut rows);
+        assert_eq!(rows[0]["title"], "Collège Cèdre");
+        assert_eq!(rows[0]["name"], "Cedar College (Collège Cèdre)");
+        rows.push(json!({"name":"Cedar College","distanceMeters":300}));
+        rank_named_places(&mut rows);
+        assert_eq!(rows[0]["name"], "Cedar College");
+    }
+
+    #[test]
+    fn scoped_landmark_promotes_verified_rows_without_truncating_a_page() {
+        let page = json!({"total":200,"results":[
+            {"name":"Tower","city":"London"},
+            {"name":"Kingston Tower","city":"Kingston"}
+        ]});
+        for (query, lane) in [("Kingston Tower","osmGlobalExactText"), ("Towerr Kingston","osmNamedTextLocality")] {
+            let params = json!({"q":query,"shards":["east"]});
+            let result = scoped_named_text(&params, page.clone());
+            assert_eq!(result["results"][0]["name"], "Kingston Tower");
+            assert_eq!(result["stats"]["plannerLane"], lane);
+            assert_eq!(result["total"], 200);
+            assert_eq!(results_len(&result), 2);
+            assert_eq!(scoped_named_text(&with(&params, vec![("page",json!(2))]), page.clone()), page);
+        }
+    }
+
+    struct LocalEngine;
+    impl OsmEngine for LocalEngine {
+        fn manifest(&self) -> Rc<Value> { Rc::new(json!({"features":{"shards":true,"facetSummaryUint32":true},"shards":[{"id":"one"}]})) }
+        fn start_search(&self, _: Value) -> Option<crate::rt::Promise<Value>> {
+            panic!("unexpected speculative request")
+        }
+        fn has(&self, method: &str) -> bool { matches!(method, "suggest" | "hydrateRows" | "search") }
+        fn caches(&self) -> Rc<OsmCaches> { Rc::new(OsmCaches::new()) }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                if method == "hydrateRows" {
+                    assert_eq!(params["context"]["shard"], "one");
+                    assert_eq!(params["rows"].as_array().unwrap().len(), 3);
+                    return Ok(json!([
+                        {"index":7,"shard":"one","name":"Park Rose Hill","type":"hotel","city":"Oakville","lat":42,"lon":1},
+                        {"index":8,"shard":"one","name":"Park Rose Hill","type":"park","city":"Oakville","lat":42,"lon":1},
+                        {"index":9,"shard":"one","name":"Park Rose Hill","type":"park","city":"Other","lat":42,"lon":1}
+                    ]));
+                }
+                assert_eq!(params["shards"], json!(["one"]));
+                Ok(match (method, params["q"].as_str().unwrap()) {
+                    ("search", "cedar") => {
+                        assert_eq!(params["filters"]["facets"]["type"], json!(["university"]));
+                        json!({"total":1, "results":[{"name":"Cedar University","type":"university","lat":42,"lon":1}]})
+                    }
+                    ("search", "Oakville") => json!({"total":1,"results":[{"name":"Oakville","type":"city","shard":"one","lat":42,"lon":1}]}),
+                    ("search", "Rosehill Oakville" | "Rosehill") => json!({"total":0,"results":[]}),
+                    ("suggest", "Park Rosehill") => json!({"suggestions":[
+                        {"text":"Park Rosehill","docShard":"one","doc":7,"docs":[7,8,9]},
+                        {"text":"Park Rosehill","docShard":"two","doc":10}
+                    ]}),
+                    _ => panic!("unexpected {method} {params}"),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn no_unused_nearest_probe_when_authority_missing() {
+        Runtime::new().block_on(async move {
+            let q = "Cedar University";
+            let intent = crate::osm::query::parse_osm_query_intent(q, None).unwrap();
+            let params = json!({"q":q,"shards":["one"]});
+            let hit = anchored_exact_text(&Ctx::new(&LocalEngine), q, &params, LatLon {lat:42., lon:1.}, true, Some(&intent)).await?.unwrap();
+            assert_eq!(hit["results"][0]["name"], q);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn scoped_category_hydrates_only_matching_park_in_matching_city() {
+        Runtime::new().block_on(async move {
+            let params = json!({"q":"Park Rosehill Oakville","shards":["one"]});
+            let intent = crate::osm::query::parse_osm_query_intent(params["q"].as_str().unwrap(), None).unwrap();
+            let response = resolve_named_category_locality(&Ctx::new(&LocalEngine), &intent, &params).await?.unwrap();
+            assert_eq!(response["stats"]["plannerLane"], "osmNamedCategoryLocality");
+            assert_eq!(results_len(&response), 1);
+            assert_eq!(response["results"][0]["index"], 8);
+            Ok(())
+        }).unwrap();
+    }
 }

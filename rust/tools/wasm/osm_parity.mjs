@@ -27,7 +27,9 @@ function stripStats(value) {
 function invoke(engine, fn, args) {
   const [first, second] = args;
   switch (fn) {
-    case "searchOsmQuery": return engine.osm.search(first);
+    // Match the Rust fixture runner's deterministic closed-hour clock.
+    case "searchOsmQuery": return engine.osm.search(first?.q?.includes("open now") && first.at == null && first.now == null
+      ? { ...first, now: "2026-12-15T08:00:00Z" } : first);
     case "suggestOsmQuery": return engine.osm.suggest(first);
     case "reverseGeocodeOsm": return engine.osm.reverseGeocode(first);
     case "searchAlongRouteOsm": return engine.osm.searchAlongRoute(first);

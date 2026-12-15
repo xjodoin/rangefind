@@ -1,37 +1,15 @@
 //! One poll can contain both many requests for a pack and many ranges
 //! within one request. Share six workers across both forms.
-use rangefind::pointer::{group_ranges, Pointer, RangePlan};
+pub(super) use rangefind::host::http::window;
+use rangefind::host::http::{pack_range, plan};
 use serde_json::Value;
 use std::{sync::Mutex, thread};
 
 const WORKERS: usize = 6;
-const PLAN: RangePlan = RangePlan::new(4096., 4096., 1.2).with_max_merged(256. * 1024.);
 
 type Span = (u64, u64);
 type Reply = Result<Vec<u8>, String>;
 type Response = Result<Vec<Vec<u8>>, String>;
-
-// Larger windows let a free worker start the next sparse read instead of
-// waiting for the slowest transfer in every wave. Preserve the old window
-// for whole files or heavy batches with an unknown or large footprint.
-pub(super) fn window(requests: &[Value]) -> usize {
-    let mut budget = 2 * 1024 * 1024u64;
-    let mut count = 0;
-    for req in requests.iter().take(32) {
-        let Some(ranges) = req["ranges"].as_array().filter(|rs| !rs.is_empty()) else {
-            break;
-        };
-        let Some(left) = ranges
-            .iter()
-            .try_fold(budget, |n, r| n.checked_sub(r[1].as_u64()?))
-        else {
-            break;
-        };
-        budget = left;
-        count += 1;
-    }
-    count.max(WORKERS).min(requests.len())
-}
 
 struct Job<'a> {
     url: String,
@@ -104,13 +82,8 @@ pub(super) fn batch(
                 *slot = Err("Invalid length".into());
                 continue;
             };
-            // The planner uses exclusive ends. Keep edge cases and file
-            // reads exact and let Source enforce its existing limits.
-            if (url.starts_with("https://") || url.starts_with("http://"))
-                && len > 0
-                && offset.checked_add(len).is_some()
-            {
-                remote.push((Pointer::new(url, offset, len), slot));
+            if let Some(pointer) = pack_range(url, offset, len) {
+                remote.push((pointer, slot));
             } else {
                 jobs.push(Job {
                     url: url.into(),
@@ -120,7 +93,7 @@ pub(super) fn batch(
             }
         }
     }
-    for group in group_ranges(remote, &PLAN) {
+    for group in plan(remote) {
         jobs.push(Job {
             url: group.pack.to_string(),
             range: Some((group.start, group.end - group.start)),

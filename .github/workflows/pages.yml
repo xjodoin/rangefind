@@ -73,6 +73,7 @@ jobs:
           # Keep the map and its imports on the same revision across CDN caches.
           sed -i "s|src=\"app\.js\"|src=\"app.js?v=$GITHUB_SHA\"|" _site/map/index.html
           sed -Ei "s|(from \"\./[a-zA-Z0-9_.-]+\.m?js)\"|\1?v=$GITHUB_SHA\"|g" _site/map/app.js _site/map/osm.mjs
+          sed -i "s|rangefind_wasm\.wasm\"|rangefind_wasm.wasm?v=$GITHUB_SHA\"|g" _site/map/rangefind_wasm.mjs
 
       - name: Build locality hints when the live root needs them
         shell: bash
