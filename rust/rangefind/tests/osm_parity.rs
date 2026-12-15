@@ -198,7 +198,10 @@ fn recorded_time(function: &str, params: &mut Value) -> bool {
     if function == "searchOsmQuery" && params["at"].is_null() && params["now"].is_null()
         && params["q"].as_str().is_some_and(|q| q.contains("open now"))
     {
-        params["now"] = json!("2026-12-15T08:00:00Z");
+        params["now"] = json!("2026-12-15T03:00:00Z");
+        if params["timeZone"].is_null() {
+            params["timeZone"] = json!("UTC");
+        }
         return true;
     }
     false
@@ -401,6 +404,7 @@ fn replay_cases(name: &str, file: &Value, report: &mut Report) {
             if pinned {
                 for call in engine.calls.borrow_mut().iter_mut().filter(|c| c.method == "search") {
                     call.params["now"] = args[0]["now"].clone();
+                    call.params["timeZone"] = args[0]["timeZone"].clone();
                 }
             }
             let rust = run_with(&engine, function, &args);
