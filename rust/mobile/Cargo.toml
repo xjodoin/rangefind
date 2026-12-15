@@ -1,0 +1,47 @@
+[workspace]
+
+[package]
+name = "rangefind-mobile"
+version = "1.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[lib]
+name = "rangefind_mobile"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+flate2 = "1"
+byteorder = "1"
+sha2 = "0.10"
+hex = "0.4"
+zeroize = "1"
+base64 = "0.22"
+rand = "0.8"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+async-trait = "0.1"
+aes-gcm = "0.10"
+qrcode = { version = "0.14", default-features = false }
+tokio = { version = "1", features = ["rt", "time", "sync","macros"] }
+futures = "0.3"
+libp2p = { version = "0.56", default-features = false, features = ["request-response","tokio","noise","yamux","websocket","identify","kad","gossipsub","dns","tcp","relay","macros","ed25519"] }
+rangefind = { path = "../rangefind" }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "gzip"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
+
+[profile.dev]
+debug = 0
+incremental = false

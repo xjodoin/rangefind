@@ -1,0 +1,13 @@
+.dart_tool/
+.flutter-plugins*
+.metadata
+build/
+pubspec.lock
+.gradle/
+android/.gradle/
+android/build/
+android/local.properties
+ios/.symlinks/
+ios/rangefind/.build/
+ios/rangefind/.swiftpm/
+.DS_Store

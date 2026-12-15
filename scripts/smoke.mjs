@@ -8,7 +8,9 @@ import { createRangefindMapsAdapter, decodePolyline, toMigrationPlace } from "ra
 
 assert.equal(browser, createSearch);
 assert.equal(wasm, createWasmSearch);
-assert.equal((await loadRangefindWasm()).rf_version(), 0x010000);
+const { version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+const [major, minor, patch] = version.split(".").map(Number);
+assert.equal((await loadRangefindWasm()).rf_version(), (major << 16) | (minor << 8) | patch);
 const engine = await createNodeSearch({ source: "examples/basic/public/rangefind" });
 try {
   assert.equal(engine.manifest.total, 5);

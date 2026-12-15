@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 — 2026-12-14
+
+- Added Swift, Kotlin and Flutter packages sharing one Rust engine. Dart FFI uses the same iOS XCFramework and Android shared libraries as the native apps.
+- Added native place search, autocomplete, reverse geocoding and online or offline routing. Mobile reverse lookups retry covering regions when an overlapping index is incomplete.
+- Added PulseMesh traffic, device identity, QR pairing, encrypted job handover and signed delivery updates. Traffic contribution defaults to off.
+- Download the mobile SDK and native command-line archives from the [GitHub release](https://github.com/xjodoin/rangefind/releases/tag/v1.1.0). The npm package continues to serve browsers and Node.js.
+
 ## 1.0.0 — 2026-12-14
 
 ### Breaking changes

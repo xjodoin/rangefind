@@ -49,3 +49,7 @@ rust/rangefind/js/rangefind_wasm.wasm
 examples/basic/public/rangefind_wasm.*
 examples/osm-geo/public/rangefind_wasm.*
 examples/osm-geo/public/osm.mjs
+
+/mobile/artifacts/
+/mobile/ios/RangefindNative.xcframework/
+/rust/mobile/target/

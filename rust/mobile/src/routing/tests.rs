@@ -1,0 +1,314 @@
+//! A miniature three-edge corridor encoded as a real on-disk route graph.
+//! The middle road has a toll, a height restriction and an HGV prohibition.
+use super::*;
+use flate2::{write::GzEncoder, Compression};
+use std::{fs, io::Write, path::PathBuf};
+
+fn var(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 128 {
+        out.push((x as u8) | 128);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+fn ints(out: &mut Vec<u8>, values: &[u64]) {
+    for &v in values {
+        var(out, v)
+    }
+}
+fn zig(out: &mut Vec<u8>, x: i64) {
+    var(out, ((x << 1) ^ (x >> 63)) as u64)
+}
+fn text(out: &mut Vec<u8>, s: &str) {
+    var(out, s.len() as u64);
+    out.extend(s.as_bytes())
+}
+fn zip(raw: &[u8]) -> Vec<u8> {
+    let mut z = GzEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(raw).unwrap();
+    z.finish().unwrap()
+}
+fn segment(pack: &mut Vec<u8>, raw: &[u8], meta: &mut Vec<u8>) {
+    let member = zip(raw);
+    ints(
+        meta,
+        &[0, pack.len() as u64, member.len() as u64, raw.len() as u64],
+    );
+    meta.extend(Sha256::digest(&member));
+    pack.extend(member);
+}
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rf-local-route-{}-{now}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&path).unwrap();
+        let mut cell = b"RFRC".to_vec();
+        ints(&mut cell, &[14, 0, 0, 4]);
+        zig(&mut cell, 450000000);
+        zig(&mut cell, -730000000);
+        cell.extend([4, 1]);
+        for n in 0..4u32 {
+            cell.extend((n * 40_000).to_le_bytes());
+        }
+        cell.extend([0; 4]);
+        var(&mut cell, 3);
+        for i in 0..3 {
+            let limited = u64::from(i == 1);
+            ints(
+                &mut cell,
+                &[
+                    1,
+                    2,
+                    400,
+                    4440,
+                    i,
+                    0,
+                    0,
+                    50,
+                    0,
+                    0,
+                    limited,
+                    0,
+                    limited,
+                    0,
+                    0,
+                    18 * limited,
+                    1,
+                    4,
+                    0,
+                    i * 2,
+                ],
+            );
+        }
+        var(&mut cell, 0);
+        let mut geo = b"RFRP".to_vec();
+        ints(&mut geo, &[1, 0, 3]);
+        for i in 0..3 {
+            var(&mut geo, 2);
+            zig(&mut geo, if i == 0 { 450000000 } else { 40000 });
+            zig(&mut geo, if i == 0 { -730000000 } else { 0 });
+            zig(&mut geo, 40000);
+            zig(&mut geo, 0);
+        }
+        let mut pack = vec![];
+        let mut root = b"RFRT".to_vec();
+        var(&mut root, 11);
+        text(&mut root, "rfroutegraph-v1");
+        text(&mut root, "source");
+        ints(&mut root, &[4, 3, 0]);
+        text(&mut root, "car");
+        var(&mut root, 1);
+        text(&mut root, "primary");
+        ints(&mut root, &[0, 0, 1, 310, 0, 0, 0, 1, 250]);
+        text(&mut root, "CAD");
+        ints(&mut root, &[0, 0, 1]);
+        text(&mut root, "base");
+        ints(&mut root, &[0, 1, 1000]);
+        var(&mut root, 1);
+        text(&mut root, "0");
+        text(&mut root, "");
+        var(&mut root, 1);
+        text(&mut root, "roads");
+        ints(&mut root, &[1, 0, 4]);
+        zig(&mut root, 450000000);
+        var(&mut root, 120000);
+        zig(&mut root, -730000000);
+        ints(&mut root, &[0, 0]);
+        segment(&mut pack, &cell, &mut root);
+        segment(&mut pack, &geo, &mut root);
+        ints(&mut root, &[0, 0]);
+        segment(&mut pack, b"RFRO\x03\x01\x00\x00\x00", &mut root);
+        text(&mut root, "names.gz");
+        fs::write(
+            path.join("manifest.json"),
+            br#"{"format":"rfroutegraph-v1","root":"root.gz"}"#,
+        )
+        .unwrap();
+        fs::write(path.join("root.gz"), zip(&root)).unwrap();
+        fs::write(path.join("names.gz"), zip(br#"["First","Bridge","Last"]"#)).unwrap();
+        fs::write(path.join("roads"), pack).unwrap();
+        Self(path)
+    }
+    fn open(&self, engine: &mut Routing) -> Result<Value> {
+        engine.call("init", &json!({"routeBase":self.0,"dataset":"  Quebec "}))
+    }
+}
+
+fn request() -> Value {
+    json!({"from":{"lat":45.002,"lon":-73},"to":{"lat":45.010,"lon":-73}})
+}
+
+#[test]
+fn offline_route_directions_snap_mesh_and_cleanup() -> Result<()> {
+    let f = Fixture::new();
+    let mut engine = Routing::default();
+    let info = f.open(&mut engine)?;
+    assert_eq!(info["routing"], true, "{info}");
+    assert_eq!(
+        engine.epoch(),
+        hex::encode(Sha256::digest(b"wayfind-dataset-v1:quebec"))
+    );
+    let files = engine.call("regionFiles", &json!({"baseUrl":f.0}))?;
+    assert_eq!(
+        files["files"],
+        json!(["manifest.json", "root.gz", "names.gz", "roads"])
+    );
+    assert!(engine.segment(0, 0).is_none());
+    let snap = engine.call("snap", &request()["from"])?;
+    assert_eq!(snap["segment"], "0/0/0");
+    assert_eq!(snap["ratio"], 0.5);
+    assert_eq!(engine.segment(0, 0).unwrap()["lat"], 45.002);
+    let (lat, lon) = engine.locate(0, 2, 4095)?;
+    assert_eq!((lat, lon), (45.008, -73.));
+    let mut args = request();
+    let route = engine.call("route", &args)?;
+    let p = &route["primary"];
+    assert_eq!(p["seconds"], 80.);
+    assert_eq!(p["distanceMeters"], 888.);
+    assert_eq!(p["steps"][1]["name"], "Bridge");
+    assert_eq!(p["steps"][1]["lanes"], json!([4]));
+    assert_eq!(p["charges"]["cents"], 250);
+    assert_eq!(p["geometry"][0], json!([45.002, -73.]));
+    assert_eq!(p["_meshEdges"][1]["segment"], "0/1/0");
+    // Simulate a long trip that triggered cache trimming. Local
+    // traffic still applies without fetching road segments again.
+    engine.current()?.cache.borrow_mut().decoded_bytes = 17 << 20;
+    engine.call("snap", &request()["from"])?;
+    assert_eq!(engine.current()?.cache.borrow().requests, 0);
+    assert!(engine.segment(0, 2).is_some());
+    args["_live"] = json!({"0/1/0":10});
+    let live = engine.call("route", &args)?;
+    assert_eq!(live["live"]["applied"], 1);
+    assert!(live["primary"]["adjustedSeconds"].as_f64().unwrap() > 80.);
+    engine.call("useRouteBase", &json!({}))?;
+    assert!(engine.call("snap", &request()["from"]).is_err());
+    Ok(())
+}
+
+#[test]
+fn one_way_and_restrictions_are_hard_limits() -> Result<()> {
+    let f = Fixture::new();
+    let mut engine = Routing::default();
+    f.open(&mut engine)?;
+    for restrictions in [
+        json!({"avoid":{"tolls":true}}),
+        json!({"vehicle":{"weightT":3.5}}),
+        json!({"vehicle":{"heightM":3.11}}),
+    ] {
+        let mut args = request();
+        args.as_object_mut()
+            .unwrap()
+            .extend(restrictions.as_object().unwrap().clone());
+        assert!(engine.call("route", &args).is_err());
+    }
+    let mut args = request();
+    args["vehicle"] = json!({"heightM":3.10});
+    assert!(engine.call("route", &args).is_ok());
+    args["to"]["lat"] = json!(45.003);
+    let same = engine.call("route", &args)?;
+    assert_eq!(same["primary"]["seconds"], 10.);
+    assert_eq!(same["primary"]["distanceMeters"], 111.);
+    args["to"]["lat"] = json!(45.001);
+    assert!(engine.call("route", &args).is_err());
+    Ok(())
+}
+
+#[test]
+fn truncated_or_corrupt_graph_is_rejected() -> Result<()> {
+    let f = Fixture::new();
+    let mut engine = Routing::default();
+    f.open(&mut engine)?;
+    let pack = f.0.join("roads");
+    let mut data = fs::read(&pack).unwrap();
+    data[0] ^= 1;
+    fs::write(pack, data).unwrap();
+    let err = engine.call("snap", &request()["from"]).unwrap_err();
+    assert!(err.contains("checksum"), "{err}");
+    assert!(Root::read(b"RFRT\x0c\xff").is_err());
+    Ok(())
+}
+
+#[test]
+fn departure_windows_and_vehicle_exemptions() -> Result<()> {
+    let f = Fixture::new();
+    let mut engine = Routing::default();
+    f.open(&mut engine)?;
+    let graph = engine.graph.as_mut().unwrap();
+    graph.cell(0)?;
+    {
+        // One bridge subject to a weekday peak closure and a slower
+        // afternoon speed limit on winter Mondays. Day bits in the
+        // bucket start on Sunday, speed signs count from Monday.
+        let mut cache = graph.cache.borrow_mut();
+        let cell = Rc::get_mut(cache.cells.get_mut(&0).unwrap()).unwrap();
+        cell.edges[1].ban = 1;
+        cell.edges[1].condition = 1;
+    }
+    graph.root.bans.push([2, 7 * 60, 9 * 60, 1, 12]);
+    graph
+        .root
+        .conditions
+        .push((25, [1, 15 * 60, 16 * 60, 11, 3]));
+    graph.root.buckets.push(codec::Bucket {
+        name: "peak".to_owned(),
+        rules: vec![[2, 7, 9]],
+        factors: vec![1250],
+    });
+    let top = &mut graph.root.overlays[0][0];
+    top.push(top[0]);
+    let mut args = request();
+    args["departureTime"] = json!("2026-12-14T07:00");
+    assert!(engine.call("route", &args).is_err());
+    args["departureTime"] = json!("2026-12-14T09:00");
+    args["vehicle"] = json!({"psv":true,"weightT":12});
+    for (time, seconds) in [
+        ("2026-12-14T15:00", 120.),
+        ("2026-12-14T16:00", 80.),
+        ("2026-12-15T15:00", 80.),
+        ("2026-06-15T15:00", 80.),
+    ] {
+        args["departAt"] = json!(time);
+        let route = engine.call("route", &args)?;
+        assert_eq!(route["primary"]["seconds"], seconds, "{time}");
+        assert_eq!(route["primary"]["bucket"], "base");
+    }
+    args["bucket"] = json!("nonexistent");
+    assert!(engine.call("route", &args).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads the public Québec route graph via HTTP range requests"]
+fn montreal_to_quebec_by_highway() -> Result<()> {
+    let mut routing = Routing::default();
+    let opened = routing.call(
+        "init",
+        &json!({"routeBase":"https://osm.rangefind.dev/routes/car/quebec/"}),
+    )?;
+    assert_eq!(opened["routing"], true, "{opened}");
+    let args = json!({
+        "from":{"lat":45.5019,"lon":-73.5674},
+        "to":{"lat":46.8139,"lon":-71.208},
+        "vehicle":{"heightM":3.6,"weightT":7},
+        "avoid":{"tolls":true}
+    });
+    let response = routing.call("route", &args)?;
+    let primary = &response["primary"];
+    assert!((220_000.0..330_000.0).contains(&primary["distanceMeters"].as_f64().unwrap()));
+    assert!(primary["steps"].as_array().unwrap().len() > 5);
+    assert_ne!(primary["charges"]["toll"], true);
+    Ok(())
+}

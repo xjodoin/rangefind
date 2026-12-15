@@ -1,0 +1,1 @@
+-keep class dev.rangefind.mobile.NativeBindings { native <methods>; }
