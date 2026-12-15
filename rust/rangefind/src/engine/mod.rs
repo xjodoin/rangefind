@@ -18,6 +18,7 @@ pub mod index;
 pub mod io;
 pub mod loaders;
 pub mod options;
+mod range_cache;
 pub mod replica;
 pub mod search;
 pub mod text;
@@ -109,6 +110,9 @@ impl Engine {
             io = io.with_max_inflate_bytes(limit as u64);
         }
         io = io.with_cache_budget(options::cache_budget_bytes(&options));
+        if let Some(bytes) = options.get("rangeCacheBytes").as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+            io = io.with_range_cache(bytes as usize);
+        }
         let io = Rc::new(io);
         open_with_io(io, base, options, runtime).await
     }

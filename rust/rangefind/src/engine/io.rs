@@ -19,9 +19,11 @@ use crate::transport::{url_origin, ByteRange, FetchRequest, FetchResponse, Trans
 use crate::util::bytes::Bytes;
 
 use super::trace::Trace;
+use super::range_cache::{RangeCache, DEFAULT_BYTES};
 
 pub struct Io {
     pub transport: Rc<dyn Transport>,
+    pub(super) merged_ranges: RangeCache,
     pub multi_range: bool,
     pub multi_range_max_ranges: usize,
     multi_range_unsupported: RefCell<HashSet<String>>,
@@ -37,20 +39,27 @@ pub struct Io {
 
 impl Io {
     pub fn new(transport: Rc<dyn Transport>, multi_range: bool, multi_range_max_ranges: usize, trace: Rc<Trace>) -> Self {
+        let cache_budget = crate::budget::CacheBudget::unbounded();
         Io {
             transport,
+            merged_ranges: RangeCache::new(&cache_budget, DEFAULT_BYTES),
             multi_range,
             multi_range_max_ranges: multi_range_max_ranges.clamp(2, 64),
             multi_range_unsupported: RefCell::new(HashSet::new()),
             trace,
             max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
-            cache_budget: crate::budget::CacheBudget::unbounded(),
+            cache_budget,
         }
     }
 
     /// Bound the engines' caches to `bytes` (0 = unbounded).
     pub fn with_cache_budget(mut self, bytes: usize) -> Self {
         self.cache_budget = crate::budget::CacheBudget::new(bytes);
+        self.with_range_cache(DEFAULT_BYTES)
+    }
+
+    pub fn with_range_cache(mut self, bytes: usize) -> Self {
+        self.merged_ranges = RangeCache::new(&self.cache_budget, bytes);
         self
     }
 
@@ -173,12 +182,30 @@ impl Io {
         }
         let read = &read;
         let futures = batches.into_iter().map(|(url, batch)| async move {
-            let ranges = batch.iter().map(|group| ByteRange { offset: group.start, length: group.end - group.start }).collect();
-            let buffers = self.fetch_ranges(&url, ranges).await?;
+            let mut parts = Vec::with_capacity(batch.len());
+            for group in batch {
+                self.merged_ranges.partition(&url, group, &mut parts);
+            }
+            let missing = parts.iter()
+                .filter(|(_, hit)| hit.is_none())
+                .map(|(group, _)| ByteRange { offset: group.start, length: group.end - group.start })
+                .collect();
+            let mut fetched = self.fetch_ranges(&url, missing).await?.into_iter();
             let mut first_error = None;
-            for (group, buffer) in batch.iter().zip(buffers) {
-                if let Err(error) = read(group, buffer) {
+            for (group, hit) in parts {
+                let from_cache = hit.is_some();
+                let buffer = hit.or_else(|| fetched.next()).ok_or_else(|| Error::new(format!("Missing range for {url}")))?;
+                if buffer.len() as u64 != group.end - group.start {
+                    return Err(Error::new(format!("Incorrect range length for {url}")));
+                }
+                if let Err(error) = read(&group, buffer.clone()) {
+                    self.merged_ranges.invalidate(&url);
                     first_error.get_or_insert(error);
+                } else if !from_cache && group.items.len() > 1 && first_error.is_none() {
+                    let exact = group.items.iter().fold(0u64, |n, (pointer, _)| n.saturating_add(pointer.length));
+                    if exact < group.end - group.start {
+                        self.merged_ranges.store(&url, group.start, group.end, buffer);
+                    }
                 }
             }
             match first_error {

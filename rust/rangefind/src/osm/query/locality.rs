@@ -916,6 +916,55 @@ pub async fn resolve_intersection_locality(ctx: &Ctx<'_>, surface: &str, params:
 
 // ------------------------------------------------------------ streets
 
+// These extra designators apply only to civic addresses. POI and
+// intersection intents retain their original vocabulary.
+fn civic_type(token: &str) -> bool {
+    matches!(token, "av" | "avda" | "avenida" | "calle" | "paseo" | "carrer" | "avinguda" | "rua"
+        | "travessa" | "via" | "viale" | "piazza" | "strasse" | "straße" | "straat")
+}
+
+fn civic_number(token: &str) -> bool {
+    !token.contains('-') && is_house_number_token(token)
+}
+
+fn civic_query_tokens(tokens: &[String]) -> Vec<String> {
+    let mut parts = tokens.to_vec();
+    if parts.len() >= 3 && civic_type(&fold(&parts[0])) && civic_number(&parts[parts.len() - 1])
+        && !has_house_number(&parts[1..parts.len() - 1].join(" ")) {
+        parts.rotate_right(1);
+    }
+    if parts.len() >= 2 && civic_number(&parts[0]) && fold(&parts[1]) == "avda" {
+        parts[1] = "Avenida".into();
+    }
+    parts
+}
+
+fn corrected_civic<'a>(results: &'a [Value], response: &Value, tokens: &[String], city: &str, located: impl Fn(&&Value) -> bool) -> Option<&'a Value> {
+    if response["total"].as_f64() != Some(results.len() as f64) || is_truthy(field(response, "approximate")) {
+        return None;
+    }
+    let expected = street_identity(&tokens[1..].join(" "));
+    let editable = |t: &str| t.len() >= 5 && t.bytes().all(|c| c.is_ascii_lowercase())
+        && !is_street_designator(t) && !civic_type(t) && !matches!(t, "ouest" | "norte" | "oeste");
+    let mut matches = results.iter().filter(|row| {
+        if !located(row) || js_string_or_empty(field(row, "house_number")).to_lowercase() != tokens[0].to_lowercase()
+            || is_truthy(field(row, "unit")) || !is_truthy(field(row, "street")) || fold_value(field(row, "city")) != city {
+            return false;
+        }
+        let actual = street_identity(&js_string_or_empty(field(row, "street")));
+        if expected.split(' ').count() != actual.split(' ').count() { return false; }
+        let mut edited = false;
+        for (token, word) in expected.split(' ').zip(actual.split(' ')) {
+            if token == word { continue; }
+            if edited || !editable(token) || !editable(word) || !super::deps::within_one_edit(token, word) { return false; }
+            edited = true;
+        }
+        edited
+    });
+    let only = matches.next()?;
+    matches.next().is_none().then_some(only)
+}
+
 /// `resolveStreetLocality(engine, surface, params)`.
 pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Value) -> Result<Option<Value>> {
     let collapsed = collapse_commas(trim(surface));
@@ -923,7 +972,11 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
     if tokens.len() < 3 {
         return Ok(None);
     }
-    let designator = |token: &str| is_street_designator(&fold(token));
+    let civic_surface = has_house_number(surface);
+    let designator = |token: &str| {
+        let t = fold(token);
+        is_street_designator(&t) || (civic_surface && civic_type(&t))
+    };
     if !tokens.iter().any(|token| designator(token)) {
         return Ok(None);
     }
@@ -931,7 +984,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
     let max_locality_tokens = 4.min(tokens.len() - 2);
     for locality_length in 1..=max_locality_tokens {
         let split = tokens.len() - locality_length;
-        let street_tokens = &tokens[..split];
+        let street_tokens = civic_query_tokens(&tokens[..split]);
         if !street_tokens.iter().any(|token| designator(token)) {
             continue;
         }
@@ -949,13 +1002,13 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         } else {
             distinctive.unwrap_or_else(|| core_tokens.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" "))
         };
-        let search_street = |shards: Option<Vec<String>>| {
+        let search_street = |shards: Option<Vec<String>>, typo: bool| {
             let mut request = without(
                 &with(
                     params,
                     vec![
                         ("q", Value::String(street_lookup_query.clone())),
-                        ("typo", json!(false)),
+                        ("typo", json!(typo)),
                         ("size", num(js_max(30.0, size))),
                     ],
                 ),
@@ -982,7 +1035,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         let mut authority_search: Option<(Vec<String>, Value)> = None;
         if shards_param(params).is_none() {
             if let Some(authority) = exact_authority_scope(ctx, &locality_surface).await.filter(|a| !a.shards.is_empty()) {
-                if let Ok(candidate) = search_street(Some(authority.shards.clone())).await {
+                if let Ok(candidate) = search_street(Some(authority.shards.clone()), false).await {
                     let keys: Vec<String> =
                         [fold(&locality_surface), fold_value(Some(&authority.text))].into_iter().filter(|key| !key.is_empty()).collect();
                     let results = field(&candidate, "results").and_then(Value::as_array);
@@ -1010,7 +1063,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         let reusable = authority_search.filter(|(scope, _)| !shard.is_empty() && scope.len() == 1 && scope[0] == shard).map(|(_, response)| response);
         let response = match response.or(reusable) {
             Some(response) => response,
-            None => match search_street((!shard.is_empty()).then(|| vec![shard.clone()])).await {
+            None => match search_street((!shard.is_empty()).then(|| vec![shard.clone()]), false).await {
                 Ok(response) => response,
                 Err(_) => return Ok(None),
             },
@@ -1040,6 +1093,21 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         } else {
             results.iter().find(|result| located(result) && is_truthy(field(result, "street")) && street_identity(&js_string_or_empty(result.get("street"))) == street_key)
         };
+        let city = fold(&locality_surface);
+        let may_correct = street.is_none() && civic.is_none() && street_anchor.is_none() && !shard.is_empty()
+            && params["typo"] != false && !is_truthy(field(params, "exact"))
+            && street_tokens.len() >= 3 && civic_number(&street_tokens[0])
+            && surface.matches(',').count() == 1 && surface.split_once(',').is_some_and(|(_, tail)| fold(tail) == city)
+            && !city.is_empty() && city == fold_value(locality.get("name"));
+        let retried = if may_correct && response["total"].as_f64() == Some(0.0) && results.is_empty() {
+            search_street(Some(vec![shard.clone()]), true).await.ok()
+        } else { None };
+        let retry_rows = retried.as_ref().map(results_of);
+        let response = retried.as_ref().unwrap_or(&response);
+        let correction = if may_correct {
+            corrected_civic(retry_rows.as_deref().unwrap_or(&results), response, &street_tokens, &city, located)
+        } else { None };
+        let civic = civic.or(correction);
         let locality_label = value_or(locality.get("name"), &locality_surface);
         let locality_type = value_or(locality.get("type"), "");
         let common_stats = |stats: &mut Obj| {
@@ -1061,26 +1129,29 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
                 _ => locality_label.clone(),
             };
             let address = format!("{} {}, {}", js_string(field(civic, "house_number")), js_string(field(civic, "street")), js_string(Some(&civic_city)));
-            let trace = merge_runtime_traces(&[locality.trace(), trace_of(&response)]);
+            let trace = merge_runtime_traces(&[locality.trace(), trace_of(response)]);
             let result = without(&with(civic, vec![("address", Value::String(address.clone())), ("city", civic_city)]), &["distanceMeters"]);
-            let mut stats = stats_of(&response);
+            let mut stats = stats_of(response);
             if let Some(trace) = trace {
                 stats.insert("trace".into(), trace);
             }
             common_stats(&mut stats);
+            if correction.is_some() {
+                stats.insert("osmIntentStreetCorrected".into(), json!(true));
+            }
             stats.insert("osmIntentCivicAddress".into(), json!(true));
             return Ok(Some(json!({
                 "total": 1,
                 "page": 1,
                 "size": num(size),
-                "approximate": false,
+                "approximate": correction.is_some(),
                 "results": [result],
                 "resolvedQuery": address,
                 "stats": Value::Object(stats)
             })));
         }
         let Some(anchor) = street.or(street_anchor) else { continue };
-        let trace = merge_runtime_traces(&[locality.trace(), trace_of(&response)]);
+        let trace = merge_runtime_traces(&[locality.trace(), trace_of(response)]);
         let label = js_string(Some(&locality_label));
         let result = without(
             &with(
@@ -1095,7 +1166,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             ),
             &["distanceMeters"],
         );
-        let mut stats = stats_of(&response);
+        let mut stats = stats_of(response);
         if let Some(trace) = trace {
             stats.insert("trace".into(), trace);
         }

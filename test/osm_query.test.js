@@ -2604,3 +2604,61 @@ test("OSM previews hydrate collision candidates by owner and constraints before 
   assert.deepEqual(filtered.results.map(r => r.id), ["way/3"]);
   assert.equal(filtered.results[0].detailsPending, undefined);
 });
+
+test("OSM resolves street-first civic numbers and local designators without changing named places", async () => {
+  for (const [surface, street, city] of [
+    ["Avda. Libertad 123", "Avenida Libertad", "Madrid"],
+    ["123 Carrer Major", "Carrer Major", "Barcelona"],
+    ["Rua das Flores 123", "Rua das Flores", "Porto"],
+    ["Via Roma 123", "Via Roma", "Milano"],
+    ["123 Avinguda Carlemany", "Avinguda Carlemany", "Escaldes-Engordany"]
+  ]) {
+    const engine = {
+      async search(p) {
+        if (p.filters?.facets?.category) return { total: 1, results: [
+          { name: city, category: "place", type: "city", lat: 42, lon: 1, shard: "local" }
+        ] };
+        if (p.q !== "123 " + street) return { total: 0, results: [] };
+        return { total: 1, results: [
+          { name: "Hotel", type: "address", house_number: "123", street, city, lat: 42, lon: 1 }
+        ] };
+      }
+    };
+    const result = await searchOsmQuery(engine, { q: surface + ", " + city });
+    assert.equal(result.stats.osmIntentCivicAddress, true, surface);
+    assert.equal(result.approximate, false);
+    assert.equal(result.resolvedQuery, "123 " + street + ", " + city);
+  }
+});
+
+test("OSM corrects only a unique one-edit civic street with a verified number and city", async () => {
+  const row = { name: "Centre", type: "address", house_number: "211", street: "Boulevard Cartier Ouest", city: "Laval", lat: 45.57, lon: -73.74 };
+  const q = "211 Boulevard Cartire Ouest, Laval";
+  const run = async (rows, overrides = {}, retry = false) => {
+    const engine = { async search(p) {
+      if (p.filters?.facets?.category) return { total: 1, results: [
+        { name: "Laval", category: "place", type: "city", lat: 45.57, lon: -73.74, shard: "quebec" }
+      ] };
+      if (!p.shards?.includes("quebec") || (retry && p.typo !== true)) return { total: 0, results: [] };
+      return { total: rows.length, results: rows };
+    } };
+    return searchOsmQuery(engine, { q, ...overrides });
+  };
+  for (const retry of [false, true]) {
+    const hit = await run([row], {}, retry);
+    assert.equal(hit.stats.osmIntentStreetCorrected, true);
+    assert.equal(hit.approximate, true);
+    assert.equal(hit.resolvedQuery, "211 Boulevard Cartier Ouest, Laval");
+  }
+  const exact = await run([row, { ...row, name: "Exact", street: "Boulevard Cartire Ouest" }]);
+  assert.equal(exact.results[0].name, "Exact");
+  assert.equal(exact.approximate, false);
+  for (const patch of [{ house_number: "212" }, { city: "Québec" }, { unit: "4A" },
+    { street: "Boulevard Cartiers Ouest" }, { street: "Boulevard Cartier Est" }, { street: "Rue Cartier Ouest" }]) {
+    assert.equal((await run([{ ...row, ...patch }])).stats?.osmIntentStreetCorrected, undefined);
+  }
+  for (const options of [{ typo: false }, { exact: true }, { q: q.replace(",", "") }]) {
+    assert.equal((await run([row], options)).stats?.osmIntentStreetCorrected, undefined);
+  }
+  assert.equal((await run([row, { ...row, street: "Boulevard Cartine Ouest" }])).stats?.osmIntentStreetCorrected, undefined);
+});

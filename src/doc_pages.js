@@ -13,16 +13,33 @@ const VALUE_NUMBER = 3;
 const VALUE_STRING = 4;
 const VALUE_STRING_ARRAY = 5;
 const VALUE_JSON = 6;
+const VALUE_DELTA = 7;
+export const DOC_PAGE_DELTAS = "zigzag-i32-e7-v1";
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-export function encodeDocPageColumns(docs, fields) {
+export function encodeDocPageColumns(docs, fields, numericDeltas = null) {
   const out = [...DOC_PAGE_PAYLOAD_MAGIC];
   pushVarint(out, DOC_PAGE_VERSION);
   pushVarint(out, docs.length);
   pushVarint(out, fields.length);
   for (const field of fields) {
-    for (const doc of docs) encodeValue(out, doc[field]);
+    let predictor = 0;
+    const scale = field === "lat" || field === "lon" ? 1e7 : 1;
+    for (const doc of docs) {
+      const value = doc[field];
+      if (numericDeltas === DOC_PAGE_DELTAS && typeof value === "number") {
+        const scaled = Math.round(value * scale);
+        const delta = scaled - predictor;
+        if (Object.is(scaled | 0, scaled) && (delta | 0) === delta && Object.is(scaled / scale, value)) {
+          out.push(VALUE_DELTA);
+          pushVarint(out, ((delta << 1) ^ (delta >> 31)) >>> 0);
+          predictor = scaled;
+          continue;
+        }
+      }
+      encodeValue(out, value);
+    }
   }
   return Uint8Array.from(out);
 }
@@ -101,7 +118,24 @@ function decodeValue(bytes, state) {
   throw new Error(`Unsupported Rangefind doc page value type ${type}.`);
 }
 
-export function decodeDocPageColumns(buffer, fields, startIndex = 0) {
+// Only a canonical unsigned u32 LEB128 is valid, including at i32::MIN.
+function readDelta(bytes, state, predictor) {
+  let word = 0;
+  for (let shift = 0; shift <= 28; shift += 7) {
+    const byte = bytes[state.pos++];
+    if (byte === undefined || (shift === 28 && byte > 15) || (shift > 0 && byte === 0)) break;
+    word |= (byte & 127) << shift;
+    if (byte < 128) {
+      const value = predictor + ((word >>> 1) ^ -(word & 1));
+      if ((value | 0) !== value) break;
+      return value;
+    }
+  }
+  throw new Error("Invalid Rangefind doc page numeric delta.");
+}
+
+export function decodeDocPageColumns(buffer, fields, startIndex = 0, numericDeltas = null) {
+  if (numericDeltas != null && numericDeltas !== DOC_PAGE_DELTAS) throw new Error("Unsupported Rangefind doc page numeric deltas.");
   const bytes = new Uint8Array(buffer);
   assertMagic(bytes, DOC_PAGE_PAYLOAD_MAGIC, "Unsupported Rangefind doc page payload");
   const state = { pos: DOC_PAGE_PAYLOAD_MAGIC.length };
@@ -113,7 +147,15 @@ export function decodeDocPageColumns(buffer, fields, startIndex = 0) {
   const docs = new Array(count);
   for (let row = 0; row < count; row++) docs[row] = { index: startIndex + row };
   for (const field of fields) {
+    let predictor = 0;
+    const scale = field === "lat" || field === "lon" ? 1e7 : 1;
     for (let row = 0; row < count; row++) {
+      if (numericDeltas && bytes[state.pos] === VALUE_DELTA) {
+        state.pos++;
+        predictor = readDelta(bytes, state, predictor);
+        docs[row][field] = predictor / scale;
+        continue;
+      }
       const value = decodeValue(bytes, state);
       if (value !== null && value !== undefined) docs[row][field] = value;
     }

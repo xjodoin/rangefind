@@ -2374,6 +2374,52 @@ async function resolveIntersectionLocality(engine, surface, params, anchor = nul
   };
 }
 
+// Keep multilingual street types local to explicit civic queries. Expanding
+// the global vocabulary would also change POI and intersection intent.
+const CIVIC_TYPES = new Set([
+  "av", "avda", "avenida", "calle", "paseo", "carrer", "avinguda", "rua",
+  "travessa", "via", "viale", "piazza", "strasse", "straße", "straat"
+]);
+const CIVIC_DIRECTIONS = new Set(["ouest", "norte", "oeste"]);
+const CIVIC_NUMBER = /^\d+[\p{L}]?$/u;
+
+function civicQueryTokens(tokens) {
+  const parts = tokens.slice();
+  // Do not move a route number ("Route 66") or a numbered street.
+  if (parts.length >= 3 && CIVIC_TYPES.has(fold(parts[0]))
+    && CIVIC_NUMBER.test(parts.at(-1)) && !hasHouseNumber(parts.slice(1, -1).join(" "))) {
+    parts.unshift(parts.pop());
+  }
+  if (CIVIC_NUMBER.test(parts[0]) && fold(parts[1]) === "avda") parts[1] = "Avenida";
+  return parts;
+}
+
+// A correction must be unique on the complete candidate page. Never edit
+// the house number, unit, direction, street type or municipality.
+function civicCorrection(response, tokens, city, near) {
+  if (response.total !== response.results.length || response.approximate) return null;
+  const expected = streetIdentity(tokens.slice(1).join(" ")).split(" ");
+  const matches = response.results.filter(row => {
+    if (!Number.isFinite(row.lat) || !Number.isFinite(row.lon) || !near(row)
+      || String(row.house_number ?? "").toLowerCase() !== tokens[0].toLowerCase()
+      || row.unit || !row.street || fold(row.city) !== city) return false;
+    const actual = streetIdentity(row.street).split(" ");
+    if (expected.length !== actual.length) return false;
+    let edits = 0;
+    for (const [i, token] of expected.entries()) {
+      const word = actual[i];
+      if (token === word) continue;
+      if (++edits > 1 || !/^[a-z]{5,}$/u.test(token) || !/^[a-z]{5,}$/u.test(word)
+        || STREET_DESIGNATORS.has(token) || STREET_DESIGNATORS.has(word)
+        || CIVIC_TYPES.has(token) || CIVIC_TYPES.has(word)
+        || CIVIC_DIRECTIONS.has(token) || CIVIC_DIRECTIONS.has(word)
+        || !withinOneEdit(token, word)) return false;
+    }
+    return edits === 1;
+  });
+  return matches.length === 1 ? matches[0] : null;
+}
+
 async function resolveStreetLocality(engine, surface, params) {
   const tokens = String(surface || "")
     .trim()
@@ -2381,19 +2427,19 @@ async function resolveStreetLocality(engine, surface, params) {
     .split(/\s+/u)
     .filter(Boolean);
   if (tokens.length < 3) return null;
-  const designatorIndexes = tokens
-    .map((token, index) => STREET_DESIGNATORS.has(fold(token)) ? index : -1)
-    .filter(index => index >= 0);
-  if (!designatorIndexes.length) return null;
+  const civicSurface = hasHouseNumber(surface);
+  const designator = token => STREET_DESIGNATORS.has(fold(token))
+    || (civicSurface && CIVIC_TYPES.has(fold(token)));
+  if (!tokens.some(designator)) return null;
 
   // Try the shortest locality suffix first. Most Québec municipalities are one
   // token, and misses are cached; longer names remain bounded to four tokens.
   const maxLocalityTokens = Math.min(4, tokens.length - 2);
   for (let localityLength = 1; localityLength <= maxLocalityTokens; localityLength++) {
     const split = tokens.length - localityLength;
-    const streetTokens = tokens.slice(0, split);
-    if (!streetTokens.some(token => STREET_DESIGNATORS.has(fold(token)))) continue;
-    const coreTokens = streetTokens.filter(token => !STREET_DESIGNATORS.has(fold(token)));
+    const streetTokens = civicQueryTokens(tokens.slice(0, split));
+    if (!streetTokens.some(designator)) continue;
+    const coreTokens = streetTokens.filter(token => !designator(token));
     if (!coreTokens.length) continue;
     const localitySurface = tokens.slice(split).join(" ");
     const streetSurface = streetTokens.join(" ");
@@ -2406,10 +2452,10 @@ async function resolveStreetLocality(engine, surface, params) {
     const streetLookupQuery = civicLookup
       ? streetSurface
       : distinctiveStreetToken || coreTokens.join(" ");
-    const searchStreet = shards => engine.search({
+    const searchStreet = (shards, typo = false) => engine.search({
       ...params,
       q: streetLookupQuery,
-      typo: false,
+      typo,
       size: Math.max(30, Number(params.size || 10)),
       geo: undefined,
       ...(shards?.length ? { shards } : {})
@@ -2512,7 +2558,7 @@ async function resolveStreetLocality(engine, surface, params) {
     // house_number + street fields are the address — matching those returns
     // the exact point directly instead of abandoning the resolved locality
     // for a full-index text fan-out.
-    const civic = street ? null : response.results.find(result => (
+    let civic = street ? null : response.results.find(result => (
       Number.isFinite(result.lat)
       && Number.isFinite(result.lon)
       && nearLocality(result)
@@ -2531,6 +2577,23 @@ async function resolveStreetLocality(engine, surface, params) {
       && result.street
       && streetIdentity(result.street) === streetKey
     ));
+    let corrected = false;
+    if (!street && !civic && !streetAnchor && localityShard && params.typo !== false && !params.exact
+      && CIVIC_NUMBER.test(streetTokens[0]) && streetTokens.length >= 3
+      && surface.split(",").length === 2 && fold(surface.split(",")[1]) === fold(localitySurface)
+      && fold(localitySurface) && fold(localitySurface) === fold(locality.name)) {
+      // Reuse partial matches first. Retry only an empty page, on the
+      // same resolved shard. Never broaden a typo search to all regions.
+      let candidates = response;
+      if (response.total === 0 && response.results.length === 0) {
+        try { candidates = await searchStreet([localityShard], true); } catch { /* ordinary fallback */ }
+      }
+      civic = civicCorrection(candidates, streetTokens, fold(localitySurface), nearLocality);
+      if (civic) {
+        corrected = true;
+        response = candidates;
+      }
+    }
     if (civic) {
       const civicCity = civic.city || locality.name || localitySurface;
       const civicTrace = mergeRuntimeTraces(locality[LOCALITY_SEARCH_STATS]?.trace, response.stats?.trace);
@@ -2538,7 +2601,7 @@ async function resolveStreetLocality(engine, surface, params) {
         total: 1,
         page: 1,
         size: Number(params.size || 10),
-        approximate: false,
+        approximate: corrected,
         results: [{
           ...civic,
           address: `${civic.house_number} ${civic.street}, ${civicCity}`,
@@ -2556,6 +2619,7 @@ async function resolveStreetLocality(engine, surface, params) {
           osmIntentLocalityType: locality.type || "",
           ...(radiusMeters == null ? {} : { osmIntentRadiusMeters: radiusMeters }),
           ...(authorityLocality ? { osmIntentLocalityAuthority: true } : {}),
+          ...(corrected ? { osmIntentStreetCorrected: true } : {}),
           osmIntentCivicAddress: true
         }
       };

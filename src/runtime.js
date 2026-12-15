@@ -390,6 +390,13 @@ async function fetchRange(url, offset, length) {
       headers: { Range: `bytes=${offset}-${offset + length - 1}` }
     }), rangeBytes);
     if (response.status === 206) {
+      // Cross-origin hosts need not expose Content-Range. If they do,
+      // check that these really are the requested bytes before reuse.
+      const contentRange = response.headers?.get?.("content-range");
+      if (contentRange && !contentRange.toLowerCase().startsWith(`bytes ${offset}-${offset + length - 1}/`)) {
+        await response.body?.cancel?.();
+        throw new Error(`Unexpected Content-Range for ${url}`);
+      }
       return traceSpan(`${bucket}.read`, () => response.arrayBuffer());
     }
     if (response.status === 200) {
@@ -515,7 +522,97 @@ function facetCodeMatches(words, selected) {
   return selected.has(words);
 }
 
+// One LRU across the whole opened engine (including shards and generations).
+// Keep only merged reads with gaps. Exact hits already live in decoded caches.
+// A later query can consume those gaps without another request, but still
+// goes through the normal per-object checksum and decoder.
+const sharedRangeCache = Symbol("rangeCache");
+
+function createRangeCache(options) {
+  const configured = options.rangeCacheBytes;
+  const limit = Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 2 * 1024 * 1024;
+  const entries = new Set();
+  const byUrl = new Map();
+  let used = 0;
+  function remove(entry) {
+    if (!entries.delete(entry)) return;
+    const windows = byUrl.get(entry.key);
+    windows.delete(entry);
+    if (!windows.size) byUrl.delete(entry.key);
+    used -= entry.cost;
+  }
+  function invalidate(key) {
+    const windows = byUrl.get(key);
+    if (windows) for (const entry of windows) remove(entry);
+  }
+  function find(windows, start, end) {
+    for (const entry of windows) {
+      if (entry.start <= start && entry.end >= end) {
+        entries.delete(entry);
+        entries.add(entry);
+        return entry.buffer.slice(start - entry.start, end - entry.start);
+      }
+    }
+    return null;
+  }
+  function store(key, group, buffer) {
+    if (!limit || group.items.length < 2) return;
+    const exactBytes = group.exactBytes ?? group.items.reduce((sum, item) => sum + item.entry.length, 0);
+    if (group.end - group.start <= exactBytes) return;
+    const cost = buffer.byteLength + 128 + key.length * 2;
+    if (cost > limit) return;
+    const windows = byUrl.get(key);
+    if (!windows && !/[.-][0-9a-f]{16,64}\.(?:bin|bin\.gz|gz)$/iu.test(new URL(key).pathname)) return;
+    if (windows) for (const entry of windows) {
+      if (entry.start <= group.start && entry.end >= group.end) return;
+      if (entry.start >= group.start && entry.end <= group.end) remove(entry);
+    }
+    while (entries.size >= 256 || used + cost > limit) remove(entries.values().next().value);
+    const entry = { key, start: group.start, end: group.end, buffer, cost };
+    if (!byUrl.has(key)) byUrl.set(key, new Set());
+    byUrl.get(key).add(entry);
+    entries.add(entry);
+    used += cost;
+  }
+  // Drop hits before fetching the remainder. A hot prefix/suffix shrinks
+  // the original range without introducing any additional network requests.
+  function partition(key, group, out) {
+    const windows = byUrl.get(key);
+    const buffer = windows && find(windows, group.start, group.end);
+    if (!windows || buffer || group.items.length < 2) {
+      out.push({ group, buffer });
+      return;
+    }
+    let overlaps = false;
+    for (const entry of windows) {
+      if (entry.start < group.end && entry.end > group.start) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (!overlaps) {
+      out.push({ group, buffer: null });
+      return;
+    }
+    const items = [];
+    let end = 0;
+    for (const item of group.items) {
+      const hit = find(windows, item.start, item.end);
+      if (hit) {
+        out.push({ group: { ...group, start: item.start, end: item.end, items: [item] }, buffer: hit });
+      } else {
+        items.push(item);
+        end = Math.max(end, item.end);
+      }
+    }
+    if (items.length) out.push({ group: { ...group, start: items[0].start, end, items }, buffer: null });
+  }
+  return { partition, store, invalidate };
+}
+
 export async function createSearch(options = {}) {
+  const rangeCache = options[sharedRangeCache] || createRangeCache(options);
+  if (!options[sharedRangeCache]) options = { ...options, [sharedRangeCache]: rangeCache };
   const baseUrl = options.baseUrl || "./rangefind/";
   async function fetchJsonIfOk(path) {
     const url = new URL(path, baseUrl);
@@ -576,7 +673,7 @@ export async function createSearch(options = {}) {
   const segmentRowsCache = new Map();
   const docPointerCache = new Map();
   const packedDocCache = new Map();
-  const primaryPages = createPageReader(docPages, "docs/page-packs/");
+  const primaryPages = createPageReader(docPages, "docs/page-packs/", docPages?.numeric_deltas);
   const extraPages = manifest.docs?.extras ? createPageReader(manifest.docs.extras, "docs/extra-packs/") : null;
   const docValueCache = new Map();
   const docValueSortDirectoryCache = new Map();
@@ -839,23 +936,33 @@ export async function createSearch(options = {}) {
       batches.get(key).groups.push(group);
     }
     await Promise.all([...batches.values()].map(async ({ url, groups: batchGroups }) => {
-      let buffers;
+      const key = String(url);
+      const parts = [];
+      for (const group of batchGroups) rangeCache.partition(key, group, parts);
+      const missing = [];
+      for (const [index, { group, buffer }] of parts.entries()) {
+        if (!buffer) missing.push({ index, offset: group.start, length: group.end - group.start });
+      }
       try {
-        buffers = await fetchRanges(
-          url,
-          batchGroups.map(group => ({ offset: group.start, length: group.end - group.start })),
-          options
-        );
+        if (missing.length) {
+          const fetched = await fetchRanges(url, missing, options);
+          for (const [i, range] of missing.entries()) {
+            if (fetched[i]?.byteLength !== range.length) throw new Error(`Incorrect range length for ${url}`);
+            parts[range.index].buffer = fetched[i];
+          }
+        }
       } catch (error) {
         if (rejectGroup) {
           for (const group of batchGroups) rejectGroup(group, error);
         }
         throw error;
       }
-      await Promise.all(batchGroups.map(async (group, index) => {
+      await Promise.all(parts.map(async ({ group, buffer }) => {
         try {
-          await readGroup(group, buffers[index]);
+          await readGroup(group, buffer);
+          rangeCache.store(key, group, buffer);
         } catch (error) {
+          rangeCache.invalidate(key);
           rejectGroup?.(group, error);
           throw error;
         }
@@ -2402,7 +2509,7 @@ export async function createSearch(options = {}) {
 
   // The preview and optional sparse detail columns have independent ordinal
   // spaces, pointer tables, and caches. A segment may end on a short page.
-  function createPageReader(docPages, defaultPath) {
+  function createPageReader(docPages, defaultPath, numericDeltas = null) {
     const docPagePointerCache = new Map();
     const docPageCache = new Map();
     const packsPath = docPages?.packs_path || defaultPath;
@@ -2437,7 +2544,7 @@ export async function createSearch(options = {}) {
 
     function decodeDocPagePayload(inflated, pageIndexValue) {
       if (docPages.encoding !== DOC_PAGE_ENCODING) throw new Error(`Unsupported Rangefind doc page encoding ${docPages.encoding || "unknown"}.`);
-      return decodeDocPageColumns(inflated, docPages.fields || [], firstDoc(pageIndexValue));
+      return decodeDocPageColumns(inflated, docPages.fields || [], firstDoc(pageIndexValue), numericDeltas);
     }
 
     function docPagePlan(indexes, context = {}) {
@@ -2472,14 +2579,25 @@ export async function createSearch(options = {}) {
       };
     }
 
-    async function loadDocPagePointers(pageIndexes) {
+    function pageGroups(pending, kind, concurrent) {
+      if (!concurrent) return rangeGroups(pending, kind);
+      // Independent selections should only coalesce contiguous payloads.
+      // A few extra pointer records can save a round trip at negligible cost.
+      const plan = rangePlans[kind];
+      const cap = kind === "docPagePointers" ? 256 : 0;
+      return groupRanges(pending, { ...plan, maxOverfetchBytes: Math.min(plan.maxOverfetchBytes ?? Infinity, cap) });
+    }
+
+    async function loadDocPagePointers(pageIndexes, concurrent) {
       const pointerMeta = docPages?.pointers;
       if (!pointerMeta?.file) throw new Error("Rangefind index is missing dense doc page pointers.");
       const pending = [];
       const unique = [...new Set(pageIndexes)];
       for (const pageIndexValue of unique) {
-        if (docPagePointerCache.has(pageIndexValue)) continue;
         if (pageIndexValue < 0 || pageIndexValue >= pointerMeta.count) throw new Error(`Rangefind doc page ${pageIndexValue} is outside the index.`);
+      }
+      for (const pageIndexValue of unique) {
+        if (docPagePointerCache.has(pageIndexValue)) continue;
         let resolvePointer;
         let rejectPointer;
         const promise = new Promise((resolvePromise, rejectPromise) => {
@@ -2498,7 +2616,7 @@ export async function createSearch(options = {}) {
       }
 
       await readRangeGroups(
-        rangeGroups(pending, "docPagePointers"),
+        pageGroups(pending, "docPagePointers", concurrent),
         group => new URL(group.pack, baseUrl),
         (group, buffer) => {
           for (const item of group.items) {
@@ -2515,11 +2633,16 @@ export async function createSearch(options = {}) {
       );
     }
 
-    async function loadDocPages(indexes, plan) {
-      await loadDocPagePointers(plan.pages);
+    async function fetchPages(pages, concurrent) {
+      await loadDocPagePointers(pages, concurrent);
+      // Resolve every pointer before reserving pages. If another request's
+      // pointer fails, no unresolved page promises are left in the cache.
+      const pointers = await Promise.all(pages.map(page => docPagePointerCache.get(page)));
+      if (pointers.some(entry => !entry)) throw new Error("Missing Rangefind doc page pointer.");
       const pending = [];
-      for (const pageIndexValue of plan.pages) {
+      for (const [i, pageIndexValue] of pages.entries()) {
         if (docPageCache.has(pageIndexValue)) continue;
+        const entry = pointers[i];
         let resolvePage;
         let rejectPage;
         const promise = new Promise((resolvePromise, rejectPromise) => {
@@ -2528,12 +2651,11 @@ export async function createSearch(options = {}) {
         });
         promise.catch(() => {});
         docPageCache.set(pageIndexValue, promise);
-        const entry = await docPagePointerCache.get(pageIndexValue);
         pending.push({ pageIndex: pageIndexValue, entry, resolve: resolvePage, reject: rejectPage });
       }
 
       await readRangeGroups(
-        rangeGroups(pending, "docPages"),
+        pageGroups(pending, "docPages", concurrent),
         group => new URL(`${packsPath}${group.pack}`, baseUrl),
         async (group, compressed) => {
           await Promise.all(group.items.map(async (item) => {
@@ -2542,13 +2664,39 @@ export async function createSearch(options = {}) {
           }));
         },
         (group, error) => {
+          // A checksum failure can also be caused by an incorrect pointer
+          // inside a previously skipped gap. Retry both layers next time.
+          rangeCache.invalidate(new URL(docPages.pointers.file, baseUrl).href);
           for (const item of group.items) {
+            docPagePointerCache.delete(item.pageIndex);
             docPageCache.delete(item.pageIndex);
             item.reject(error);
           }
         }
       );
+    }
 
+    // Coalesce same-turn single-page selections only. Preserve each
+    // multi-page request's own range plan and overfetch allowance.
+    let queued = null;
+    async function loadDocPages(indexes, plan) {
+      const missing = plan.pages.filter(page => !docPageCache.has(page));
+      if (missing.length > 1) {
+        await fetchPages(missing, false);
+      } else if (missing.length) {
+        if (!queued) {
+          const pages = new Set();
+          queued = { pages, concurrent: false, done: Promise.resolve().then(() => {
+            const { concurrent } = queued;
+            queued = null;
+            return fetchPages([...pages], concurrent);
+          }) };
+        } else {
+          queued.concurrent = true;
+        }
+        queued.pages.add(missing[0]);
+        await queued.done;
+      }
       return Promise.all(indexes.map(async (index) => {
         const pageIndexValue = docPageIndex(index);
         const page = await docPageCache.get(pageIndexValue);

@@ -30,6 +30,8 @@ const VALUE_NUMBER: u8 = 3;
 const VALUE_STRING: u8 = 4;
 const VALUE_STRING_ARRAY: u8 = 5;
 const VALUE_JSON: u8 = 6;
+const VALUE_DELTA: u8 = 7;
+pub const DOC_PAGE_DELTAS: &str = "zigzag-i32-e7-v1";
 
 /// Is `key` an array index (canonical integer string below 2^32 - 1)?
 pub fn is_array_index(key: &str) -> bool {
@@ -141,8 +143,43 @@ pub fn decode_doc_page_columns(bytes: &[u8], fields: &[Value], start: usize) -> 
     decode_doc_page_columns_named(bytes, &names, start)
 }
 
+/// Delta tags are valid only for primary pages with a matching manifest marker.
+pub(crate) fn decode_primary_page(bytes: &[u8], fields: &[Value], start: usize, marker: &Value) -> Result<Vec<Value>> {
+    if !marker.is_null() && marker != DOC_PAGE_DELTAS {
+        return Err(Error::new("Unsupported Rangefind doc page numeric deltas."));
+    }
+    let names: Vec<String> = fields.iter().map(property_key).collect();
+    decode_columns(bytes, &names, start, !marker.is_null())
+}
+
+fn read_delta(r: &mut Reader, predictor: i32) -> Result<i32> {
+    let mut word = 0u32;
+    for shift in (0..=28).step_by(7) {
+        if r.eof() {
+            break;
+        }
+        let byte = r.u8();
+        if (shift == 28 && byte > 15) || (shift > 0 && byte == 0) {
+            break;
+        }
+        word |= u32::from(byte & 127) << shift;
+        if byte < 128 {
+            let delta = ((word >> 1) as i32) ^ -((word & 1) as i32);
+            if let Some(value) = predictor.checked_add(delta) {
+                return Ok(value);
+            }
+            break;
+        }
+    }
+    Err(Error::new("Invalid Rangefind doc page numeric delta."))
+}
+
 /// [`decode_doc_page_columns`] with field names already resolved.
 pub fn decode_doc_page_columns_named(bytes: &[u8], fields: &[String], start: usize) -> Result<Vec<Value>> {
+    decode_columns(bytes, fields, start, false)
+}
+
+fn decode_columns(bytes: &[u8], fields: &[String], start: usize, deltas: bool) -> Result<Vec<Value>> {
     check_magic(bytes, DOC_PAGE_PAYLOAD_MAGIC, "Unsupported Rangefind doc page payload")?;
     let mut r = Reader::at(bytes, DOC_PAGE_PAYLOAD_MAGIC.len());
     let version = r.varint();
@@ -162,8 +199,17 @@ pub fn decode_doc_page_columns_named(bytes: &[u8], fields: &[String], start: usi
         })
         .collect();
     for field in fields {
+        let mut predictor = 0i32;
+        let scale = if matches!(field.as_str(), "lat" | "lon") { 1e7 } else { 1.0 };
         for doc in docs.iter_mut() {
-            if let Some(value) = decode_value(&mut r)? {
+            let value = if deltas && r.bytes.get(r.pos) == Some(&VALUE_DELTA) {
+                r.pos += 1;
+                predictor = read_delta(&mut r, predictor)?;
+                Some(num(f64::from(predictor) / scale))
+            } else {
+                decode_value(&mut r)?
+            };
+            if let Some(value) = value {
                 // Assigning `__proto__` sets the prototype (or is ignored);
                 // it never creates an own property.
                 if field != "__proto__" {
@@ -179,3 +225,24 @@ pub fn decode_doc_page_columns_named(bytes: &[u8], fields: &[String], start: usi
 }
 
 pub use super::doc_pointers::DocPointerMeta as DocPagePointerMeta;
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_marked_primary_pages_decode_canonical_numeric_deltas() {
+        let fields = [json!("lon"), json!("n")];
+        let data = b"RFPC\x01\x03\x02\x07\x01\x00\x07\x04\x07\x02\x07\x01\x07\x03";
+        assert!(decode_doc_page_columns(data, &fields, 0).is_err());
+        assert!(decode_primary_page(data, &fields, 0, &json!("unknown")).is_err());
+        let docs = decode_primary_page(data, &fields, 0, &json!(DOC_PAGE_DELTAS)).unwrap();
+        assert_eq!(docs, vec![json!({"index":0,"lon":-0.0000001,"n":1}), json!({"index":1,"n":0}), json!({"index":2,"lon":0.0000001,"n":-2})]);
+        assert_eq!(read_delta(&mut Reader::new(&[255, 255, 255, 255, 15]), 0).unwrap(), i32::MIN);
+        assert!(read_delta(&mut Reader::new(&[2]), i32::MAX).is_err());
+        for bytes in [&[][..], &[128], &[128, 0], &[255, 255, 255, 255, 16], &[128, 128, 128, 128, 128, 1]] {
+            assert!(read_delta(&mut Reader::new(bytes), 0).is_err());
+        }
+    }
+}

@@ -43,3 +43,30 @@ test("doc page column encoding round-trips display payloads with implicit indexe
     { id: "b", index: 33, title: "Beta", url: "/b", featured: false }
   ]);
 });
+
+test("marked RFPC numeric deltas are exact across nulls, raw floats, sign changes and independent E7 columns", () => {
+  const marker = "zigzag-i32-e7-v1";
+  const fields = ["lat", "lon", "n"];
+  const rows = [
+    { lat: 45.1234567, lon: -73.1234567, n: -2147483648 },
+    { lat: 45.123456789, lon: 179.9999999, n: 2147483647 },
+    {},
+    { lat: -0, lon: 0, n: -0 },
+    { lat: 45.1234568, lon: -73.1234568, n: -2147483647 }
+  ];
+  const bytes = encodeDocPageColumns(rows, fields, marker);
+  assert.ok(bytes.length < encodeDocPageColumns(rows, fields).length);
+  assert.deepEqual(decodeDocPageColumns(bytes, fields, 9, marker), rows.map((row, i) => ({ index: i + 9, ...row })));
+  assert.throws(() => decodeDocPageColumns(bytes, fields), /value type 7/);
+  assert.throws(() => decodeDocPageColumns(bytes, fields, 0, "unknown"), /Unsupported/);
+});
+
+test("RFPC numeric deltas reject truncated, oversized, noncanonical varints and predictor overflow", () => {
+  const decode = (count, ...bytes) => decodeDocPageColumns(
+    Uint8Array.of(82, 70, 80, 67, 1, count, 1, ...bytes), ["field"], 0, "zigzag-i32-e7-v1"
+  );
+  for (const bytes of [[], [128], [128, 0], [128, 128, 128, 128, 16], [128, 128, 128, 128, 128, 1]]) {
+    assert.throws(() => decode(1, 7, ...bytes), /numeric delta/);
+  }
+  assert.throws(() => decode(2, 7, 254, 255, 255, 255, 15, 7, 2), /numeric delta/);
+});

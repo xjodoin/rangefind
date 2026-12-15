@@ -257,6 +257,10 @@ impl IndexEngine {
         let pack_table = string_table(pointer_meta_value.get("pack_table"));
         let mut items = Vec::new();
         for page in &plan.pages {
+            // A decoded page may outlive its pointer under memory pressure.
+            if cache.has(page) {
+                continue;
+            }
             if *page >= pointer_meta.count {
                 return Err(Error::new(format!("Rangefind doc page {page} is outside the index.")));
             }
@@ -283,17 +287,33 @@ impl IndexEngine {
             page_items.push((*page, pointer));
         }
         let verify = self.verify_checksums;
-        self.load_batch(
+        if let Err(error) = self.load_batch(
             cache,
             page_items,
             &self.options.range_plans.doc_pages,
             |pack| self.url(&format!("{packs_path}{pack}")),
             |page, pointer, slice| {
                 let inflated = inflate_object(&slice, pointer, &format!("doc page {page}"), verify)?;
-                Ok(Rc::new(doc_pages::decode_doc_page_columns(&inflated, &fields, plan.layout.first(*page))?))
+                let start = plan.layout.first(*page);
+                let rows = if extra {
+                    doc_pages::decode_doc_page_columns(&inflated, &fields, start)?
+                } else {
+                    doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
+                };
+                Ok(Rc::new(rows))
             },
         )
-        .await?;
+        .await {
+            // Corrupted bytes in a skipped pointer record can first surface
+            // as a payload checksum error. Allow a fresh read of both layers.
+            self.io.merged_ranges.invalidate(&self.url(&file));
+            for page in &plan.pages {
+                if !cache.has(page) {
+                    pointers.delete(page);
+                }
+            }
+            return Err(error);
+        }
         let mut out = Vec::with_capacity(indexes.len());
         for index in indexes {
             let index = (*index).max(0) as usize;

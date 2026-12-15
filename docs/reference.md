@@ -629,6 +629,7 @@ loadFacetValues }`.
 | `trace` | `false` | — | Attach a per-query fetch/latency trace to `stats`. |
 | `multiRangeRequests` | `true` in browsers | — | Batch separated grouped reads from the same immutable object; automatically falls back when unsupported. |
 | `multiRangeMaxRanges` | `32` | 2–64 | Maximum byte ranges in one multipart request. |
+| `rangeCacheBytes` | 2 MiB | ≥0 | Retain immutable merged byte ranges across the engine’s shards and generations. Set to 0 to disable. |
 | `geoCapsules` | manifest | — | Use compact result rows embedded in geo leaves; `false` forces ordinary document hydration. |
 | `geoCellIndexes` | manifest | — | Use multi-resolution facet/corridor routing; `false` forces geo-tree traversal. |
 | `rangePlans` | see below | — | Per-lane range-coalescing budgets. |
@@ -648,6 +649,15 @@ loadFacetValues }`.
 | `docRangePlanner` | `true` | — | Enable doc-range block pruning. |
 | `docRangeImpactPlanner` | `true` | — | Enable impact-ordered doc-range planning. |
 | `queryBundles` | manifest | — | Use query-bundle top-k when present. |
+
+The range cache stores only successful reads with gaps in content-addressed
+pack and pointer files. A later request for a skipped record still uses the
+normal checksum and decode path. The cache retains at most 256 ranges per
+opened engine, evicts least recently used ranges first, and never shares
+entries between open engines. Rust also charges these bytes to the shared
+cache budget and caps them at one eighth of a finite budget. Concurrent
+JavaScript page selections in one turn share contiguous payload reads and
+can merge up to 256 extra bytes of nearby pointers.
 
 The **`rangePlans`** map controls HTTP range coalescing per lane. Each entry is
 `{ mergeGapBytes, maxOverfetchBytes, maxOverfetchRatio, maxMergedBytes? }`;
@@ -816,7 +826,11 @@ early-stopped totals and sampled facet counts.
   `preferDocPages: false` or a smaller overfetch budget. The reader uses
   `docs.pages.page_size` by default. With `docs.pages.segments`, each
   segment supplies its own zero-based document `start`, `page_start` and
-  `page_size`. Any segment may end with a partial page.
+  `page_size`. Any segment may end with a partial page. Primary pages
+  marked `docs.pages.numeric_deltas: "zigzag-i32-e7-v1"` can store numeric
+  values as signed 32-bit deltas (RFPC tag 7). Predictors start at zero
+  per column, advance only on tag 7, and use E7 units for `lat` and `lon`.
+  The delta is ZigZag encoded as a canonical unsigned 32-bit varint.
 - **`engine.loadBuildTelemetry()`**, **`loadIndexOptimizer()`**, and
   **`loadSegmentManifest()`** — lazily load optional diagnostics. These are
   available on a single/generational engine when the corresponding artifacts
@@ -1295,6 +1309,17 @@ mappers linked one, otherwise by name plus containment. Island municipalities
 arrive as `MultiPolygon`; islets below half a percent of the main ring's
 extent are dropped. The contoured place document also fills `bbox`
 (`[minLat, minLon, maxLat, maxLon]`).
+
+### Civic addresses
+
+The locality resolver accepts street-first civic numbers for selected
+designators, including `Carrer Major 12, Barcelona` and `Via Roma 12, Milano`.
+For a comma-separated city and a house number, it can correct one edit in
+one Latin street-name token of at least five letters. It requires a unique
+candidate on a complete result page, a matching number and city, and a
+resolved regional shard. Exact matches have priority. A corrected match
+sets `approximate` and `stats.osmIntentStreetCorrected` to true. Set
+`typo: false` to disable that correction.
 
 ### OSM schema compatibility
 
