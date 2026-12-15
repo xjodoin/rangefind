@@ -22,7 +22,7 @@ import {
   threadTopic,
   threadWindow,
   verifyThread
-} from "../src/pulsemesh/thread_crypto.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
 import {
   THREAD_MODE,
   THREAD_TRAVEL_MODE,
@@ -35,17 +35,17 @@ import {
   encodeThreadLink,
   encodeThreadRecord,
   threadRecordAad
-} from "../src/pulsemesh/thread_codec.js";
-import { createThreadPublisher, THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber } from "../src/pulsemesh/thread_consume.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { createThreadPublisher, THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
 import {
   applyThreadResponse,
   buildThreadRequest,
   createThreadCache,
   encodeThreadCacheResponse
-} from "../src/pulsemesh/thread_cache.js";
-import { decodeThreadRequest } from "../src/pulsemesh/thread_codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_cache.js";
+import { decodeThreadRequest } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const AS_JSON = process.argv.includes("--json");
 const EPOCH32 = sha256Utf8("pulsemesh-thread-bench");

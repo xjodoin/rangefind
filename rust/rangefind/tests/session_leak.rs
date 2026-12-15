@@ -104,7 +104,7 @@ fn cycle(base: &str, abandon: bool) -> isize {
 fn freeing_a_session_mid_query_releases_the_engine() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/parity/blocks/index");
     if !dir.exists() {
-        eprintln!("skipping: run `node rust/tools/parity/build_fixtures.mjs` first");
+        eprintln!("skipping: run `npm run fixtures` first");
         return;
     }
     let base = format!("{}/", dir.display());

@@ -1,6 +1,6 @@
 //! Parity with the JS implementation (`src/geo_tree.js`, `src/geo_cells.js`,
 //! `src/geo_route.js`, `src/geo_shard_routing.js`) over fixtures from
-//! `node rust/tools/fixtures/geo.mjs`.
+//! `npm run fixtures`.
 #![cfg(feature = "geo")]
 
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 fn load(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/geo").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!("missing fixture {}: run `node rust/tools/fixtures/geo.mjs` from the repo root", path.display())
+        panic!("missing fixture {}: run `npm run fixtures` from the repo root", path.display())
     });
     serde_json::from_str(&text).expect("fixture json")
 }

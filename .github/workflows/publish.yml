@@ -9,10 +9,6 @@ name: Publish to npm
 #   Repository: xjodoin/rangefind
 #   Workflow:   publish.yml
 #   Environment: (leave blank)
-#
-# Fallback to a token instead of OIDC: add an `NPM_TOKEN` repo secret and set
-#   NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-# on the publish step; the `id-token` permission still enables provenance.
 
 on:
   release:
@@ -38,14 +34,14 @@ jobs:
       - run: npm install -g npm@latest
 
       - run: npm ci
-      # `prepublishOnly` builds the Rust engine to WebAssembly for the
+      # `prepack` builds the Rust engine to WebAssembly for the
       # `rangefind/wasm` export (dist/ is gitignored).
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - run: npm run build:wasm
       - run: npm run test:all
-      - run: npm test --workspaces --if-present
+      - run: npm run build:example && node scripts/smoke.mjs
 
       # Guard: the tag must match the package version so a release can't
       # publish a mismatched version.
@@ -59,55 +55,17 @@ jobs:
             exit 1
           fi
 
-      # Publishes the core package and every workspace plugin, skipping
-      # versions already on the registry — re-runs are idempotent, and
-      # plugins version independently of the core.
-      #
-      # First publish of a NEW package cannot use OIDC (npm returns 404 —
-      # trusted publishers only exist on existing packages): add an npm
-      # granular token with package-create permission as the NPM_TOKEN
-      # secret for that run, then configure the package's trusted publisher
-      # and delete the token. When the secret is absent, the placeholder
-      # keeps setup-node's default so OIDC handles existing packages.
-      - name: Publish packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || 'XXXXX-XXXXX-XXXXX-XXXXX' }}
+      # Plugins have independent releases and remain on their declared API versions.
+      - name: Publish Rangefind
         run: |
-          FAILED=""
-          for dir in . packages/docusaurus-plugin-rangefind packages/eleventy-plugin-rangefind packages/rangefind-astro packages/rangefind-mcp; do
-            NAME="$(node -p "require('./$dir/package.json').name")"
-            VERSION="$(node -p "require('./$dir/package.json').version")"
-            if npm view "$NAME@$VERSION" version --prefer-online >/dev/null 2>&1; then
-              echo "$NAME@$VERSION already on the registry — skipping"
-              continue
-            fi
-            echo "Publishing $NAME@$VERSION"
-            # Attempt every package even when one fails (a new package's
-            # first publish needs a token bootstrap) — collect failures.
-            if ! (cd "$dir" && npm publish --provenance --access public); then
-              echo "::error::$NAME@$VERSION publish command failed"
-              FAILED="$FAILED $NAME@$VERSION"
-              continue
-            fi
-            # npm exits 0 on warnings (e.g. a private flag silently skips
-            # the publish) — trust only the registry.
-            CONFIRMED=""
-            # npm may queue signed uploads for several minutes after accepting
-            # the tarball. Poll the registry without repeating the upload.
-            for attempt in {1..40}; do
-              if npm view "$NAME@$VERSION" version --prefer-online >/dev/null 2>&1; then
-                echo "$NAME@$VERSION confirmed on the registry"
-                CONFIRMED=1
-                break
-              fi
-              if [ "$attempt" != 40 ]; then sleep 15; fi
-            done
-            if [ -z "$CONFIRMED" ]; then
-              echo "::error::$NAME@$VERSION did not appear on the registry after publish"
-              FAILED="$FAILED $NAME@$VERSION"
-            fi
-          done
-          if [ -n "$FAILED" ]; then
-            echo "::error::Failed packages:$FAILED"
-            exit 1
+          VERSION=$(node -p 'require("./package.json").version')
+          if npm view "rangefind@$VERSION" version --prefer-online >/dev/null 2>&1; then
+            echo "Already published rangefind@$VERSION"
+            exit 0
           fi
+          npm publish --provenance --access public
+          for attempt in {1..40}; do
+            if npm view "rangefind@$VERSION" version --prefer-online; then exit 0; fi
+            sleep 15
+          done
+          exit 1

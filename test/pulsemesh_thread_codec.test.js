@@ -24,7 +24,7 @@ import {
   threadTopic,
   threadWindow,
   verifyThread
-} from "../src/pulsemesh/thread_crypto.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
 import {
   STOP_OUTCOME,
   STOP_REASON,
@@ -47,8 +47,8 @@ import {
   parseThreadLinkUrl,
   threadLinkUrl,
   threadRecordAad
-} from "../src/pulsemesh/thread_codec.js";
-import { fromHex, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { fromHex, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const PUBLISHER_SEED = sha256Utf8("pulsemesh-thread-publisher");
 const EPOCH32 = sha256Utf8("pulsemesh-test-vector");
@@ -388,10 +388,10 @@ test("leaf 0 carries a real position, and only 0/0/0 means withheld", async () =
   // And the one colliding real position — leaf 0, polyline 0, direction
   // 0, exactly at the start — is nudged one quantum by the publisher so
   // it is never mistaken for a withheld record.
-  const { createThreadPublisher } = await import("../src/pulsemesh/thread_publish.js");
-  const { generateThreadKeypair: freshKeypair } = await import("../src/pulsemesh/thread_crypto.js");
-  const { decodeThreadRecord: decodeRecord } = await import("../src/pulsemesh/thread_codec.js");
-  const { openThreadBody: open } = await import("../src/pulsemesh/thread_crypto.js");
+  const { createThreadPublisher } = await import("../examples/osm-geo/clients/pulsemesh/thread_publish.js");
+  const { generateThreadKeypair: freshKeypair } = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js");
+  const { decodeThreadRecord: decodeRecord } = await import("../examples/osm-geo/clients/pulsemesh/thread_codec.js");
+  const { openThreadBody: open } = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js");
   const keypair = await freshKeypair();
   const now = Math.floor(Date.now() / 1000) * 1000;
   const emitted = [];

@@ -15,10 +15,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeQr, qrSvg } from "../src/qr.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
-import { decodeThreadTicket, issueTicket } from "../src/pulsemesh/thread_ticket.js";
-import { THREAD_MODE } from "../src/pulsemesh/thread_codec.js";
+import { encodeQr, qrSvg } from "../examples/osm-geo/clients/qr.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { decodeThreadTicket, issueTicket } from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
+import { THREAD_MODE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 
 // --- The normative tables, transcribed for the reader ----------------------
 

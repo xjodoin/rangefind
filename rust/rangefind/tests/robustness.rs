@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 fn index_base(name: &str) -> Option<String> {
     let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/parity").join(name).join("index");
     if !dir.exists() {
-        eprintln!("skipping: run `node rust/tools/parity/build_fixtures.mjs` first");
+        eprintln!("skipping: run `npm run fixtures` first");
         return None;
     }
     Some(format!("{}/", dir.display()))

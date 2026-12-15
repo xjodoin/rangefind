@@ -44,14 +44,14 @@
 // Emits JSON lines on stdout: {"event":"listening",...} once up, then
 // periodic {"event":"stats",...}. SIGINT/SIGTERM stop cleanly.
 
-import { DEFAULT_CONSTANTS, detailCellForE7, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { createLibp2pNetwork, createPulseMeshHost } from "../src/pulsemesh/libp2p.js";
-import { ADMIT_CONNECTED, BRIDGE_POLICIES, createFleetBridge } from "../src/pulsemesh/bridge.js";
-import { THREAD_MAX_BOOTSTRAP_ADDRESSES, THREAD_MAX_BOOTSTRAP_BYTES } from "../src/pulsemesh/thread_codec.js";
-import { encodeSeedCard, isDialableAddress, seedCardUrl } from "../src/pulsemesh/thread_seed.js";
-import { encodeQr, qrTerminal } from "../src/qr.js";
-import { datasetEpoch } from "../src/pulsemesh/dataset_epoch.js";
+import { DEFAULT_CONSTANTS, detailCellForE7, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createLibp2pNetwork, createPulseMeshHost } from "../examples/osm-geo/clients/pulsemesh/libp2p.js";
+import { ADMIT_CONNECTED, BRIDGE_POLICIES, createFleetBridge } from "../examples/osm-geo/clients/pulsemesh/bridge.js";
+import { THREAD_MAX_BOOTSTRAP_ADDRESSES, THREAD_MAX_BOOTSTRAP_BYTES } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { encodeSeedCard, isDialableAddress, seedCardUrl } from "../examples/osm-geo/clients/pulsemesh/thread_seed.js";
+import { encodeQr, qrTerminal } from "../examples/osm-geo/clients/qr.js";
+import { datasetEpoch } from "../examples/osm-geo/clients/pulsemesh/dataset_epoch.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -218,8 +218,8 @@ if (args["test-world"]) {
   let engine;
   try {
     engine = remote
-      ? await (await import("../src/route_graph_query.js")).openRouteGraphUrl(graphSource)
-      : await (await import("../src/route_graph_node.js")).openRouteGraphDir(graphSource);
+      ? await (await import("../examples/osm-geo/clients/route_graph_query.js")).openRouteGraphUrl(graphSource)
+      : await (await import("../examples/osm-geo/clients/route_graph_node.js")).openRouteGraphDir(graphSource);
   } catch (error) {
     // A mistyped region and an unreachable host both arrive here, and a
     // stack trace from inside the codec names neither. This is the first

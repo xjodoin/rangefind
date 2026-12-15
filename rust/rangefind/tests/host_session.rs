@@ -20,7 +20,7 @@ fn index_dir(name: &str) -> PathBuf {
 fn base(name: &str) -> Option<String> {
     let dir = index_dir(name);
     if !dir.exists() {
-        eprintln!("skipping: run `node rust/tools/parity/build_fixtures.mjs` first");
+        eprintln!("skipping: run `npm run fixtures` first");
         return None;
     }
     Some(format!("{}/", dir.display()))

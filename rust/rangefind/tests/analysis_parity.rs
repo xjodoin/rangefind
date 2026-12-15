@@ -1,5 +1,5 @@
 //! Parity with the JS analyzer, stemmers, terms and highlighter. Fixtures
-//! come from `node rust/tools/fixtures/analysis.mjs` (run from the repo root).
+//! come from `npm run fixtures` (run from the repo root).
 
 #![cfg(feature = "analysis")]
 
@@ -18,7 +18,7 @@ fn fixture(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/analysis").join(name);
     let text = fs::read_to_string(&path).unwrap_or_else(|_| {
         panic!(
-            "missing fixture {}: run `node rust/tools/fixtures/analysis.mjs` from the repository root",
+            "missing fixture {}: run `npm run fixtures` from the repository root",
             path.display()
         )
     });

@@ -16,12 +16,12 @@
 //
 // Flags: --graph=<dir> --peers=4 --json --quiet
 
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { DEFAULT_CONSTANTS, detailCellForE7, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { createContributor } from "../src/pulsemesh/contribute.js";
-import { decodePMC1, parseSegment } from "../src/pulsemesh/codec.js";
-import { toHex } from "../src/pulsemesh/sha256.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { DEFAULT_CONSTANTS, detailCellForE7, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createContributor } from "../examples/osm-geo/clients/pulsemesh/contribute.js";
+import { decodePMC1, parseSegment } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const args = Object.fromEntries(process.argv.slice(2).map(arg => {
   const [key, value] = arg.replace(/^--/, "").split("=");
@@ -69,7 +69,7 @@ const center = leaf => {
 // probes candidate pairs with an in-memory provider (no mesh, instant)
 // and picks one where a jam genuinely changes the chosen path, so that
 // what the mesh then demonstrates is the reroute rather than the search.
-const { createStaticLiveProvider } = await import("../src/route_graph_query.js");
+const { createStaticLiveProvider } = await import("../examples/osm-geo/clients/route_graph_query.js");
 const jamFraction = 0.2;
 const probeJam = route => {
   const length = Math.min(15, Math.max(4, Math.floor(route.edges.length * jamFraction)));
@@ -126,7 +126,7 @@ step("2 · Mesh (real js-libp2p peers over TCP)");
 let createPulseMeshHost;
 let createLibp2pNetwork;
 try {
-  ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+  ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
   await import("libp2p");
 } catch {
   console.error("This demo needs PulseMesh's optional libp2p peer dependencies:");

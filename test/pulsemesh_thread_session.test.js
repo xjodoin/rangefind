@@ -9,13 +9,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { THREAD_MODE, THREAD_STATE, decodeThreadResponse } from "../src/pulsemesh/thread_codec.js";
-import { buildThreadRequest } from "../src/pulsemesh/thread_cache.js";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { THREAD_MODE, THREAD_STATE, decodeThreadResponse } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { buildThreadRequest } from "../examples/osm-geo/clients/pulsemesh/thread_cache.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 
@@ -341,8 +341,8 @@ test("pairing carries a device card console<->phone over the mesh, and enrols on
   const consoleThreads = createThreadChannel({ node: consoleNode.node, network, engine, id: "console", clock });
   const phoneThreads = createThreadChannel({ node: phoneNode.node, network, engine, id: "phone", clock });
 
-  const { generateDeviceKeypair } = await import("../src/pulsemesh/thread_seal.js");
-  const { decodePairingOffer } = await import("../src/pulsemesh/thread_pair.js");
+  const { generateDeviceKeypair } = await import("../examples/osm-geo/clients/pulsemesh/thread_seal.js");
+  const { decodePairingOffer } = await import("../examples/osm-geo/clients/pulsemesh/thread_pair.js");
 
   // Console mints an offer (this is what becomes a QR on its screen).
   const pairing = await consoleThreads.startPairing({
@@ -396,8 +396,8 @@ test("a second phone answering the same offer is a separate candidate, not an en
   const t1 = createThreadChannel({ node: p1.node, network, engine, id: "p1", clock });
   const t2 = createThreadChannel({ node: p2.node, network, engine, id: "p2", clock });
 
-  const { generateDeviceKeypair } = await import("../src/pulsemesh/thread_seal.js");
-  const { decodePairingOffer } = await import("../src/pulsemesh/thread_pair.js");
+  const { generateDeviceKeypair } = await import("../examples/osm-geo/clients/pulsemesh/thread_seal.js");
+  const { decodePairingOffer } = await import("../examples/osm-geo/clients/pulsemesh/thread_pair.js");
 
   const pairing = await consoleThreads.startPairing({ label: "Dispatch", nowMillis: now });
   const offer = decodePairingOffer(pairing.offerBytes);

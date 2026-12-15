@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildResourceIndex, searchResourceIndex } from "../src/integrations/osm/index.js";
+import { buildResourceIndex, searchResourceIndex } from "rangefind/osm";
+import { loadRangefindWasm } from "rangefind";
+await loadRangefindWasm();
 
 test("portable resource partitions match bilingual names, locality and short prefixes", () => {
   const row = { id: "a", name: "Hôpital Central", lat: 46, lon: -70,

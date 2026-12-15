@@ -62,8 +62,8 @@ description: "Rangefind is a static search engine: BM25F relevance, typo correct
       <div class="step">
         <span class="step__n">01 · build</span>
         <h3>Index your content</h3>
-        <p>Point the crawler at any built static site, or feed JSONL through a schema with weighted fields, facets, numbers, geo points, and vectors.</p>
-        <pre><code>npx rangefind build ./dist</code></pre>
+        <p>Use the native Rust builder with JSONL, weighted text, facets, numbers and supplied vectors.</p>
+        <pre><code>rangefind-build --input docs.jsonl --output ./dist/rangefind</code></pre>
       </div>
       <div class="step">
         <span class="step__n">02 · publish</span>
@@ -246,12 +246,12 @@ await rf.search({ q: "byte ranges" });</code></pre>
     <span class="eyebrow">integrations/</span>
     <h2>Drops into your stack</h2>
     <div class="features">
-      <div class="feature"><h3>Eleventy</h3><p><code>eleventy-plugin-rangefind</code> indexes the built site and registers a search shortcode. This site uses it.</p></div>
+      <div class="feature"><h3>Eleventy</h3><p><code>eleventy-plugin-rangefind</code> indexes the built site and registers a search shortcode. Plugins use the 0.x API. This site uses the native Rust builder.</p></div>
       <div class="feature"><h3>Astro</h3><p><code>rangefind-astro</code> hooks <code>astro:build:done</code> and ships a <code>&lt;RangefindSearch /&gt;</code> component.</p></div>
       <div class="feature"><h3>Docusaurus</h3><p><code>docusaurus-plugin-rangefind</code> replaces hosted search on docs sites with your own static index.</p></div>
       <div class="feature"><h3>MkDocs</h3><p><code>mkdocs-rangefind</code> on PyPI builds the index after <code>mkdocs build</code> and injects the widget.</p></div>
-      <div class="feature"><h3>Hugo &amp; anything else</h3><p>Copy-in layouts for Hugo — or run <code>npx rangefind build ./public</code> after any generator. If it makes HTML, it's indexable.</p></div>
-      <div class="feature"><h3>Node / MCP / SSR</h3><p><code>rangefind/node</code> runs the same engine server-side over local directories or remote indexes, with disk caching.</p></div>
+      <div class="feature"><h3>Hugo &amp; anything else</h3><p>Copy-in layouts for Hugo — or run <code>rangefind-build --input docs.jsonl --output ./public/rangefind</code> after any generator. If it makes HTML, it's indexable.</p></div>
+      <div class="feature"><h3>Node / MCP / SSR</h3><p><code>rangefind/node</code> runs the same engine server-side over local directories or remote indexes, with a per-engine cache.</p></div>
     </div>
   </section>
 
@@ -261,15 +261,15 @@ await rf.search({ q: "byte ranges" });</code></pre>
     <div class="quickstart">
       <div>
         <h3>Have a built site?</h3>
-        <p>Index the HTML you already generate, then mount the web component. Titles, headings, and body text are extracted automatically; <code>data-rangefind-*</code> attributes refine scoping, facets, and metadata.</p>
-        <pre><code class="language-bash">npx rangefind build ./dist</code></pre>
+        <p>Export your pages as JSONL and build with Rust. Serve the component alongside <code>rangefind_wasm.wasm</code>.</p>
+        <pre><code class="language-bash">rangefind-build --input docs.jsonl --output ./dist/rangefind</code></pre>
         <pre><code class="language-html">&lt;script type="module" src="/_rangefind/rangefind-search.js"&gt;&lt;/script&gt;
 &lt;rangefind-search src="/rangefind/" hotkey&gt;&lt;/rangefind-search&gt;</code></pre>
       </div>
       <div>
         <h3>Have structured data?</h3>
         <p>Describe fields, weights, facets, and geo points in a config; feed JSONL; query with the full API — filters, sorting, geo, vectors, and pagination included.</p>
-        <pre><code class="language-bash">npx rangefind build --config rangefind.config.json</code></pre>
+        <pre><code class="language-bash">rangefind-build --input docs.jsonl --output ./index --config rangefind.config.json</code></pre>
         <pre><code class="language-js">import { createSearch } from "rangefind";
 const rf = await createSearch({ baseUrl: "/rangefind/" });
 const hits = await rf.search({

@@ -8,17 +8,17 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { timeBucketFromMillis, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode, createLoopbackNetwork } from "../src/pulsemesh/node.js";
+import { timeBucketFromMillis, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode, createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
 import {
   LORA_CONSTANTS,
   LORA_MAX_PAYLOAD,
   LORA_PROFILE_OVERRIDES,
   createLoraBridge,
   createLoraNetwork
-} from "../src/pulsemesh/lora.js";
-import { PROOF_BOND, encodePMB1, encodePMC1, encodePMI1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex, fromHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/lora.js";
+import { PROOF_BOND, encodePMB1, encodePMC1, encodePMI1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex, fromHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_HEX = toHex(sha256Utf8("pulsemesh-lora-test"));
 const EPOCH32 = fromHex(EPOCH_HEX);
@@ -240,10 +240,10 @@ test("a sealed thread crosses the air and the bridge cannot read it", async () =
   const busRadio = hub.makeRadio("bus");
   const bridgeRadio = hub.makeRadio("bridge");
 
-  const { generateThreadKeypair, threadTopic } = await import("../src/pulsemesh/thread_crypto.js");
-  const { encodeThreadLink, decodeThreadLink, THREAD_MODE } = await import("../src/pulsemesh/thread_codec.js");
-  const { createThreadPublisher } = await import("../src/pulsemesh/thread_publish.js");
-  const { createThreadSubscriber } = await import("../src/pulsemesh/thread_consume.js");
+  const { generateThreadKeypair, threadTopic } = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js");
+  const { encodeThreadLink, decodeThreadLink, THREAD_MODE } = await import("../examples/osm-geo/clients/pulsemesh/thread_codec.js");
+  const { createThreadPublisher } = await import("../examples/osm-geo/clients/pulsemesh/thread_publish.js");
+  const { createThreadSubscriber } = await import("../examples/osm-geo/clients/pulsemesh/thread_consume.js");
 
   const ip = createLoopbackNetwork({ clock });
   const bridgeNode = new MeshNode({

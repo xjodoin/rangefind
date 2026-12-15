@@ -1,6 +1,6 @@
 [package]
 name = "rangefind"
-version = "0.6.2"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 description = "Rangefind query engine: range-packed static search for native and WebAssembly hosts."
@@ -35,3 +35,8 @@ osm = ["engine"]
 name = "rangefind-rs"
 path = "src/bin/rangefind-rs.rs"
 required-features = ["engine"]
+
+[[bin]]
+name = "locality-hints"
+path = "src/bin/locality-hints.rs"
+required-features = ["osm"]

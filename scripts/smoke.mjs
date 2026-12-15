@@ -1,48 +1,32 @@
-#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createSearch, createWasmSearch, loadRangefindWasm } from "rangefind";
+import { createNodeSearch } from "rangefind/node";
+import { createSearch as browser } from "rangefind/browser";
+import { createWasmSearch as wasm } from "rangefind/wasm";
+import { createRangefindMapsAdapter, decodePolyline, toMigrationPlace } from "rangefind/osm";
 
-import { createServer } from "node:http";
-import { readFile, stat } from "node:fs/promises";
-import { resolve, extname } from "node:path";
-import { createSearch } from "../dist/runtime.browser.js";
-
-const root = resolve("examples/basic/public");
-const server = createServer(async (req, res) => {
-  let path = decodeURIComponent(new URL(req.url, "http://x").pathname);
-  if (path.endsWith("/")) path += "index.html";
-  const file = resolve(root, "." + path);
-  if (!file.startsWith(root)) return res.writeHead(403).end();
-  try {
-    const s = await stat(file);
-    const headers = {
-      "content-type": extname(file) === ".json" ? "application/json" : "application/octet-stream",
-      "accept-ranges": "bytes"
-    };
-    if (req.headers.range) {
-      const match = /^bytes=(\d+)-(\d+)$/u.exec(req.headers.range);
-      const start = Number(match[1]);
-      const end = Number(match[2]);
-      const body = (await readFile(file)).subarray(start, end + 1);
-      return res.writeHead(206, {
-        ...headers,
-        "content-range": `bytes ${start}-${end}/${s.size}`,
-        "content-length": body.length
-      }).end(body);
-    }
-    const body = await readFile(file);
-    res.writeHead(200, { ...headers, "content-length": body.length }).end(body);
-  } catch {
-    res.writeHead(404).end();
-  }
-});
-
-await new Promise(resolveListen => server.listen(0, resolveListen));
-const port = server.address().port;
+assert.equal(browser, createSearch);
+assert.equal(wasm, createWasmSearch);
+assert.equal((await loadRangefindWasm()).rf_version(), 0x010000);
+const engine = await createNodeSearch({ source: "examples/basic/public/rangefind" });
 try {
-  const engine = await createSearch({ baseUrl: `http://localhost:${port}/rangefind/` });
-  const result = await engine.search({ q: "range static search", size: 3 });
-  if (!result.results.length) throw new Error("No search results returned");
-  if (!/Range|Static|search/i.test(result.results[0].title)) throw new Error("Unexpected top result");
-  console.log(`Smoke OK: ${result.total} results, top="${result.results[0].title}"`);
+  assert.equal(engine.manifest.total, 5);
+  assert.equal((await engine.search({ q: "static search" })).results[0].id, "1");
+  assert.equal((await engine.search({ q: "static search" })).results[0].title, "Static search without servers");
+  assert.equal((await engine.suggest({ q: "stat", size: 5 })).suggestions.length > 0, true);
+  assert.equal(decodePolyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@").length, 3);
+  assert.equal(typeof toMigrationPlace({id: "1", title: "Town"}), "object");
+  assert.equal(typeof (await createRangefindMapsAdapter(engine)).textSearch, "function");
 } finally {
-  server.close();
+  engine.close();
 }
+await assert.rejects(engine.search({ q: "static" }), /closed/);
+const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
+for (const entry of Object.values(pkg.exports)) {
+  for (const path of typeof entry === "string" ? [entry] : Object.values(entry)) {
+    if (path !== "./package.json") assert.ok(pkg.files.includes(path.slice(2)), path);
+    await readFile(new URL("../" + path, import.meta.url));
+  }
+}
+console.log("Rust builder → packaged WebAssembly reader passed.");

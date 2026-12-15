@@ -2,7 +2,7 @@
 //! Engine-level parity: replay every recorded JavaScript query against the
 //! same index files through the Rust engine and require the same answer.
 //!
-//! Fixtures come from `node rust/tools/parity/build_fixtures.mjs` (run from
+//! Fixtures come from `npm run fixtures` (run from
 //! the repo root). The comparison covers everything a caller can observe —
 //! totals, approximation flags, every result document and score, typo
 //! corrections, facet counts, suggestions, error messages — plus the
@@ -208,7 +208,7 @@ fn replay(index: &str, report: &mut Report, all_stats: bool, budget: Option<u64>
     let root = parity_root();
     let cases_path = root.join(format!("{index}.cases.json"));
     let raw = std::fs::read_to_string(&cases_path).unwrap_or_else(|_| {
-        panic!("missing {}: run `node rust/tools/parity/build_fixtures.mjs` from the repo root", cases_path.display())
+        panic!("missing {}: run `npm run fixtures` from the repo root", cases_path.display())
     });
     let fixture: Value = serde_json::from_str(&raw).expect("cases json");
     let base = format!("{}/", root.join(index).join("index").display());
@@ -252,7 +252,7 @@ fn engine_matches_javascript_runtime_under_cache_pressure() {
 fn run_parity(budget: Option<u64>, label: &str) {
     let root = parity_root();
     let summary = std::fs::read_to_string(root.join("summary.json"))
-        .expect("missing parity fixtures: run `node rust/tools/parity/build_fixtures.mjs` from the repo root");
+        .expect("missing parity fixtures: run `npm run fixtures` from the repo root");
     let summary: Value = serde_json::from_str(&summary).unwrap();
     let only: Option<Vec<String>> = std::env::var("RANGEFIND_PARITY_ONLY").ok().map(|v| v.split(',').map(str::to_string).collect());
     let all_stats = std::env::var("RANGEFIND_PARITY_STATS").is_ok();

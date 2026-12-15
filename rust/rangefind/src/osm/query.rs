@@ -25,6 +25,7 @@ use crate::osm::google_maps_adapter::{create_rangefind_maps_adapter, MapsAdapter
 
 pub use self::core::{collapse_street_suggestions, parse_coordinate_intent, LatLon, QueryIntent};
 pub use self::deps::{CategoryIntent, CategoryLexicon};
+pub(crate) use self::host::LocalityHints;
 pub use self::host::{engine_caches, EngineHost, ExactAuthority, LocalFuture, Locality, OsmCaches, OsmEngine};
 
 /// `parseOsmQueryIntent(value, lexicon = defaultCategoryLexicon())`.
@@ -201,6 +202,11 @@ pub async fn dispatch_with(engine: &dyn OsmEngine, method: &str, params: Value) 
         "reverseGeocode" => reverse_geocode_osm_with(engine, &params).await,
         "searchAlongRoute" => search_along_route_osm_with(engine, &params).await,
         "resolveSuggestion" => resolve_osm_suggestion_with(engine, &params).await,
+        "hydrateDetails" => {
+            let mut response = params;
+            search::resolve_site_details(&host::Ctx::new(engine), &mut response, true).await?;
+            Ok(response.get_mut("results").map(Value::take).unwrap_or_else(|| Value::Array(Vec::new())))
+        }
         "hydrateSuggestions" => {
             let mut suggestions = match params.get("suggestions") {
                 Some(Value::Array(items)) => items.clone(),

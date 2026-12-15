@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCameraTrafficSource, CameraFetchError }
-  from "../src/pulsemesh/ingest_camera.js";
+  from "../examples/osm-geo/clients/pulsemesh/ingest_camera.js";
 
 const cameras = Array.from({ length: 20 }, (_, i) => ({
   id: `cam-${i}`,

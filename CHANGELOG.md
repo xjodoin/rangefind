@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-14
+
+### Breaking changes
+
+- Search now runs exclusively in Rust, compiled to WebAssembly for browsers and Node. Deploy the Wasm file alongside the host module.
+- Use the native JSONL writer and command-line reader. The JavaScript builder and standalone query runtime have been removed.
+- Routing and PulseMesh remain separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md) for removed exports and builder limits.
+
+### Added
+
+- Rust implementations of Canadian place lookup and healthcare resource indexes, deferred map details, locality hints and route geometry bindings.
+- Lossless numeric page deltas and immutable range reuse for compatible indexes.
 
 ### Fixed
 
@@ -8,7 +19,7 @@
   “Escaldes-Engordany” to the canonical place “les Escaldes.” Selecting an
   autocomplete result preserves its owning shard and generation.
 
-- JavaScript and Rust search now recognize a complete indexed phrase when the
+- Search now recognizes a complete indexed phrase when the
   document language dropped a word such as “la” in “Andorra la Vella.” Short
   result pages consider more phrase matches for the prominence boost. The
   map verifies the name and type of a suggested town before ranking it above

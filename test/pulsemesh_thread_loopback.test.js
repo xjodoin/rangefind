@@ -9,11 +9,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createStaticLiveProvider } from "../src/route_graph_query.js";
-import { createThreadPublisher, THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber } from "../src/pulsemesh/thread_consume.js";
-import { estimateArrival, scheduledArrival } from "../src/pulsemesh/thread_eta.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createStaticLiveProvider } from "../examples/osm-geo/clients/route_graph_query.js";
+import { createThreadPublisher, THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
+import { estimateArrival, scheduledArrival } from "../examples/osm-geo/clients/pulsemesh/thread_eta.js";
 import {
   STOP_OUTCOME,
   STOP_REASON,
@@ -24,7 +24,7 @@ import {
   encodeThreadLink,
   encodeThreadRecord,
   threadRecordAad
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   deriveThreadKeys,
   generateThreadKeypair,
@@ -34,9 +34,9 @@ import {
   threadRecordSigningMessage,
   threadTag,
   threadWindow
-} from "../src/pulsemesh/thread_crypto.js";
-import { encodeThreadBody, encodeThreadBodyPreimage } from "../src/pulsemesh/thread_codec.js";
-import { fromHex, sha256Utf8 } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { encodeThreadBody, encodeThreadBodyPreimage } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { fromHex, sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 

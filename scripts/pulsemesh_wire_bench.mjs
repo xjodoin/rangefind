@@ -12,10 +12,10 @@
 // when they are absent, so it is safe in a suite.
 
 import { performance } from "node:perf_hooks";
-import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { PROOF_BOND, encodePMC1, encodePMG1, encodePMQ1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { PROOF_BOND, encodePMC1, encodePMG1, encodePMQ1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const args = Object.fromEntries(process.argv.slice(2).map(arg => {
   const [key, value] = arg.replace(/^--/, "").split("=");
@@ -28,7 +28,7 @@ const RECORDS = Number(args.records || 300);
 let createPulseMeshHost;
 let createLibp2pNetwork;
 try {
-  ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+  ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
   await import("libp2p");
 } catch {
   console.log("pulsemesh_wire_bench: libp2p optional dependencies not installed — skipping.");

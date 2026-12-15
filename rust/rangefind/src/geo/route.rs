@@ -410,3 +410,55 @@ pub fn route_match_public(found: Option<&RouteMatch>) -> Option<RouteMatch> {
         },
     })
 }
+
+/// Synchronous host helpers share the same route math as query-time corridor
+/// matching. Keep just the most recent prepared route so GPS fixes cross the
+/// ABI as a pair of coordinates rather than a serialized route on every tick.
+pub(crate) fn dispatch(cache: &mut Option<PreparedRoute>, method: &str, params: &Value) -> Result<Value> {
+    use serde_json::json;
+
+    fn point(p: &RoutePoint) -> Value {
+        json!({ "lat": p.lat, "lon": p.lon })
+    }
+
+    match method {
+        "decodePolyline" => {
+            let encoded = params["value"].as_str().unwrap_or_default();
+            let points = decode_polyline(encoded, js_number(params.get("precision")))?;
+            Ok(Value::Array(points.iter().map(point).collect()))
+        }
+        "prepareRoute" => {
+            let route = prepare_route(&params["route"], &params["options"])?;
+            let points = route.points.iter().map(point).collect::<Vec<_>>();
+            let segments = route.segments.iter().map(|s| json!({
+                "index": s.index, "start": point(&s.start), "end": point(&s.end),
+                "startMeters": s.start_meters, "lengthMeters": s.length_meters,
+                "bearingDegrees": s.bearing_degrees
+            })).collect::<Vec<_>>();
+            let boxes = route.boxes.iter().map(|b| json!({
+                "minLatE7": b.min_lat_e7, "maxLatE7": b.max_lat_e7,
+                "minLonE7": b.min_lon_e7, "maxLonE7": b.max_lon_e7
+            })).collect::<Vec<_>>();
+            let mut result = json!({ "totalMeters": route.total_meters, "corridorMeters": route.corridor_meters });
+            result["points"] = Value::Array(points);
+            result["segments"] = Value::Array(segments);
+            result["boxes"] = Value::Array(boxes);
+            *cache = Some(route);
+            Ok(result)
+        }
+        "matchPointToRoute" => {
+            if let Some(points) = params.get("points") {
+                *cache = Some(prepare_route(points, params)?);
+            }
+            let route = cache.as_ref().ok_or_else(|| Error::new("Rangefind: prepare a route before matching a point."))?;
+            let found = match_point_to_route(route, js_number(params.get("lat")), js_number(params.get("lon")))?;
+            Ok(found.map(|m| json!({
+                "distanceMeters": m.distance_meters, "progressMeters": m.progress_meters,
+                "progressRatio": m.progress_ratio, "segmentIndex": m.segment_index,
+                "segmentProgress": m.segment_progress, "bearingDegrees": m.bearing_degrees,
+                "rejoinPoint": point(&m.rejoin_point)
+            })).unwrap_or(Value::Null))
+        }
+        _ => Err(Error::new(format!("Rangefind: unknown geo method {method}."))),
+    }
+}

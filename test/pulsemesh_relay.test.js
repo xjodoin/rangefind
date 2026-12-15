@@ -22,7 +22,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const TOPIC = `/rangefind/pulsemesh/relay-test/${toHex(sha256Utf8("relay")).slice(0, 16)}`;
 
@@ -39,7 +39,7 @@ async function waitFor(check, { timeoutMs = 20000, stepMs = 100, label = "condit
 test("a keeper relays a thread between two peers that cannot dial each other", async t => {
   let createPulseMeshHost;
   try {
-    ({ createPulseMeshHost } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");

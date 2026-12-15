@@ -1149,7 +1149,7 @@ fn with_constraint_filters(params: Value, constraints: &OsmConstraints, ctx: &Ct
 
 // Contact data, levels and dynamic constraint fields live in optional
 // sparse pages. Resolve only candidates requiring them, batched by owner.
-async fn resolve_site_details(ctx: &Ctx<'_>, response: &mut Value, all: bool) -> Result<()> {
+pub(super) async fn resolve_site_details(ctx: &Ctx<'_>, response: &mut Value, all: bool) -> Result<()> {
     let Some(rows) = response.get_mut("results").and_then(Value::as_array_mut) else { return Ok(()) };
     if !rows.iter().any(|row| row["detailsPending"] == true) {
         return Ok(());
@@ -1366,6 +1366,14 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
                 let key = fold(id);
                 key.encode_utf16().count() >= 3 && (name == key || name.starts_with(&format!("{key} ")) || name.ends_with(&format!(" {key}")))
             }).map(str::to_owned).collect();
+            if scope.is_empty() && ctx.has("localityShardHint") {
+                let hint = ctx.engine.call("localityShardHint", Value::String(name.clone())).await.ok()?;
+                let id = hint.as_str()?;
+                if !regions.iter().any(|region| region["id"] == id) {
+                    return None;
+                }
+                scope.push(id.to_owned());
+            }
             if scope.len() != 1 {
                 return None;
             }
@@ -1711,7 +1719,8 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         return Ok(structured_suggestions(&set_stats(out, stats), &input));
     }
     // Prefer a verified complete place name to the advisory map center.
-    let exact = if is_truthy(field(&ctx.manifest, "suggest_routing")) && anchor.is_some()
+    let routed = is_truthy(field(&ctx.manifest, "suggest_routing")) || ctx.has("localityShardHint");
+    let exact = if routed && anchor.is_some()
         && nullish(field(&params, "shards")) && input_offset == original_len
         && allows_exact_locality(intent.as_ref()) && possible_locality_query(&q, &lexicon)
     {

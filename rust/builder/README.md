@@ -1,0 +1,80 @@
+# Native JSONL builder
+
+`rangefind-build` writes a searchable static directory from a plain or
+gzip-compressed JSONL file. It uses the Rust analyzer and runs without a
+JavaScript runtime. From the repository root, try the bundled example.
+
+```sh
+cargo build --release --locked --manifest-path rust/builder/Cargo.toml
+rust/builder/target/release/rangefind-build \
+  --input examples/basic/docs.jsonl \
+  --config examples/basic/rangefind.config.json \
+  --output rust/builder/target/example-index
+cargo run --release --locked --manifest-path rust/Cargo.toml --bin rangefind-rs -- \
+  search rust/builder/target/example-index '{"q":"static search"}'
+```
+
+Choose a new or empty output directory for every build. The builder stages
+files beside the destination and publishes the directory only after the
+entire input has passed validation. CLI input and output paths always take
+precedence over paths in a shared config.
+
+## Fields and storage
+
+Supply one object per line. Each row needs a unique string or numeric `id`,
+or a unique `url` if `id` is absent. Numeric IDs become strings. The default
+schema indexes `title` and `body`, weights the title more heavily, and
+indexes adjacent title pairs and triples. It generates prefix suggestions
+from titles. A single query can score a phrase match and its component
+terms. Array elements have independent phrase boundaries.
+
+**Output is public.** Without a `display` list the complete input object
+is stored in the search result, including any embeddings. Supply a list
+to restrict payloads. Results always include `index`, `id`, `url` and
+`title`. The example below indexes supplied vectors and omits them from
+display fields.
+
+```json
+{
+  "idPath": "id",
+  "urlPath": "url",
+  "display": ["title", "url", "body", "id"],
+  "fields": [
+    {"name": "title", "weight": 4.5, "b": 0.55, "phrase": true},
+    {"name": "body", "weight": 1.0, "b": 0.75}
+  ],
+  "facets": [{"name": "section", "path": "meta.section"}],
+  "numbers": [{"name": "published", "type": "date"}],
+  "booleans": [{"name": "featured"}],
+  "vectors": [{"name": "embedding", "path": "embedding", "dims": 384}]
+}
+```
+
+Omit `vectors` for lexical search only. Every configured vector must have
+the specified number of finite components and nonzero norm. The builder
+normalizes supplied embeddings and quantizes them to signed bytes for
+cosine search. It writes a single cluster with full dimensions in both
+the cluster and refinement lanes. Queries scan the cluster. No model is
+downloaded or executed.
+
+- Paths may use dotted object keys. A field's path defaults to its name.
+- `analysis` overlays the engine's default `multi-v1` profile. The title
+  and body use BM25F, with `bm25fK1` defaulting to 1.2. Set `indexChars`
+  on a field to bound the indexed text, or `bodyIndexChars` to set the
+  fallback for all fields. Zero means unlimited.
+- `suggest` defaults to true. Use false to omit title autocomplete.
+- Facets support scalar and multivalued labels. Number types include
+  `int`, `long`, `float`, `double` and `date`. Dates use ISO strings or
+  milliseconds since the Unix epoch. Boolean fields take JSON booleans.
+- `initialResultLimit` defaults to 20 and limits unfiltered empty-query
+  browsing. `packBytes` targets 8 MiB by default. A member is never split.
+  `docValueChunkSize` controls filter blocks, falling back to
+  `docChunkSize` or 2,048.
+- The standalone crate targets sites that fit in memory. It holds the
+  input and term statistics in memory and builds a single complete index.
+  Crawling, embedding generation, geographic indexes, incremental updates
+  and remote publication are outside this CLI.
+
+Run `cargo test --locked --manifest-path rust/builder/Cargo.toml` for
+integration tests that build temporary indexes and query them with the
+Rust engine.

@@ -96,16 +96,29 @@ function hostImports() {
   };
 }
 
+// Geometry and directory helpers do no I/O. A separate session keeps
+// their temporary result buffers independent of every async search pump.
+let syncExports;
+let syncSession;
+
+function defaultModuleUrl() {
+  const url = new URL("./rangefind_wasm.wasm", import.meta.url);
+  const version = new URL(import.meta.url).searchParams.get("v");
+  if (version != null) url.searchParams.set("v", version);
+  return url;
+}
+
 /** Compile (once) and instantiate the engine module. */
 export async function loadRangefindWasm(source) {
   if (!source && modulePromise) return modulePromise;
   const promise = (async () => {
-    let bytes = source || new URL("./rangefind_wasm.wasm", import.meta.url);
+    let bytes = source || defaultModuleUrl();
     if (bytes instanceof URL || typeof bytes === "string") bytes = await wasmBytesFrom(bytes);
     const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes);
     const host = hostImports();
     const instance = await WebAssembly.instantiate(module, { rangefind: host.imports });
     host.bind(instance.exports);
+    if (!syncExports && instance.exports.rf_sync) syncExports = instance.exports;
     return instance.exports;
   })();
   if (!source) {
@@ -130,6 +143,24 @@ function writeBytes(exports, bytes) {
 /** JSON for the engine: typed arrays (e.g. Float32Array vectors) become arrays. */
 function engineJson(value) {
   return JSON.stringify(value ?? {}, (key, item) => (ArrayBuffer.isView(item) && !(item instanceof DataView) ? Array.from(item) : item));
+}
+
+/** Call an I/O-free Rust helper after loadRangefindWasm() or opening an index. */
+export function syncRust(method, params = {}) {
+  const wasm = syncExports;
+  if (!wasm) throw new Error("Load Rangefind with await loadRangefindWasm() before using synchronous helpers.");
+  syncSession ??= wasm.rf_session_new();
+  const [ptr, len] = writeBytes(wasm, encoder.encode(engineJson({ method, params })));
+  try {
+    const output = wasm.rf_sync(syncSession, ptr, len) >>> 0;
+    const size = wasm.rf_result_len(syncSession) >>> 0;
+    if (!output || !size) throw new Error("Rangefind did not return a synchronous result.");
+    const response = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, output, size)));
+    if (!response.ok) throw new RangeError(response.error);
+    return response.value;
+  } finally {
+    wasm.rf_free(ptr, len);
+  }
 }
 
 // ------------------------------------------------------------------ file://
@@ -517,6 +548,7 @@ export async function createWasmSearch(options = {}) {
   };
   handle = {
     summary: opened.summary,
+    ...(opened.manifest ? { manifest: opened.manifest, shards: opened.manifest.shards } : {}),
     search: params => call("search", params),
     count: params => call("count", params),
     suggest: params => call("suggest", params),
@@ -534,6 +566,17 @@ export async function createWasmSearch(options = {}) {
       reverseGeocode: params => call("osm.reverseGeocode", params),
       searchAlongRoute: params => call("osm.searchAlongRoute", params),
       resolveSuggestion: suggestion => call("osm.resolveSuggestion", suggestion),
+      /** Apply deferred display fields to the selected hits without replacing their ranking metadata. */
+      hydrateDetails: async rows => {
+        const hydrated = await call("osm.hydrateDetails", { results: rows });
+        for (const [index, hit] of hydrated.entries()) {
+          const row = rows[index];
+          if (!row?.detailsPending || row.id !== hit?.id || hit.detailsPending) continue;
+          if (hit.details != null) row.details = hit.details;
+          if (hit.geometry != null) row.geometry = hit.geometry;
+          delete row.detailsPending;
+        }
+      },
       /** Like the JS function, fills `result` on the given suggestion objects in place. */
       hydrateSuggestions: async suggestions => {
         const hydrated = await call("osm.hydrateSuggestions", { suggestions });
@@ -574,4 +617,18 @@ export async function createWasmSearch(options = {}) {
   return handle;
 }
 
+/** Map-compatible open: also expose the root manifest and shard descriptors. */
+export function createSearch(options = {}) {
+  return createWasmSearch({ ...options, includeManifest: true });
+}
+
 export default createWasmSearch;
+
+// Accept filesystem paths at the Node entry point. Range reads and query
+// execution still go through the same transport and Rust engine.
+export async function createNodeSearch(options = {}) {
+  const { source, baseUrl = source || "./rangefind/", ...rest } = options;
+  if (/^(?:https?|file):/i.test(baseUrl)) return createSearch({ ...rest, baseUrl: String(baseUrl) });
+  const { pathToFileURL } = await nodeImport(NODE_URL);
+  return createSearch({ ...rest, baseUrl: pathToFileURL(String(baseUrl) + "/").href });
+}

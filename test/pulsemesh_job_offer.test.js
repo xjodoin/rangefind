@@ -11,11 +11,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { THREAD_MODE, THREAD_TRAVEL_MODE } from "../src/pulsemesh/thread_codec.js";
-import { fromHex, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { publicKeyFromSeed, signThread } from "../src/pulsemesh/thread_crypto.js";
-import { utf8Bytes } from "../src/pulsemesh/codec.js";
-import { encodeQr } from "../src/qr.js";
+import { THREAD_MODE, THREAD_TRAVEL_MODE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { fromHex, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { publicKeyFromSeed, signThread } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { utf8Bytes } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { encodeQr } from "../examples/osm-geo/clients/qr.js";
 import {
   OFFER_GRID_E7,
   OFFER_SPREAD,
@@ -29,7 +29,7 @@ import {
   jobOfferUrl,
   planRefOf,
   verifyJobOffer
-} from "../src/pulsemesh/thread_ticket.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
 
 const EPOCH32 = fromHex("f44796c8cc1f3fa797104e925812ff052717f3052b5dbcadb0a36db776e0a4d1");
 const OTHER_EPOCH32 = fromHex("1111111111111111111111111111111111111111111111111111111111111111");

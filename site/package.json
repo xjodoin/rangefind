@@ -2,7 +2,7 @@
   "name": "rangefind-site",
   "version": "0.0.0",
   "private": true,
-  "description": "rangefind.dev marketing and documentation site — built with Eleventy, searched by rangefind itself.",
+  "description": "rangefind.dev marketing and documentation site \u2014 built with Eleventy, searched by rangefind itself.",
   "type": "module",
   "scripts": {
     "build": "eleventy",
@@ -12,7 +12,6 @@
     "@11ty/eleventy": "^3.0.0",
     "@11ty/eleventy-plugin-syntaxhighlight": "^5.0.0",
     "@huggingface/transformers": "^4.2.0",
-    "eleventy-plugin-rangefind": "^0.3.0",
     "markdown-it": "^14.1.0"
   }
 }

@@ -22,7 +22,7 @@ import {
   segmentsOf,
   sharedShare,
   shouldRepriceNow
-} from "../src/nav_reprice.js";
+} from "../examples/osm-geo/clients/nav_reprice.js";
 
 /** A route as far as this module is concerned: edges carrying segment ids. */
 const routeOf = (...segments) => ({ edges: segments.map(segment => ({ segment })) });
@@ -461,7 +461,7 @@ test("the decision is reachable from the route engine's own module", async () =>
   // The browser demo loads the query engine and nothing else; the policy
   // has to arrive with it or the host inlines its own copy, which is
   // where this logic was living before.
-  const engine = await import("../src/route_graph_query.js");
+  const engine = await import("../examples/osm-geo/clients/route_graph_query.js");
   assert.equal(typeof engine.repriceDecision, "function");
   assert.equal(typeof engine.segmentsOf, "function");
   assert.equal(typeof engine.carriedVoice, "function");

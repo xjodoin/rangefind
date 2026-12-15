@@ -18,9 +18,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { THREAD_MODE } from "../src/pulsemesh/thread_codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { THREAD_MODE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH = toHex(sha256Utf8("publish-topic-test"));
 

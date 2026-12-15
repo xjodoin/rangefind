@@ -15,7 +15,7 @@
 </form>
 <div id="out"></div>
 <script type="module">
-  import { createSearch } from "./runtime.browser.js";
+  import { createSearch } from "./rangefind_wasm.mjs";
 
   const engine = await createSearch({ baseUrl: new URL("./rangefind/", location.href).href });
   const form = document.querySelector("#form");

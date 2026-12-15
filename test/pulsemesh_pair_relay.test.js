@@ -14,12 +14,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { generateDeviceKeypair } from "../src/pulsemesh/thread_seal.js";
-import { decodePairingOffer } from "../src/pulsemesh/thread_pair.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { generateDeviceKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
+import { decodePairingOffer } from "../examples/osm-geo/clients/pulsemesh/thread_pair.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-pair-relay");
 const EPOCH_HEX = toHex(EPOCH32);
@@ -43,7 +43,7 @@ async function waitFor(predicate, { label, timeoutMs = 30_000, stepMs = 250 } = 
 test("a phone and a console pair through a keeper neither can see past", async t => {
   let libp2p;
   try {
-    libp2p = await import("../src/pulsemesh/libp2p.js");
+    libp2p = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js");
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");

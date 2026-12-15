@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "rangefind-build"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone JSONL writer for Rangefind static search indexes"
+publish = false
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+rangefind = { path = "../rangefind", default-features = false, features = ["engine"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"

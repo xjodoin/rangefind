@@ -5,11 +5,11 @@ import {
   decodeManagedSubscription,
   issueManagedSubscription,
   openManagedSubscription
-} from "../src/pulsemesh/thread_subscription.js";
-import { decodeThreadLink } from "../src/pulsemesh/thread_codec.js";
-import { generateDeviceKeypair } from "../src/pulsemesh/thread_seal.js";
-import { generateThreadKeypair } from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_subscription.js";
+import { decodeThreadLink } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { generateDeviceKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
+import { generateThreadKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_PREFIX8 = sha256Utf8("managed-subscription-epoch").subarray(0, 8);
 const NOW = 1_786_000_000;

@@ -18,11 +18,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS, topicWindowFromMillis, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode, createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { PROOF_BOND, encodePMC1, encodePMQ1 } from "../src/pulsemesh/codec.js";
-import { topicForCell } from "../src/pulsemesh/topics.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, topicWindowFromMillis, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode, createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { PROOF_BOND, encodePMC1, encodePMQ1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { topicForCell } from "../examples/osm-geo/clients/pulsemesh/topics.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_HEX = toHex(sha256Utf8("pulsemesh-relay-validation-test"));
 // B=16 keeps every real mint at ~1 ms while exercising the whole §5.4
@@ -76,7 +76,7 @@ function record({ node, leafCell = 0, speedBin = 5, reportId = null }) {
 
 async function loadLibp2p(t) {
   try {
-    const module = await import("../src/pulsemesh/libp2p.js");
+    const module = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js");
     await import("libp2p");
     return module;
   } catch {

@@ -11,17 +11,17 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createIngestPublisher, incidentCodeOf } from "../src/pulsemesh/ingest.js";
-import { CONGESTION_RATIO, createCameraTrafficSource } from "../src/pulsemesh/ingest_camera.js";
-import { createPixelCameraAnalyzer } from "../src/pulsemesh/ingest_camera_pixels.js";
-import { createGalleryImageFetcher } from "../src/pulsemesh/ingest_camera_browser.js";
-import { DEFAULT_CONSTANTS, speedBinFromKmh } from "../src/pulsemesh/bins.js";
-import { DENIED_CLASSES } from "../src/pulsemesh/validate.js";
-import { aggregateSegment } from "../src/pulsemesh/aggregate.js";
-import { parseSegment } from "../src/pulsemesh/codec.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createIngestPublisher, incidentCodeOf } from "../examples/osm-geo/clients/pulsemesh/ingest.js";
+import { CONGESTION_RATIO, createCameraTrafficSource } from "../examples/osm-geo/clients/pulsemesh/ingest_camera.js";
+import { createPixelCameraAnalyzer } from "../examples/osm-geo/clients/pulsemesh/ingest_camera_pixels.js";
+import { createGalleryImageFetcher } from "../examples/osm-geo/clients/pulsemesh/ingest_camera_browser.js";
+import { DEFAULT_CONSTANTS, speedBinFromKmh } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { DENIED_CLASSES } from "../examples/osm-geo/clients/pulsemesh/validate.js";
+import { aggregateSegment } from "../examples/osm-geo/clients/pulsemesh/aggregate.js";
+import { parseSegment } from "../examples/osm-geo/clients/pulsemesh/codec.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 

@@ -20,21 +20,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
 import {
   DAY_CERT_BYTES,
   THREAD_MODE,
   decodeThreadLink,
   encodeDayCertificate,
   encodeDayCertificatePreimage
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   CERT_ERROR,
   THREAD_MAX_CERT_SECONDS,
   mintDayCertificate,
   routeFollowLink,
   serviceDayOf
-} from "../src/pulsemesh/thread_route.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_route.js";
 import {
   TICKET_ERROR,
   TICKET_FLAG_DAY,
@@ -46,18 +46,18 @@ import {
   planRefOf,
   ticketFollowLink,
   verifyThreadTicket
-} from "../src/pulsemesh/thread_ticket.js";
-import { generateDeviceKeypair, openSealedTicket, sealTicket } from "../src/pulsemesh/thread_seal.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
+import { generateDeviceKeypair, openSealedTicket, sealTicket } from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
 import {
   bytesToBase64Url,
   deriveThreadSecret,
   generateThreadKeypair,
   publicKeyFromSeed,
   signThread
-} from "../src/pulsemesh/thread_crypto.js";
-import { utf8Bytes } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { encodeQr } from "../src/qr.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { utf8Bytes } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { encodeQr } from "../examples/osm-geo/clients/qr.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-route-day-ticket");
 const EPOCH_PREFIX8 = EPOCH32.subarray(0, 8);

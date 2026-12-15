@@ -7,8 +7,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS, timeBucketFromMillis, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode, banPeerHash16, createLoopbackNetwork } from "../src/pulsemesh/node.js";
+import { DEFAULT_CONSTANTS, timeBucketFromMillis, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode, banPeerHash16, createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
 import {
   BAN_REASON_INVALID_RECORDS,
   PROOF_BOND,
@@ -16,9 +16,9 @@ import {
   encodePMB1,
   encodePMC1,
   encodePMX1
-} from "../src/pulsemesh/codec.js";
-import { shardOfCell } from "../src/pulsemesh/topics.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { shardOfCell } from "../examples/osm-geo/clients/pulsemesh/topics.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_HEX = toHex(sha256Utf8("pulsemesh-ban-test"));
 const PREFIX8 = sha256Utf8("pulsemesh-ban-test").slice(0, 8);

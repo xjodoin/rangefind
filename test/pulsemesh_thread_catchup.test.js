@@ -11,9 +11,9 @@ import {
   buildThreadRequest,
   createThreadCache,
   encodeThreadCacheResponse
-} from "../src/pulsemesh/thread_cache.js";
-import { createThreadPublisher, THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber } from "../src/pulsemesh/thread_consume.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_cache.js";
+import { createThreadPublisher, THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
 import {
   THREAD_MODE,
   decodeThreadRecord,
@@ -21,15 +21,15 @@ import {
   decodeThreadRequest,
   encodeThreadLink,
   encodeThreadRecord
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   generateThreadKeypair,
   threadRendezvous,
   threadTag,
   threadTopic,
   threadWindow
-} from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-thread-catchup");
 const EPOCH_PREFIX8 = EPOCH32.subarray(0, 8);
@@ -206,7 +206,7 @@ test("T3: relay caching is bounded, and its own threads are never evicted", asyn
   const myTag = mine.record.tag;
 
   // A hostile peer inventing tags it knows we cannot verify.
-  const { encodeThreadRecord } = await import("../src/pulsemesh/thread_codec.js");
+  const { encodeThreadRecord } = await import("../examples/osm-geo/clients/pulsemesh/thread_codec.js");
   let rejectedForBudget = 0;
   for (let i = 0; i < 20; i++) {
     const junk = encodeThreadRecord({

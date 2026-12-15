@@ -16,6 +16,7 @@ use std::rc::Rc;
 use serde_json::Value;
 
 use crate::engine::Engine;
+use crate::transport::{resolve_url, FetchRequest, FetchResponse, Transport};
 use crate::error::Result;
 use crate::budget::{json_cost, CacheBudget, CacheCost};
 use crate::rt::{Promise, PromiseCache};
@@ -186,6 +187,48 @@ impl<'e> EngineHost<'e> {
     }
 }
 
+/// Legacy roots use a small static locality page as a routing hint. The
+/// name is still verified against the actual suggestion and current row.
+pub(crate) struct LocalityHints {
+    pub url: String,
+    pub transport: Rc<dyn Transport>,
+}
+
+impl LocalityHints {
+    async fn lookup(&self, name: &str, manifest: &Value) -> Option<String> {
+        if name.encode_utf16().count() < 4 {
+            return None;
+        }
+        let hash = name.encode_utf16().fold(2166136261u32, |h, c| (h ^ u32::from(c)).wrapping_mul(16777619));
+        let url = resolve_url(&self.url, &format!("{:x}.json", hash >> 22));
+        let FetchResponse::Ok(parts) = self.transport.fetch(FetchRequest { url, ranges: Vec::new() }).await.ok()? else {
+            return None;
+        };
+        let page: Value = serde_json::from_slice(parts.first()?).ok()?;
+        let [lat, lon] = page.get(name)?.as_array()?.as_slice() else { return None };
+        let (lat, lon) = (lat.as_f64()?, lon.as_f64()?);
+        let mut area = f64::INFINITY;
+        let mut best = None;
+        for region in manifest["shards"].as_array()? {
+            let bbox = &region["bbox"];
+            let (Some(south), Some(west), Some(north), Some(east)) = (
+                bbox[0].as_f64(), bbox[1].as_f64(), bbox[2].as_f64(), bbox[3].as_f64()
+            ) else { continue };
+            if lat < south || lat > north || lon < west || lon > east {
+                continue;
+            }
+            let size = (north - south) * (east - west);
+            if size < area {
+                if let Some(id) = region["id"].as_str() {
+                    best = Some(id.to_owned());
+                    area = size;
+                }
+            }
+        }
+        best
+    }
+}
+
 impl OsmEngine for EngineHost<'_> {
     fn manifest(&self) -> Rc<Value> {
         self.manifest.clone()
@@ -197,6 +240,7 @@ impl OsmEngine for EngineHost<'_> {
             "search" | "suggest" | "count" | "hydrateRows" | "loadFacetValues" | "vectorSearch" => true,
             "authorityLookup" => kind != Kind::Generational,
             "prefetchShards" => kind == Kind::Sharded,
+            "localityShardHint" => kind == Kind::Sharded && self.engine.extension::<LocalityHints>("osm.localityHints").is_some(),
             _ => false,
         }
     }
@@ -204,6 +248,12 @@ impl OsmEngine for EngineHost<'_> {
     fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
         Box::pin(async move {
             if method == "prefetchShards" && self.kind != Kind::Sharded {
+                return Ok(Value::Null);
+            }
+            if method == "localityShardHint" {
+                if let Some(hints) = self.engine.extension::<LocalityHints>("osm.localityHints") {
+                    return Ok(hints.lookup(params.as_str().unwrap_or_default(), &self.manifest).await.map(Value::String).unwrap_or_default());
+                }
                 return Ok(Value::Null);
             }
             self.engine.call(method, params).await
@@ -324,4 +374,31 @@ fn poll_once<T>(mut future: LocalFuture<'_, T>) -> Option<T> {
 /// `String(shard.id)`.
 pub fn shard_id(shard: &Value) -> String {
     js_string(shard.get("id"))
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+    use crate::rt::Runtime;
+    use crate::transport::MemoryTransport;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_hints_use_utf16_hash_and_smallest_covering_region() {
+        let transport = Rc::new(MemoryTransport::new());
+        transport.insert("https://example.test/hints/396.json", br#"{"ville temoin":[45.56,-73.69]}"#.to_vec());
+        let hints = LocalityHints { url: "https://example.test/hints/".into(), transport: transport.clone() };
+        let manifest = json!({ "shards": [
+            { "id": "country", "bbox": [42,-140,83,-52] },
+            { "id": "city", "bbox": [45.3,-73.85,45.7,-73.5] },
+            { "id": "elsewhere", "bbox": [12,12,13,13] }
+        ]});
+        Runtime::new().block_on(async move {
+            assert_eq!(hints.lookup("abc", &manifest).await, None);
+            assert_eq!(hints.lookup("ville temoin", &manifest).await.as_deref(), Some("city"));
+            assert_eq!(hints.lookup("missing", &manifest).await, None);
+            Ok(())
+        }).unwrap();
+        assert_eq!(transport.requests().len(), 2);
+    }
 }

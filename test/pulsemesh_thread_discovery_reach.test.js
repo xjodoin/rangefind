@@ -10,10 +10,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createThreadDiscovery } from "../src/pulsemesh/thread_discovery.js";
-import { THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { deriveThreadKeys, generateThreadKeypair } from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, fromHex, toHex } from "../src/pulsemesh/sha256.js";
+import { createThreadDiscovery } from "../examples/osm-geo/clients/pulsemesh/thread_discovery.js";
+import { THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { deriveThreadKeys, generateThreadKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, fromHex, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH = toHex(sha256Utf8("discovery-reach"));
 

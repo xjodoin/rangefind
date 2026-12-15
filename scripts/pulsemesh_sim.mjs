@@ -20,13 +20,13 @@
 //   scale        per-peer cost as the mesh grows (the flat-cost claim)
 
 import { performance } from "node:perf_hooks";
-import { DEFAULT_CONSTANTS, detailCellKey, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { createContributor } from "../src/pulsemesh/contribute.js";
-import { createReticentProfile } from "../src/pulsemesh/reticent.js";
-import { aggregateSegment } from "../src/pulsemesh/aggregate.js";
-import { PROOF_BOND, encodePMB1, encodePMC1, encodePMD1, decodePMC1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, detailCellKey, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createContributor } from "../examples/osm-geo/clients/pulsemesh/contribute.js";
+import { createReticentProfile } from "../examples/osm-geo/clients/pulsemesh/reticent.js";
+import { aggregateSegment } from "../examples/osm-geo/clients/pulsemesh/aggregate.js";
+import { PROOF_BOND, encodePMB1, encodePMC1, encodePMD1, decodePMC1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 // --- CLI ------------------------------------------------------------------
 

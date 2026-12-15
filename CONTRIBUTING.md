@@ -1,77 +1,11 @@
-# Contributing to Rangefind
+# Contributing
 
-Thanks for your interest. Rangefind is a small, focused project — issues,
-patches, and benchmark reports are all welcome.
+The query engine lives in `rust/rangefind` and the JSONL writer in `rust/builder`. Keep query and indexing logic in Rust. The JavaScript files under `rust/rangefind/js` cover host I/O, module loading and API bindings. The map clients under `examples/osm-geo/clients` are independent of the search package.
 
-## Scope
+Run the checks in [README.md](./README.md). For browser parity run `npx playwright install chromium` and `node rust/tools/wasm/browser_parity.mjs` after building and unpacking fixtures. For the live-index demo run `npm run build:osm-demo` and `npm run serve:osm-demo`. Older manifests need the optional GeoNames locality pages generated in the Pages workflow.
 
-Rangefind is a static, range-fetched search engine. Changes that fit the
-project well:
+## Compatibility corpus
 
-- index format improvements (smaller transfers, fewer requests, better top-k),
-- runtime improvements that stay dependency-free and work on any static host
-  with HTTP `Range` support,
-- new analyzers, scorers, or facet/filter primitives that keep the static
-  hosting story intact,
-- benchmarks against representative corpora,
-- documentation and examples.
+`rust/regression.tar.xz` stores synthetic inputs and expected results captured with Node 24.10.0 and TZ=UTC at commit `4440eadc02f37b87fe3e8d7df1712101c8dc5edd`. It contains module fixtures, 19 small indexes with 8,982 query cases, and the replay, Testville and two-shard OSM fixtures. The old generators remain in that revision's Rust workflow. The archive excludes build scratch files and machine-specific paths. New tests should use small explicit fixtures or build them in Rust. Avoid regenerating the compatibility baseline from the implementation under test.
 
-Changes that are usually out of scope:
-
-- features that require a live server, a hosted service, or a runtime
-  dependency,
-- index format changes without a benchmark showing the tradeoff,
-- broad rewrites that mix unrelated concerns in a single PR.
-
-If you're not sure, open an issue first to discuss the approach.
-
-## Development
-
-```bash
-npm install
-npm run check        # syntax check every JS file
-npm test             # unit tests
-npm run test:smoke   # build the example, run a browser-runtime query
-npm run test:all     # browser bundle + check + tests + smoke
-```
-
-Useful benchmarks:
-
-```bash
-npm run bench:quality
-npm run bench:performance
-npm run bench:directories -- --index=/path/to/public/rangefind
-npm run bench:frwiki                      # streams the live Wikipedia dump
-```
-
-The benchmark scripts are dependency-free and run against the example static
-site.
-
-## Pull Requests
-
-- Keep PRs small and focused on a single change.
-- Run `npm run test:all` before pushing.
-- For format or scoring changes, include benchmark numbers (before/after) in
-  the PR description.
-- New runtime dependencies are very unlikely to be accepted — open an issue
-  first if you think one is necessary.
-- The project has no formatter configured; match the surrounding code style.
-- Commit messages: short imperative subject (`feat(runtime): ...`,
-  `perf(build): ...`, `fix(...): ...`, `docs: ...`, `test: ...`).
-
-## Reporting Issues
-
-Useful issues include:
-
-- Rangefind version (or commit hash),
-- Node.js version,
-- a minimal config + sample documents that reproduce the problem,
-- expected vs observed behavior.
-
-For performance or quality regressions, the output of `bench:performance` or
-`bench:quality` against your corpus is the most useful signal.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the
-project's [MIT License](LICENSE).
+The native engine, builder and npm package share a release version. Run `npm pack --dry-run` to review the explicit package file list. The release workflow checks the Git tag before publishing the core package to npm.

@@ -19,11 +19,11 @@
 
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createIngestPublisher } from "../src/pulsemesh/ingest.js";
-import { createLibp2pNetwork, createPulseMeshHost } from "../src/pulsemesh/libp2p.js";
-import { datasetEpoch } from "../src/pulsemesh/dataset_epoch.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createIngestPublisher } from "../examples/osm-geo/clients/pulsemesh/ingest.js";
+import { createLibp2pNetwork, createPulseMeshHost } from "../examples/osm-geo/clients/pulsemesh/libp2p.js";
+import { datasetEpoch } from "../examples/osm-geo/clients/pulsemesh/dataset_epoch.js";
 
 const args = Object.fromEntries(process.argv.slice(2).map(arg => {
   const [key, value] = arg.replace(/^--/, "").split("=");
@@ -163,8 +163,8 @@ const graphSource = String(args.graph);
 let engine;
 try {
   engine = /^https?:\/\//iu.test(graphSource)
-    ? await (await import("../src/route_graph_query.js")).openRouteGraphUrl(graphSource)
-    : await (await import("../src/route_graph_node.js")).openRouteGraphDir(graphSource);
+    ? await (await import("../examples/osm-geo/clients/route_graph_query.js")).openRouteGraphUrl(graphSource)
+    : await (await import("../examples/osm-geo/clients/route_graph_node.js")).openRouteGraphDir(graphSource);
 } catch (error) {
   fail(`cannot open the route graph at ${graphSource}: ${error?.message ?? error}`);
 }

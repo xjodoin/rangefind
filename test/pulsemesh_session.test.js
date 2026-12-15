@@ -9,12 +9,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession, congestionLevel } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
-import { CLASS_SPEED_CAP_KMH } from "../src/pulsemesh/validate.js";
-import { decodePMC1 } from "../src/pulsemesh/codec.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession, congestionLevel } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { CLASS_SPEED_CAP_KMH } from "../examples/osm-geo/clients/pulsemesh/validate.js";
+import { decodePMC1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 // Cadence out of the way: these tests drive a corridor in one tick, and

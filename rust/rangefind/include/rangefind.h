@@ -29,7 +29,7 @@
  * released.
  *
  * Threading: a session is single-threaded; use one session per thread.
- * The buffer returned by rf_poll stays valid until the next rf_poll on the
+ * The result buffer stays valid until the next rf_poll or rf_sync on the
  * same session. Strings are UTF-8 and not NUL-terminated (explicit lengths).
  */
 #ifndef RANGEFIND_H
@@ -56,6 +56,10 @@ void rf_complete(uint32_t session, uint32_t request, const uint8_t *data, size_t
 void rf_complete_missing(uint32_t session, uint32_t request);
 void rf_complete_error(uint32_t session, uint32_t request, const uint8_t *message, size_t message_len);
 
+/* Synchronous helpers accept {"method": "...", "params": {...}}.
+ * Read {"ok": true, "value": ...} or {"ok": false, "error": ...} with
+ * rf_result_len, just like rf_poll. No transport requests are issued. */
+const uint8_t *rf_sync(uint32_t session, const uint8_t *request_json, size_t len);
 const uint8_t *rf_poll(uint32_t session);
 size_t rf_result_len(uint32_t session);
 

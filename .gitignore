@@ -46,3 +46,6 @@ rust/target/
 rust/rangefind/target/
 rust/rangefind/js/rangefind_wasm.wasm
 /rust/indexer/rangefind_indexer.node
+examples/basic/public/rangefind_wasm.*
+examples/osm-geo/public/rangefind_wasm.*
+examples/osm-geo/public/osm.mjs

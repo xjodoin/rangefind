@@ -1,5 +1,5 @@
 //! Parity tests against the JS implementation. Fixtures come from
-//! `node rust/tools/fixtures/authority.mjs` (run from the repo root).
+//! `npm run fixtures` (run from the repo root).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ fn fixture(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/authority").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
         panic!(
-            "missing parity fixture {} — run `node rust/tools/fixtures/authority.mjs` from the repo root",
+            "missing parity fixture {} — run `npm run fixtures` from the repo root",
             path.display()
         )
     });

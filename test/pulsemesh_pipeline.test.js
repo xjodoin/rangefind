@@ -3,16 +3,16 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS, detailCellForE7 } from "../src/pulsemesh/bins.js";
-import { createContributor } from "../src/pulsemesh/contribute.js";
-import { createReticentProfile } from "../src/pulsemesh/reticent.js";
-import { createForwardHandler } from "../src/pulsemesh/forward.js";
-import { createValidator } from "../src/pulsemesh/validate.js";
-import { buildCellRequests, buildDecoyPool, diffDigest, requestOverhead } from "../src/pulsemesh/sync.js";
-import { PulseMeshStore } from "../src/pulsemesh/store.js";
-import { corridorCells } from "../src/pulsemesh/sync.js";
-import { decodeAny, decodePMC1, encodePMB1, encodePMC1, encodePMF1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, detailCellForE7 } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { createContributor } from "../examples/osm-geo/clients/pulsemesh/contribute.js";
+import { createReticentProfile } from "../examples/osm-geo/clients/pulsemesh/reticent.js";
+import { createForwardHandler } from "../examples/osm-geo/clients/pulsemesh/forward.js";
+import { createValidator } from "../examples/osm-geo/clients/pulsemesh/validate.js";
+import { buildCellRequests, buildDecoyPool, diffDigest, requestOverhead } from "../examples/osm-geo/clients/pulsemesh/sync.js";
+import { PulseMeshStore } from "../examples/osm-geo/clients/pulsemesh/store.js";
+import { corridorCells } from "../examples/osm-geo/clients/pulsemesh/sync.js";
+import { decodeAny, decodePMC1, encodePMB1, encodePMC1, encodePMF1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-test-vector");
 const PREFIX8 = EPOCH32.slice(0, 8);

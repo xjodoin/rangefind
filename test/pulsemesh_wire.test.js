@@ -11,11 +11,11 @@ import test from "node:test";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { createContributor } from "../src/pulsemesh/contribute.js";
-import { encodePMD1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createContributor } from "../examples/osm-geo/clients/pulsemesh/contribute.js";
+import { encodePMD1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_HEX = toHex(sha256Utf8("pulsemesh-wire-test"));
 // EMIT_INTERVAL is effectively disabled: cadence is covered by the
@@ -47,7 +47,7 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
   let createPulseMeshHost;
   let createLibp2pNetwork;
   try {
-    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");
@@ -176,7 +176,7 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
 test("M3: framed sync messages survive arbitrary TCP fragmentation", async t => {
   let internals;
   try {
-    internals = await import("../src/pulsemesh/libp2p.js");
+    internals = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js");
   } catch {
     t.skip("libp2p adapter unavailable");
     return;
@@ -190,7 +190,7 @@ test("M3: framed sync messages survive arbitrary TCP fragmentation", async t => 
   const { createPulseMeshHost, createLibp2pNetwork, frameAssembler } = internals;
 
   // First, the assembler directly, against every split that matters.
-  const { pushVarint } = await import("../src/binary.js");
+  const { pushVarint } = await import("../examples/osm-geo/clients/binary.js");
   const frame = payload => {
     const header = [];
     pushVarint(header, payload.length);
@@ -265,7 +265,7 @@ test("M3: framed sync messages survive arbitrary TCP fragmentation", async t => 
 
   // Fill the server's store so the snapshot response is large enough to
   // need a multi-byte length prefix of its own.
-  const { PROOF_BOND, decodePMC1, encodePMC1, encodePMQ1 } = await import("../src/pulsemesh/codec.js");
+  const { PROOF_BOND, decodePMC1, encodePMC1, encodePMQ1 } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   const nowMillis = Date.now();
   for (let i = 0; i < 40; i++) {
     const reportId = new Uint8Array(16);
@@ -305,7 +305,7 @@ test("M3: two OS processes converge (keeper child + contributor parent)", async 
   let createPulseMeshHost;
   let createLibp2pNetwork;
   try {
-    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");
@@ -398,7 +398,7 @@ test("M3: two OS processes converge (keeper child + contributor parent)", async 
     epochPrefix8: node.epochPrefix8,
     ...node.store.digestForZone(ZONE, Date.now())
   }));
-  const { encodePMG1 } = await import("../src/pulsemesh/codec.js");
+  const { encodePMG1 } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   const remoteDigest = async () => {
     const response = await network.request(
       node.id,
@@ -418,13 +418,13 @@ test("M3 + §5.4: bonded peers exchange PMA1 and proofless records flow", async 
   let createPulseMeshHost;
   let createLibp2pNetwork;
   try {
-    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");
     return;
   }
-  const { PROOF_BOND } = await import("../src/pulsemesh/codec.js");
+  const { PROOF_BOND } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   // B=16 keeps the mint at ~1 ms while exercising the full path: real
   // mint, real PMA1 over a real TCP stream, real verification against the
   // connection's peerId, real proofless records over GossipSub.
@@ -537,7 +537,7 @@ test("§11.6: a read-only consumer converges with no bond and no gossip membersh
   let createPulseMeshHost;
   let createLibp2pNetwork;
   try {
-    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");
@@ -632,17 +632,17 @@ test("§11.6 + threads: a read-only home viewer follows a thread with zero bonds
   let createPulseMeshHost;
   let createLibp2pNetwork;
   try {
-    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost, createLibp2pNetwork } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p optional dependencies not installed");
     return;
   }
-  const { generateThreadKeypair } = await import("../src/pulsemesh/thread_crypto.js");
-  const { encodeThreadLink, decodeThreadLink, THREAD_MODE } = await import("../src/pulsemesh/thread_codec.js");
-  const { createThreadPublisher } = await import("../src/pulsemesh/thread_publish.js");
-  const { createThreadSubscriber } = await import("../src/pulsemesh/thread_consume.js");
-  const { fromHex } = await import("../src/pulsemesh/sha256.js");
+  const { generateThreadKeypair } = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js");
+  const { encodeThreadLink, decodeThreadLink, THREAD_MODE } = await import("../examples/osm-geo/clients/pulsemesh/thread_codec.js");
+  const { createThreadPublisher } = await import("../examples/osm-geo/clients/pulsemesh/thread_publish.js");
+  const { createThreadSubscriber } = await import("../examples/osm-geo/clients/pulsemesh/thread_consume.js");
+  const { fromHex } = await import("../examples/osm-geo/clients/pulsemesh/sha256.js");
 
   const hosts = [];
   const networks = [];
@@ -681,7 +681,7 @@ test("§11.6 + threads: a read-only home viewer follows a thread with zero bonds
   assert.equal(homeNode.subscribedTopics.size, 0, "read-only: no traffic topics");
 
   const epoch32 = fromHex(EPOCH_HEX);
-  const { threadTopic } = await import("../src/pulsemesh/thread_crypto.js");
+  const { threadTopic } = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js");
   const keypair = await generateThreadKeypair();
   const now = Date.now();
   const publisher = await createThreadPublisher({

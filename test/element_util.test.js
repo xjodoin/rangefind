@@ -12,7 +12,7 @@ import {
   pickTitleField,
   pickSnippet,
   reduceNav
-} from "../src/element_util.js";
+} from "../ui/element_util.js";
 
 // Renders segments back to a bracketed string so assertions read naturally and
 // prove the ordered plain/marked segmentation.

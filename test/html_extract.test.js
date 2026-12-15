@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractHtml } from "../src/html_extract.js";
+import { extractHtml } from "../site/html_extract.js";
 
 test("extracts title, headings, and body from main content", () => {
   const result = extractHtml(`<!doctype html>

@@ -14,15 +14,15 @@ import {
   assertNeverBridged,
   createStopSuppressor,
   resolveContributionPolicy
-} from "../src/pulsemesh/thread_contribute.js";
-import { createThreadPublisher, THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { THREAD_MODE, THREAD_STATE } from "../src/pulsemesh/thread_codec.js";
-import { generateThreadKeypair } from "../src/pulsemesh/thread_crypto.js";
-import { PulseMeshStore } from "../src/pulsemesh/store.js";
-import { aggregateSegment } from "../src/pulsemesh/aggregate.js";
-import { decodePMC1, encodePMC1 } from "../src/pulsemesh/codec.js";
-import { speedBinFromKmh } from "../src/pulsemesh/bins.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_contribute.js";
+import { createThreadPublisher, THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { THREAD_MODE, THREAD_STATE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { generateThreadKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { PulseMeshStore } from "../examples/osm-geo/clients/pulsemesh/store.js";
+import { aggregateSegment } from "../examples/osm-geo/clients/pulsemesh/aggregate.js";
+import { decodePMC1, encodePMC1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { speedBinFromKmh } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-thread-channels");
 const EPOCH_PREFIX8 = EPOCH32.subarray(0, 8);

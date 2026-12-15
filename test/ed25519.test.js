@@ -17,14 +17,14 @@ import {
   ed25519Sign,
   ed25519Verify,
   sha512
-} from "../src/pulsemesh/ed25519.js";
-import { fromHex, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/ed25519.js";
+import { fromHex, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 import {
   publicKeyFromSeed,
   setThreadCryptoImplementation
-} from "../src/pulsemesh/thread_crypto.js";
-import { THREAD_MODE, threadRecordAad } from "../src/pulsemesh/thread_codec.js";
-import { encodeThreadPlan, issueTicket, verifyThreadTicket } from "../src/pulsemesh/thread_ticket.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { THREAD_MODE, threadRecordAad } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { encodeThreadPlan, issueTicket, verifyThreadTicket } from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
 
 const PKCS8_PREFIX = fromHex("302e020100300506032b657004220420");
 
@@ -239,7 +239,7 @@ test("thread_crypto falls back on its own, after one probe", async () => {
 
   try {
     // A fresh module instance, so the probe has not already run.
-    const crypto7 = await import("../src/pulsemesh/thread_crypto.js?host=no-ed25519");
+    const crypto7 = await import("../examples/osm-geo/clients/pulsemesh/thread_crypto.js?host=no-ed25519");
     const seed = sha256Utf8("pulsemesh-ed25519-webview133");
     const message = utf8("PMT1 record");
 

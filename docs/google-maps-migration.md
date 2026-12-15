@@ -92,7 +92,7 @@ const engine = await createSearch({
   baseUrl: "https://osm.rangefind.dev/"
 });
 
-const maps = createRangefindMapsAdapter(engine, {
+const maps = await createRangefindMapsAdapter(engine, {
   defaults: {
     near: { lat: 45.5019, lon: -73.5674 },
     timeZone: "America/Toronto"
@@ -135,7 +135,7 @@ const engine = await createSearch({
   geoCellIndexes: true
 });
 
-const maps = createRangefindMapsAdapter(engine, {
+const maps = await createRangefindMapsAdapter(engine, {
   defaults: {
     near: { lat: 45.5019, lon: -73.5674 },
     timeZone: "America/Toronto"

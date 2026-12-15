@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
 import {
   bondBucketForPeer,
   bondPhaseMillis,
@@ -14,10 +14,10 @@ import {
   solveBondProof,
   verifyBond,
   verifyBondProof
-} from "../src/pulsemesh/bond.js";
-import { createValidator } from "../src/pulsemesh/validate.js";
-import { PROOF_BOND, decodePMA1, encodePMA1, encodePMC1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/bond.js";
+import { createValidator } from "../examples/osm-geo/clients/pulsemesh/validate.js";
+import { PROOF_BOND, decodePMA1, encodePMA1, encodePMC1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-bond-test");
 const PREFIX8 = EPOCH32.slice(0, 8);

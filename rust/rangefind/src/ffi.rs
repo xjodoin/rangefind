@@ -6,7 +6,7 @@
 //! Strings cross as UTF-8 `(ptr, len)` pairs. Results come back through
 //! `rf_poll`, which returns a pointer to a NUL-free UTF-8 JSON buffer whose
 //! length is read with `rf_result_len`; the buffer stays valid until the
-//! next `rf_poll` on that session. Memory for inputs is allocated by the
+//! next `rf_poll` or `rf_sync` on that session. Memory for inputs is allocated by the
 //! host with `rf_alloc` and released with `rf_free`.
 //!
 //! Protocol:
@@ -26,6 +26,7 @@ use crate::host::Session;
 struct Slot {
     session: Session,
     result: Vec<u8>,
+    route: Option<crate::geo::route::PreparedRoute>,
 }
 
 thread_local! {
@@ -103,7 +104,7 @@ pub extern "C" fn rf_session_new() -> u32 {
         next.set(id);
         id
     });
-    SESSIONS.with(|sessions| sessions.borrow_mut().insert(id, Slot { session: Session::new(), result: Vec::new() }));
+    SESSIONS.with(|sessions| sessions.borrow_mut().insert(id, Slot { session: Session::new(), result: Vec::new(), route: None }));
     id
 }
 
@@ -183,6 +184,35 @@ pub unsafe extern "C" fn rf_complete_error(session: u32, request: u32, message: 
     with_session(session, (), |slot| slot.session.complete_error(request, &message));
 }
 
+/// Run a synchronous, I/O-free helper. The request is JSON
+/// `{method, params}` and the result is `{ok, value}` or `{ok, error}`.
+#[no_mangle]
+pub unsafe extern "C" fn rf_sync(session: u32, request: *const u8, len: usize) -> *const u8 {
+    use serde_json::json;
+    let request = input_json(request, len);
+    let method = request["method"].as_str().unwrap_or_default();
+    let params = &request["params"];
+    with_session(session, std::ptr::null(), |slot| {
+        let outcome = match method.strip_prefix("geo.") {
+            Some(name) => crate::geo::route::dispatch(&mut slot.route, name, params),
+            #[cfg(feature = "osm")]
+            None => crate::directory::dispatch(method, params),
+            #[cfg(not(feature = "osm"))]
+            None => Err(crate::error::Error::new("Rangefind: unknown synchronous method.")),
+        };
+        let response = match outcome {
+            Ok(value) => {
+                let mut result = json!({ "ok": true });
+                result["value"] = value;
+                result
+            }
+            Err(error) => json!({ "ok": false, "error": error.message() }),
+        };
+        slot.result = serde_json::to_vec(&response).unwrap_or_default();
+        slot.result.as_ptr()
+    })
+}
+
 /// Poll the session; returns a pointer to the JSON event buffer.
 #[no_mangle]
 pub extern "C" fn rf_poll(session: u32) -> *const u8 {
@@ -223,6 +253,34 @@ mod tests {
         let ptr = rf_poll(session);
         let len = rf_result_len(session);
         serde_json::from_slice(unsafe { std::slice::from_raw_parts(ptr, len) }).unwrap()
+    }
+
+    #[test]
+    fn synchronous_route_helpers_keep_only_their_own_session_state() {
+        use serde_json::{json, Value};
+        fn call(session: u32, method: &str, params: Value) -> Value {
+            let request = serde_json::to_vec(&json!({ "method": method, "params": params })).unwrap();
+            let result = unsafe { rf_sync(session, request.as_ptr(), request.len()) };
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(result, rf_result_len(session)) }).unwrap()
+        }
+        let session = rf_session_new();
+        let other = rf_session_new();
+        let prepared = call(session, "geo.prepareRoute", json!({
+            "route": [[179.9, 6], [-179.9, 6]], "options": {"corridorMeters": 1200}
+        }));
+        assert_eq!(prepared["ok"], true);
+        assert_eq!(prepared["value"]["segments"][0]["start"]["lon"], 179.9);
+        assert_eq!(prepared["value"]["corridorMeters"].as_f64(), Some(1200.0));
+        let fix = json!({ "lat": 6, "lon": 180 });
+        assert_eq!(call(other, "geo.matchPointToRoute", fix.clone())["ok"], false);
+        assert_eq!(call(session, "geo.decodePolyline", json!({ "value": "!" }))["ok"], false);
+        let hit = call(session, "geo.matchPointToRoute", fix);
+        assert_eq!(hit["ok"], true);
+        assert!((hit["value"]["progressRatio"].as_f64().unwrap() - 0.5).abs() < 1e-8);
+        assert!(hit["value"]["distanceMeters"].as_f64().unwrap() < 1e-6);
+        assert_eq!(poll_json(session)["requests"], json!([]));
+        rf_session_free(other);
+        rf_session_free(session);
     }
 
     #[test]

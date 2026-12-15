@@ -4,18 +4,18 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS, applyBootstrapConstants } from "../src/pulsemesh/bins.js";
-import { PulseMeshStore } from "../src/pulsemesh/store.js";
-import { TrustLedger, aggregateSegment, contributionWeight } from "../src/pulsemesh/aggregate.js";
-import { createValidator } from "../src/pulsemesh/validate.js";
+import { DEFAULT_CONSTANTS, applyBootstrapConstants } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { PulseMeshStore } from "../examples/osm-geo/clients/pulsemesh/store.js";
+import { TrustLedger, aggregateSegment, contributionWeight } from "../examples/osm-geo/clients/pulsemesh/aggregate.js";
+import { createValidator } from "../examples/osm-geo/clients/pulsemesh/validate.js";
 import {
   INCIDENT_TYPES,
   applyContradictionDecay,
   incidentPenaltySeconds,
   scoreIncidentKey
-} from "../src/pulsemesh/incidents.js";
-import { PROOF_BOND, decodePMC1, encodePMC1, encodePMD1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/incidents.js";
+import { PROOF_BOND, decodePMC1, encodePMC1, encodePMD1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-test-vector");
 const PREFIX8 = EPOCH32.slice(0, 8);
@@ -303,8 +303,8 @@ test("an appliesBoth incident reported from both directions counts once", async 
   // report applies to both directions of the physical segment. Scoring
   // each direction as its own key would double both the score and the
   // penalty for what is one incident on one road.
-  const { createPulseMeshProvider } = await import("../src/pulsemesh/provider.js");
-  const { decodePMI1, encodePMI1 } = await import("../src/pulsemesh/codec.js");
+  const { createPulseMeshProvider } = await import("../examples/osm-geo/clients/pulsemesh/provider.js");
+  const { decodePMI1, encodePMI1 } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   const nowMillis = Math.floor(Date.now() / 15000) * 15000;
   const random = lcg(19);
   const store = new PulseMeshStore({ cellOf: () => ({ x: 9000, y: 11000 }) });
@@ -345,8 +345,8 @@ test("provider reports states outside the areas the engine has fetched", async (
   // the case the engine's "leaves referenced by live states join the
   // context set, and their overlay shortcuts are suppressed" mechanism
   // exists to handle. Areas drive fetching, never filtering.
-  const { createPulseMeshProvider } = await import("../src/pulsemesh/provider.js");
-  const { decodePMC1 } = await import("../src/pulsemesh/codec.js");
+  const { createPulseMeshProvider } = await import("../examples/osm-geo/clients/pulsemesh/provider.js");
+  const { decodePMC1 } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   const nowMillis = Math.floor(Date.now() / 15000) * 15000;
   const random = lcg(23);
   const epochHex = "c".repeat(64);
@@ -388,8 +388,8 @@ test("reading aggregates never moves the trust ledger", async () => {
   // an event tied to routing. A UI polling aggregates() to draw jams must
   // not walk every delivering peer toward a trust bound, because that
   // silently changes the weights the next route is computed from.
-  const { createPulseMeshProvider } = await import("../src/pulsemesh/provider.js");
-  const { decodePMC1 } = await import("../src/pulsemesh/codec.js");
+  const { createPulseMeshProvider } = await import("../examples/osm-geo/clients/pulsemesh/provider.js");
+  const { decodePMC1 } = await import("../examples/osm-geo/clients/pulsemesh/codec.js");
   const nowMillis = Math.floor(Date.now() / 15000) * 15000;
   const random = lcg(41);
   const store = new PulseMeshStore({ cellOf: () => ({ x: 5, y: 5 }) });
@@ -422,7 +422,7 @@ test("provider bounds the cell fetch for enormous leaf bboxes", async () => {
   // Route-graph leaves vary hugely in extent; a quarter-degree rural leaf
   // rasterizes to thousands of z15 cells, which would become thousands of
   // snapshot requests for one route query.
-  const { createPulseMeshProvider } = await import("../src/pulsemesh/provider.js");
+  const { createPulseMeshProvider } = await import("../examples/osm-geo/clients/pulsemesh/provider.js");
   const store = new PulseMeshStore({ cellOf: () => ({ x: 1, y: 1 }) });
   let requested = 0;
   const provider = createPulseMeshProvider({

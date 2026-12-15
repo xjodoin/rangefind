@@ -12,9 +12,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createThreadPublisher, THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber, THREAD_DROP } from "../src/pulsemesh/thread_consume.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
+import { createThreadPublisher, THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber, THREAD_DROP } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
 import {
   DAY_CERT_BYTES,
   DAY_CERT_VERSION,
@@ -33,7 +33,7 @@ import {
   encodeThreadRecord,
   threadBodyMagic,
   threadRecordAad
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   CERT_ERROR,
   THREAD_MAX_CERT_SECONDS,
@@ -41,7 +41,7 @@ import {
   routeFollowLink,
   serviceDayOf,
   verifyDayCertificate
-} from "../src/pulsemesh/thread_route.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_route.js";
 import {
   bytesToBase64Url,
   deriveThreadSecret,
@@ -54,8 +54,8 @@ import {
   threadRecordSigningMessage,
   threadTag,
   threadWindow
-} from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-thread-route");
 const EPOCH_PREFIX8 = EPOCH32.subarray(0, 8);

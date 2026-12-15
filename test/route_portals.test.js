@@ -6,7 +6,7 @@ import {
   encodeRoutePortalIds,
   encodeRoutePortalRecords,
   routePortalCount
-} from "../src/route_portals.js";
+} from "../examples/osm-geo/clients/route_portals.js";
 
 test("route portal blocks delta-code exact 53-bit OSM ids and signed E7 coordinates", () => {
   const values = [

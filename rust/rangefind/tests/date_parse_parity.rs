@@ -1,7 +1,7 @@
 #![cfg(feature = "engine")]
 //! `Date.parse` parity: the Rust port of V8's date parser (used for date
 //! range filters) against the strings and results recorded by
-//! `node rust/tools/parity/build_fixtures.mjs` in `target/parity/dates.json`
+//! `npm run fixtures` in `target/parity/dates.json`
 //! (ES date-time strings, V8's legacy fallback forms and malformed input,
 //! recorded with TZ=UTC).
 
@@ -13,7 +13,7 @@ use serde_json::Value;
 fn date_parse_matches_v8() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/parity/dates.json");
     let raw = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("missing {}: run `node rust/tools/parity/build_fixtures.mjs` from the repo root", path.display()));
+        .unwrap_or_else(|_| panic!("missing {}: run `npm run fixtures` from the repo root", path.display()));
     let fixture: Value = serde_json::from_str(&raw).expect("dates json");
     assert_eq!(fixture["tz"], "UTC", "date fixtures must be recorded with TZ=UTC");
     let cases = fixture["cases"].as_array().expect("cases");

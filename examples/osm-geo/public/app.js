@@ -1,5 +1,4 @@
-import { localityShardHint } from "./locality_hints.js";
-import { createSearch } from "./runtime.browser.js";
+import { createSearch, loadRangefindWasm } from "./rangefind_wasm.mjs";
 import {
   decodePolyline,
   hydrateOsmDetails,
@@ -10,7 +9,7 @@ import {
   reverseGeocodeOsm,
   searchOsmQuery,
   suggestOsmQuery
-} from "./osm.browser.js";
+} from "./osm.mjs";
 import {
   carriedVoice,
   livePathSeconds,
@@ -6857,15 +6856,13 @@ syncSheetMode();
 
 async function boot() {
   loadIndexStatus();
+  await loadRangefindWasm();
   initRouteGraph();
-  // Cloudflare (this index's CDN) rejects multipart byte ranges with a 400,
-  // so probing multi-range would waste one guaranteed round trip on the very
-  // first grouped read; the runtime's per-origin downgrade only kicks in
-  // after that first failure.
-  engine = await createSearch({ baseUrl: OSM_INDEX_BASE_URL, multiRangeRequests: false, preview: true });
-  if (engine.manifest.shards && !engine.manifest.suggest_routing) {
-    engine.localityShardHint = localityShardHint(engine.manifest.shards);
-  }
+  engine = await createSearch({
+    baseUrl: OSM_INDEX_BASE_URL,
+    preview: true,
+    localityHintsUrl: new URL("./locality-hints/", import.meta.url).href
+  });
   const total = engine.manifest.total || 0;
   const shardCount = engine.shards?.length || 1;
   const builtAt = formatDate(engine.manifest.built_at);

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createOsmPlaceIndex } from "../src/integrations/osm/place_index.js";
+import { createOsmPlaceIndex } from "rangefind/osm";
+import { loadRangefindWasm } from "rangefind";
+await loadRangefindWasm();
 
 const lookup = createOsmPlaceIndex({ version: 1, rows: [
   ["1", "Lavaltrie", "quebec", 46, -73, "town", 1000, ""],

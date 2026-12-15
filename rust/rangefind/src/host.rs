@@ -58,7 +58,7 @@ impl Session {
         op
     }
 
-    /// Open an index. The operation resolves to `{ "engine": id, "manifest": {...} }`.
+    /// Open an index. Return its summary, optionally including the root manifest.
     pub fn open(&mut self, base_url: &str, options: Value) -> u32 {
         let transport: Rc<dyn Transport> = self.transport.clone();
         let base = base_url.to_string();
@@ -66,15 +66,30 @@ impl Session {
         let next = self.next_engine.clone();
         let runtime = self.runtime.clone();
         self.start(async move {
+            let include_manifest = options["includeManifest"] == true;
+            #[cfg(feature = "osm")]
+            let hints = options["localityHintsUrl"].as_str().filter(|url| !url.is_empty()).map(|url| {
+                crate::osm::query::LocalityHints { url: url.to_owned(), transport: transport.clone() }
+            });
             let engine = Engine::open_with_runtime(transport, &base, EngineOptions::from_json(options), runtime).await?;
+            #[cfg(feature = "osm")]
+            if let Some(hints) = hints {
+                let manifest = engine.manifest();
+                if manifest["shards"].is_array() && manifest["suggest_routing"].is_null() {
+                    engine.set_extension("osm.localityHints", Rc::new(hints));
+                }
+            }
             let id = {
                 let mut counter = next.borrow_mut();
                 *counter += 1;
                 *counter
             };
-            let summary = engine.summary();
+            let mut result = json!({ "engine": id, "summary": engine.summary() });
+            if include_manifest {
+                result["manifest"] = engine.manifest();
+            }
             engines.borrow_mut().insert(id, engine);
-            Ok(json!({ "engine": id, "summary": summary }))
+            Ok(result)
         })
     }
 
@@ -85,6 +100,28 @@ impl Session {
         let method = method.to_string();
         self.start(async move {
             match found {
+                Some(engine) if method == "osm.search" && params["trace"] == true => {
+                    let before = engine.transfer_stats();
+                    let mut response = engine.call(&method, params).await?;
+                    let after = engine.transfer_stats();
+                    let mut total = 0;
+                    let mut spans = Vec::new();
+                    if let Some(buckets) = after.as_object() {
+                        for (name, bucket) in buckets {
+                            let diff = |key: &str| bucket[key].as_u64().unwrap_or(0).saturating_sub(before[name][key].as_u64().unwrap_or(0));
+                            let count = diff("requests");
+                            let bytes = diff("bytes");
+                            if count > 0 {
+                                total += bytes;
+                                spans.push(json!({ "name": format!("{name}.fetch"), "count": count, "bytes": bytes }));
+                            }
+                        }
+                    }
+                    // This is an engine-wide transfer interval. Concurrent
+                    // operations on this engine may share reads.
+                    response["stats"]["trace"] = json!({ "spans": spans, "totalBytes": total, "scope": "engine" });
+                    Ok(response)
+                }
                 Some(engine) => engine.call(&method, params).await,
                 None => Err(Error::new(format!("Rangefind engine {engine} is not open."))),
             }

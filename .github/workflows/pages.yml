@@ -5,7 +5,8 @@ on:
     branches: [main]
     paths:
       - "bin/**"
-      - "src/**"
+      - "rust/**"
+      - "ui/**"
       - "scripts/**"
       - "site/**"
       - "examples/basic/**"
@@ -38,11 +39,13 @@ jobs:
           cache: npm
       - run: npm ci
 
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: npm run build
       - name: Build minimal example
         run: npm run build:example
 
-      - name: Build search element demo
-        run: npm run build:element
 
       - name: Build OSM map demo client
         run: npm run build:osm-demo
@@ -69,17 +72,16 @@ jobs:
           cp -R examples/osm-geo/public/. _site/map/
           # Keep the map and its imports on the same revision across CDN caches.
           sed -i "s|src=\"app\.js\"|src=\"app.js?v=$GITHUB_SHA\"|" _site/map/index.html
-          sed -Ei "s|(from \"\./[a-zA-Z0-9_.-]+\.js)\"|\1?v=$GITHUB_SHA\"|g" _site/map/app.js
+          sed -Ei "s|(from \"\./[a-zA-Z0-9_.-]+\.m?js)\"|\1?v=$GITHUB_SHA\"|g" _site/map/app.js _site/map/osm.mjs
 
-      - name: Build optional locality hints for legacy map indexes
-        continue-on-error: true
+      - name: Build locality hints when the live root needs them
         shell: bash
         run: |
           set -eo pipefail
           curl -fsSL --retry 2 --max-time 30 --max-filesize 1048576 https://osm.rangefind.dev/manifest.min.json -o "$RUNNER_TEMP/map-root.json"
           if jq -e '.suggest_routing' "$RUNNER_TEMP/map-root.json" >/dev/null; then exit 0; fi
           curl -fsSL --retry 2 --max-time 60 --max-filesize 50000000 https://download.geonames.org/export/zip/allCountries.zip -o "$RUNNER_TEMP/postal.zip"
-          unzip -p "$RUNNER_TEMP/postal.zip" allCountries.txt | node scripts/build_osm_locality_hints.mjs "$RUNNER_TEMP/locality-hints"
+          unzip -p "$RUNNER_TEMP/postal.zip" allCountries.txt | cargo run --manifest-path rust/Cargo.toml --release --locked --bin locality-hints -- "$RUNNER_TEMP/locality-hints"
           mv "$RUNNER_TEMP/locality-hints" _site/map/
 
       - uses: actions/configure-pages@v6

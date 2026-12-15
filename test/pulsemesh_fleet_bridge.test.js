@@ -17,12 +17,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../src/pulsemesh/bins.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
-import { ADMIT_CONNECTED, createFleetBridge } from "../src/pulsemesh/bridge.js";
-import { createContributor } from "../src/pulsemesh/contribute.js";
-import { PROOF_BOND, decodePMC1, encodePMC1 } from "../src/pulsemesh/codec.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS, zoneOfDetailCell } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { ADMIT_CONNECTED, createFleetBridge } from "../examples/osm-geo/clients/pulsemesh/bridge.js";
+import { createContributor } from "../examples/osm-geo/clients/pulsemesh/contribute.js";
+import { PROOF_BOND, decodePMC1, encodePMC1 } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH_HEX = toHex(sha256Utf8("pulsemesh-fleet-bridge-test"));
 // B=16 keeps every real mint at ~1 ms while exercising the whole §5.4
@@ -51,7 +51,7 @@ async function waitFor(check, { timeoutMs = 20000, stepMs = 100, label = "condit
 
 async function loadLibp2p(t) {
   try {
-    const module = await import("../src/pulsemesh/libp2p.js");
+    const module = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js");
     await import("libp2p");
     return module;
   } catch {

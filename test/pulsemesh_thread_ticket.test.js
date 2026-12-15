@@ -8,10 +8,10 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
 import {
   STOP_OUTCOME,
   STOP_REASON,
@@ -19,10 +19,10 @@ import {
   THREAD_TRAVEL_MODE,
   decodeThreadLink,
   encodeThreadBodyPreimage
-} from "../src/pulsemesh/thread_codec.js";
-import { fromHex, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { bytesToBase64Url, publicKeyFromSeed } from "../src/pulsemesh/thread_crypto.js";
-import { encodeQr } from "../src/qr.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { fromHex, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { bytesToBase64Url, publicKeyFromSeed } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { encodeQr } from "../examples/osm-geo/clients/qr.js";
 import {
   THREAD_MAX_CONTACT_BYTES,
   THREAD_MAX_INSTRUCTIONS_BYTES,
@@ -43,8 +43,8 @@ import {
   planRefOf,
   ticketFollowLink,
   verifyThreadTicket
-} from "../src/pulsemesh/thread_ticket.js";
-import { utf8Bytes } from "../src/pulsemesh/codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
+import { utf8Bytes } from "../examples/osm-geo/clients/pulsemesh/codec.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 const EPOCH32 = fromHex("f44796c8cc1f3fa797104e925812ff052717f3052b5dbcadb0a36db776e0a4d1");

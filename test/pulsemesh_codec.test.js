@@ -26,10 +26,10 @@ import {
   segmentString,
   encodePMA1,
   decodePMA1
-} from "../src/pulsemesh/codec.js";
-import { fromHex, sha256, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { activeWindows, parseTopic, shardOfCell, topicForCell, topicName, windowAcceptable } from "../src/pulsemesh/topics.js";
-import { FRESHNESS, QUALITY_WEIGHT, qualityBinFromSnap, speedBinFromKmh } from "../src/pulsemesh/bins.js";
+} from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { fromHex, sha256, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { activeWindows, parseTopic, shardOfCell, topicForCell, topicName, windowAcceptable } from "../examples/osm-geo/clients/pulsemesh/topics.js";
+import { FRESHNESS, QUALITY_WEIGHT, qualityBinFromSnap, speedBinFromKmh } from "../examples/osm-geo/clients/pulsemesh/bins.js";
 
 // §13 test-vector epoch.
 const EPOCH32 = sha256Utf8("pulsemesh-test-vector");

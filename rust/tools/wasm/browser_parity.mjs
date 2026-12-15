@@ -17,12 +17,7 @@ const only = args.only ? args.only.split(",") : null;
 const browserName = args.browser || "chromium";
 
 function loadPlaywright() {
-  for (const base of [repo, join(repo, "bench/competitive")]) {
-    try {
-      return createRequire(join(base, "package.json"))("playwright");
-    } catch {}
-  }
-  throw new Error("playwright not found: cd bench/competitive && npm install && npx playwright install chromium");
+  return createRequire(join(repo, "package.json"))("playwright");
 }
 
 const TYPES = { ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".html": "text/html" };

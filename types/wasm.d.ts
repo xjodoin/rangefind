@@ -53,6 +53,7 @@ export interface WasmSearch {
     searchAlongRoute(params: Record<string, unknown>): Promise<any>;
     resolveSuggestion(suggestion: Record<string, unknown>): Promise<any>;
     /** Fills `result` on the given suggestion objects in place, like the JS function. */
+    hydrateDetails(rows: Record<string, unknown>[]): Promise<void>;
     hydrateSuggestions<T extends Record<string, unknown>>(suggestions: T[]): Promise<T[]>;
     collapseStreetSuggestions(response: Record<string, unknown>, params?: Record<string, unknown>): Promise<any>;
     /** `lexicon: "default"` uses the built-in category lexicon instead of the index's own. */
@@ -79,3 +80,10 @@ export function loadRangefindWasm(source?: WasmSearchOptions["wasm"]): Promise<W
 export function fetchTransport(fetchFn?: WasmSearchOptions["fetch"]): WasmTransport & { close(): void };
 export function createWasmSearch(options?: WasmSearchOptions): Promise<WasmSearch>;
 export default createWasmSearch;
+
+export interface Search extends WasmSearch {
+  manifest: Record<string, any>;
+  shards?: Record<string, unknown>[];
+}
+export function createSearch(options?: WasmSearchOptions): Promise<Search>;
+export function createNodeSearch(options?: WasmSearchOptions & {source?: string}): Promise<Search>;

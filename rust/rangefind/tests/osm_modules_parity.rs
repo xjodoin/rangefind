@@ -1,7 +1,7 @@
 //! Parity with the JS OSM query-time modules
 //! (`src/integrations/osm/{category_lexicon,constraints,opening_hours,schema,
 //! google_maps_adapter}.js`) over fixtures from
-//! `node rust/tools/fixtures/osm_modules.mjs`.
+//! `npm run fixtures`.
 #![cfg(feature = "osm")]
 
 use std::cell::RefCell;
@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 fn load(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/osm_modules").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!("missing fixture {}: run `node rust/tools/fixtures/osm_modules.mjs` from the repo root", path.display())
+        panic!("missing fixture {}: run `npm run fixtures` from the repo root", path.display())
     });
     serde_json::from_str(&text).expect("fixture json")
 }

@@ -18,13 +18,13 @@
 // records go into this process's own store and nowhere else. That is a
 // real end-to-end exercise of the pipeline with no peers to bother.
 
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createIngestPublisher } from "../src/pulsemesh/ingest.js";
-import { createRouteBackfill, createTomTomProbe } from "../src/pulsemesh/ingest_tomtom.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createStaticLiveProvider } from "../src/route_graph_query.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createIngestPublisher } from "../examples/osm-geo/clients/pulsemesh/ingest.js";
+import { createRouteBackfill, createTomTomProbe } from "../examples/osm-geo/clients/pulsemesh/ingest_tomtom.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createStaticLiveProvider } from "../examples/osm-geo/clients/route_graph_query.js";
 import { readFileSync, writeFileSync } from "node:fs";
-import { datasetEpoch } from "../src/pulsemesh/dataset_epoch.js";
+import { datasetEpoch } from "../examples/osm-geo/clients/pulsemesh/dataset_epoch.js";
 
 const args = Object.fromEntries(process.argv.slice(2).map(arg => {
   const [key, value] = arg.replace(/^--/, "").split("=");
@@ -126,8 +126,8 @@ const graphSource = String(args.graph);
 let engine;
 try {
   engine = /^https?:\/\//iu.test(graphSource)
-    ? await (await import("../src/route_graph_query.js")).openRouteGraphUrl(graphSource)
-    : await (await import("../src/route_graph_node.js")).openRouteGraphDir(graphSource);
+    ? await (await import("../examples/osm-geo/clients/route_graph_query.js")).openRouteGraphUrl(graphSource)
+    : await (await import("../examples/osm-geo/clients/route_graph_node.js")).openRouteGraphDir(graphSource);
 } catch (error) {
   fail(`cannot open the route graph at ${graphSource}: ${error?.message ?? error}`);
 }
@@ -135,7 +135,7 @@ try {
 let network;
 let host = null;
 if (args.listen || args.bootstrap) {
-  const { createLibp2pNetwork, createPulseMeshHost } = await import("../src/pulsemesh/libp2p.js");
+  const { createLibp2pNetwork, createPulseMeshHost } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js");
   host = await createPulseMeshHost({
     listen: [String(args.listen || "/ip4/127.0.0.1/tcp/0")],
     bootstrapPeers: args.bootstrap

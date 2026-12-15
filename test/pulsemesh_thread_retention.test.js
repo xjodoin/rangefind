@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createThreadCache } from "../src/pulsemesh/thread_cache.js";
-import { THREAD_CONSTANTS } from "../src/pulsemesh/thread_publish.js";
-import { encodeThreadRecord } from "../src/pulsemesh/thread_codec.js";
+import { createThreadCache } from "../examples/osm-geo/clients/pulsemesh/thread_cache.js";
+import { THREAD_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { encodeThreadRecord } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 
 function record(seq, tagByte) {
   return encodeThreadRecord({

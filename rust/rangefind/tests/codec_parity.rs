@@ -1,7 +1,7 @@
 //! Codec parity: every binary format decoded by the Rust `codec` module must
 //! produce exactly what the JavaScript decoders produce for the same bytes.
 //!
-//! Fixtures come from `node rust/tools/fixtures/codec.mjs` (run from the
+//! Fixtures come from `npm run fixtures` (run from the
 //! repo root); they are written to `rust/target/fixtures/codec/`.
 
 #![cfg(feature = "codec")]
@@ -38,7 +38,7 @@ use serde_json::{json, Map, Value};
 fn fixture(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/fixtures/codec").join(format!("{name}.json"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!("missing codec fixture {}: run `node rust/tools/fixtures/codec.mjs` from the repo root first", path.display())
+        panic!("missing codec fixture {}: run `npm run fixtures` from the repo root first", path.display())
     });
     serde_json::from_str(&text).expect("fixture JSON")
 }

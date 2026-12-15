@@ -14,7 +14,7 @@ import {
   discoveryWindows,
   rendezvousCid,
   threadAddresses
-} from "../src/pulsemesh/thread_discovery.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_discovery.js";
 import {
   deriveThreadKeys,
   generateThreadKeypair,
@@ -22,8 +22,8 @@ import {
   threadTag,
   threadTopic,
   threadWindow
-} from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-thread-discovery");
 const EPOCH_PREFIX16 = toHex(EPOCH32).slice(0, 16);
@@ -76,7 +76,7 @@ test("addresses cover the rotation neighbours and rotate with the window", async
 test("a holder finds the thread's peers from the link alone", async t => {
   let createPulseMeshHost;
   try {
-    ({ createPulseMeshHost } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
     await import("@libp2p/kad-dht");
   } catch {
@@ -133,7 +133,7 @@ test("a holder finds the thread's peers from the link alone", async t => {
 test("discovery degrades quietly when the DHT cannot help", async t => {
   let createPulseMeshHost;
   try {
-    ({ createPulseMeshHost } = await import("../src/pulsemesh/libp2p.js"));
+    ({ createPulseMeshHost } = await import("../examples/osm-geo/clients/pulsemesh/libp2p.js"));
     await import("libp2p");
   } catch {
     t.skip("libp2p not installed");

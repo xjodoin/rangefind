@@ -1,7 +1,6 @@
 //! Rangefind query engine.
 //!
-//! A Rust port of the JavaScript runtime (`src/runtime.js`) that reads the
-//! same static, range-packed index files. The engine is transport-agnostic
+//! Reads static, range-packed index files. The engine is transport-agnostic
 //! and single-threaded by design, so the identical code runs natively
 //! (blocking file/HTTP reads) and as WebAssembly (host-driven fetches).
 
@@ -43,5 +42,7 @@ pub mod ffi;
 pub mod host;
 #[cfg(feature = "osm")]
 pub mod osm;
+#[cfg(feature = "osm")]
+pub mod directory;
 
 pub use error::{Error, Result};

@@ -13,8 +13,8 @@ import {
   pairingTag,
   pairingKindOf,
   PAIR_KIND
-} from "../src/pulsemesh/thread_pair.js";
-import { generateDeviceKeypair } from "../src/pulsemesh/thread_seal.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_pair.js";
+import { generateDeviceKeypair } from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
 
 const EPOCH8 = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
 const NOW = 1_800_000_000;

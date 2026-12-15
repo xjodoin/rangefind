@@ -14,11 +14,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { encodeQr } from "../src/qr.js";
-import { fromHex, sha256Utf8 } from "../src/pulsemesh/sha256.js";
-import { utf8Bytes } from "../src/pulsemesh/codec.js";
-import { bytesToBase64Url } from "../src/pulsemesh/thread_crypto.js";
-import { generateDeviceKeypair, sealTicket, sealedTicketUrl } from "../src/pulsemesh/thread_seal.js";
+import { encodeQr } from "../examples/osm-geo/clients/qr.js";
+import { fromHex, sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { utf8Bytes } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { bytesToBase64Url } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { generateDeviceKeypair, sealTicket, sealedTicketUrl } from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
 import {
   BOOTSTRAP_QUERY_KEY,
   THREAD_MAX_BOOTSTRAP_ADDRESSES,
@@ -29,7 +29,7 @@ import {
   parseThreadLinkUrl,
   threadLinkUrl,
   withBootstrapHint
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   SEED_MAGIC,
   THREAD_MAX_SEED_LABEL_BYTES,
@@ -39,7 +39,7 @@ import {
   parseSeedCardUrl,
   seedCardUrl,
   seedHintUrl
-} from "../src/pulsemesh/thread_seed.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_seed.js";
 import {
   TICKET_FLAG_BOOTSTRAP,
   TICKET_FLAG_SEED,
@@ -50,7 +50,7 @@ import {
   issueSealedTicket,
   issueTicket,
   verifyThreadTicket
-} from "../src/pulsemesh/thread_ticket.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
 
 const EPOCH32 = fromHex("f44796c8cc1f3fa797104e925812ff052717f3052b5dbcadb0a36db776e0a4d1");
 const ISSUER_SEED = sha256Utf8("pulsemesh-test-dispatcher");

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync } from "node:fs";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 

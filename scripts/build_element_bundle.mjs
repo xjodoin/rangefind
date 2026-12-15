@@ -2,7 +2,7 @@
 
 // Bundles the <rangefind-search> custom element (and the runtime it imports)
 // into a single self-contained ESM file, and copies the optional theme CSS
-// alongside it. Zero runtime dependencies: everything is inlined here.
+// alongside it. The Rust .wasm file must be served alongside the module.
 
 import { copyFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -12,7 +12,7 @@ const outdir = resolve("dist");
 mkdirSync(outdir, { recursive: true });
 
 await build({
-  entryPoints: [resolve("src/rangefind_search_element.js")],
+  entryPoints: [resolve("ui/rangefind_search_element.js")],
   outfile: resolve(outdir, "rangefind-search.js"),
   bundle: true,
   format: "esm",
@@ -27,7 +27,7 @@ await build({
 });
 
 // The theme is opt-in, so it ships as a plain stylesheet next to the bundle.
-copyFileSync(resolve("src/rangefind-search.css"), resolve(outdir, "rangefind-search.css"));
+copyFileSync(resolve("ui/rangefind-search.css"), resolve(outdir, "rangefind-search.css"));
 
 // Stage the bundle + theme into the basic example's served root so the demo
 // pages (component.html / component-tailwind.html) load them over a plain

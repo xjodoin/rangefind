@@ -3,19 +3,19 @@ import test from "node:test";
 import { Record as Libp2pRecord } from "@libp2p/kad-dht";
 import { MemoryDatastore } from "datastore-core/memory";
 import { Key } from "interface-datastore/key";
-import { pushVarint } from "../src/binary.js";
-import { MeshNode } from "../src/pulsemesh/node.js";
+import { pushVarint } from "../examples/osm-geo/clients/binary.js";
+import { MeshNode } from "../examples/osm-geo/clients/pulsemesh/node.js";
 import {
   createPeerPresentationLedger,
   frameAssembler,
   hardenDhtDatastore
-} from "../src/pulsemesh/libp2p.js";
-import { THREAD_MODE, decodeThreadLink, encodeThreadLink, encodeThreadRecord } from "../src/pulsemesh/thread_codec.js";
-import { generateThreadKeypair, threadTopic } from "../src/pulsemesh/thread_crypto.js";
-import { createThreadPublisher } from "../src/pulsemesh/thread_publish.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { GOSSIP_ACCEPT, GOSSIP_IGNORE } from "../src/pulsemesh/validate.js";
+} from "../examples/osm-geo/clients/pulsemesh/libp2p.js";
+import { THREAD_MODE, decodeThreadLink, encodeThreadLink, encodeThreadRecord } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { generateThreadKeypair, threadTopic } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { createThreadPublisher } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { GOSSIP_ACCEPT, GOSSIP_IGNORE } from "../examples/osm-geo/clients/pulsemesh/validate.js";
 
 const text = new TextEncoder();
 

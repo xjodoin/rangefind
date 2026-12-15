@@ -1,7 +1,7 @@
 #![cfg(feature = "osm")]
 //! OSM query layer parity (`src/integrations/osm/query.js`).
 //!
-//! Fixtures come from `node rust/tools/parity/osm_fixtures.mjs` (repo root)
+//! Fixtures come from `npm run fixtures` (repo root)
 //! and live in `rust/target/osm-parity/`. Two checks per recorded call:
 //!
 //! * **replay** — the Rust OSM layer runs against a replay engine that
@@ -468,7 +468,7 @@ fn run_live(engine: &Engine, function: &str, args: &[Value]) -> std::result::Res
 fn osm_query_parity() {
     let dir = root();
     if !dir.join("cases").exists() {
-        panic!("OSM parity fixtures missing: run `node rust/tools/parity/osm_fixtures.mjs` from the repo root");
+        panic!("OSM parity fixtures missing: run `npm run fixtures` from the repo root");
     }
     let mut report = Report::default();
     let mut names: Vec<PathBuf> = std::fs::read_dir(dir.join("cases")).unwrap().map(|e| e.unwrap().path()).collect();

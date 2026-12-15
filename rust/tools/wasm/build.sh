@@ -17,6 +17,7 @@ cargo build --profile wasm-release --target wasm32-unknown-unknown --lib "$@" 2>
 cp "$crate/../target/wasm32-unknown-unknown/wasm-release/rangefind.wasm" "$crate/js/rangefind_wasm.wasm"
 ls -l "$crate/js/rangefind_wasm.wasm" | awk '{print "wasm:", $5, "bytes"}'
 gzip -9 -c "$crate/js/rangefind_wasm.wasm" | wc -c | awk '{print "wasm.gz:", $1, "bytes"}'
-# Stage the publishable pair next to the other browser bundles.
+# Stage the bindings and the matching WebAssembly module.
 mkdir -p "$crate/../../dist"
 cp "$crate/js/rangefind_wasm.mjs" "$crate/js/rangefind_wasm.wasm" "$crate/../../dist/"
+cp "$crate/js/osm.mjs" "$crate/../../dist/"

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { THREAD_MODE } from "../src/pulsemesh/thread_codec.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
+import { THREAD_MODE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 import {
   SEAL_ERROR,
   generateDeviceKeypair,
   openSealedTicket
-} from "../src/pulsemesh/thread_seal.js";
-import { encodeThreadPlan, issueTicket } from "../src/pulsemesh/thread_ticket.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
+import { encodeThreadPlan, issueTicket } from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
 import {
   awardFirstJobClaim,
   createJobClaim,
@@ -17,7 +17,7 @@ import {
   openMultiRecipientJobOffer,
   verifyAssignmentOffer,
   verifyJobClaim
-} from "../src/pulsemesh/thread_assignment.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_assignment.js";
 
 const ISSUER_SEED = sha256Utf8("pulsemesh-assignment-issuer");
 const EPOCH_PREFIX8 = sha256Utf8("pulsemesh-assignment-epoch").subarray(0, 8);

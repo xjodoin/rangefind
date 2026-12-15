@@ -8,6 +8,8 @@ import { gzipSync } from "node:zlib";
 const ROOT = resolve(process.argv[2] || "examples/basic/public");
 const PORT = Number(process.argv[3] || process.env.PORT || 5178);
 const MIME = {
+  ".mjs": "text/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
@@ -29,7 +31,7 @@ const MIME = {
 };
 // SVG compresses like the text it is; the binary image formats above are
 // already compressed and re-zipping them costs CPU for nothing.
-const GZIP_TYPES = new Set([".html", ".js", ".css", ".json", ".svg", ".txt"]);
+const GZIP_TYPES = new Set([".html", ".js", ".mjs", ".wasm", ".css", ".json", ".svg", ".txt"]);
 
 function parseRange(header, size) {
   const match = /^bytes=(\d*)-(\d*)$/u.exec(String(header || ""));

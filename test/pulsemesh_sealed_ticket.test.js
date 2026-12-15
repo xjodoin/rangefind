@@ -11,21 +11,21 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { THREAD_MODE, THREAD_TRAVEL_MODE } from "../src/pulsemesh/thread_codec.js";
-import { fromHex, sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
-import { utf8Bytes } from "../src/pulsemesh/codec.js";
-import { encodeQr } from "../src/qr.js";
-import { x25519, x25519Base } from "../src/pulsemesh/x25519.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { THREAD_MODE, THREAD_TRAVEL_MODE } from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { fromHex, sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
+import { utf8Bytes } from "../examples/osm-geo/clients/pulsemesh/codec.js";
+import { encodeQr } from "../examples/osm-geo/clients/qr.js";
+import { x25519, x25519Base } from "../examples/osm-geo/clients/pulsemesh/x25519.js";
 import {
   bytesToBase64Url,
   nativeX25519Available,
   x25519PublicKey,
   x25519SharedSecret
-} from "../src/pulsemesh/thread_crypto.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
 import {
   SEAL_ERROR,
   SEAL_FIXED_BYTES,
@@ -43,7 +43,7 @@ import {
   parseDeviceCardUrl,
   sealTicket,
   sealedTicketUrl
-} from "../src/pulsemesh/thread_seal.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_seal.js";
 import {
   classifyThreadArtifact,
   decodeThreadTicket,
@@ -51,7 +51,7 @@ import {
   issueSealedTicket,
   issueTicket,
   verifyThreadTicket
-} from "../src/pulsemesh/thread_ticket.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_ticket.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 const EPOCH32 = fromHex("f44796c8cc1f3fa797104e925812ff052717f3052b5dbcadb0a36db776e0a4d1");

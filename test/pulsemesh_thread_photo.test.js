@@ -16,12 +16,12 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createThreadChannel } from "../src/pulsemesh/thread_session.js";
-import { createThreadPublisher } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber } from "../src/pulsemesh/thread_consume.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createThreadChannel } from "../examples/osm-geo/clients/pulsemesh/thread_session.js";
+import { createThreadPublisher } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
 import {
   STOP_OUTCOME,
   THREAD_MAX_PHOTO_LIST,
@@ -39,7 +39,7 @@ import {
   encodePhotoRequest,
   encodeThreadBodyPreimage,
   encodeThreadLink
-} from "../src/pulsemesh/thread_codec.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
 import {
   PHOTO_CHAIN_ZERO,
   THREAD_MAX_PHOTO_BYTES,
@@ -50,8 +50,8 @@ import {
   photoKeyFor,
   sealPhoto,
   verifyPhotoChain
-} from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8, toHex } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8, toHex } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 const EPOCH32 = sha256Utf8("pulsemesh-thread-photo");

@@ -10,14 +10,14 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { openRouteGraphDir } from "../src/route_graph_node.js";
-import { createMeshSession } from "../src/pulsemesh/session.js";
-import { createLoopbackNetwork } from "../src/pulsemesh/node.js";
-import { createIngestPublisher } from "../src/pulsemesh/ingest.js";
-import { createRouteBackfill, createTomTomProbe, DEFAULT_PROBE_CLASSES } from "../src/pulsemesh/ingest_tomtom.js";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
-import { aggregateSegment } from "../src/pulsemesh/aggregate.js";
-import { parseSegment } from "../src/pulsemesh/codec.js";
+import { openRouteGraphDir } from "../examples/osm-geo/clients/route_graph_node.js";
+import { createMeshSession } from "../examples/osm-geo/clients/pulsemesh/session.js";
+import { createLoopbackNetwork } from "../examples/osm-geo/clients/pulsemesh/node.js";
+import { createIngestPublisher } from "../examples/osm-geo/clients/pulsemesh/ingest.js";
+import { createRouteBackfill, createTomTomProbe, DEFAULT_PROBE_CLASSES } from "../examples/osm-geo/clients/pulsemesh/ingest_tomtom.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { aggregateSegment } from "../examples/osm-geo/clients/pulsemesh/aggregate.js";
+import { parseSegment } from "../examples/osm-geo/clients/pulsemesh/codec.js";
 
 const GRAPH_DIR = "examples/osm-geo/public/route-graph";
 const PROBE_CLASSES = new Set(DEFAULT_PROBE_CLASSES);

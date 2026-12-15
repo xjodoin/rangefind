@@ -26,9 +26,9 @@ import { performance } from "node:perf_hooks";
 import { availableParallelism } from "node:os";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_CONSTANTS } from "../src/pulsemesh/bins.js";
-import { bondSeed, solveBondProof, verifyBondProof } from "../src/pulsemesh/bond.js";
-import { sha256, sha256Utf8 } from "../src/pulsemesh/sha256.js";
+import { DEFAULT_CONSTANTS } from "../examples/osm-geo/clients/pulsemesh/bins.js";
+import { bondSeed, solveBondProof, verifyBondProof } from "../examples/osm-geo/clients/pulsemesh/bond.js";
+import { sha256, sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const SELF = fileURLToPath(import.meta.url);
 

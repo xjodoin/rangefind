@@ -15,9 +15,9 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createThreadPublisher } from "../src/pulsemesh/thread_publish.js";
-import { createThreadSubscriber } from "../src/pulsemesh/thread_consume.js";
-import { estimateArrival } from "../src/pulsemesh/thread_eta.js";
+import { createThreadPublisher } from "../examples/osm-geo/clients/pulsemesh/thread_publish.js";
+import { createThreadSubscriber } from "../examples/osm-geo/clients/pulsemesh/thread_consume.js";
+import { estimateArrival } from "../examples/osm-geo/clients/pulsemesh/thread_eta.js";
 import {
   STOP_OUTCOME,
   STOP_REASON,
@@ -34,9 +34,9 @@ import {
   encodeThreadLink,
   fitStopReasons,
   stopReasonFor
-} from "../src/pulsemesh/thread_codec.js";
-import { generateThreadKeypair, signThread } from "../src/pulsemesh/thread_crypto.js";
-import { sha256Utf8 } from "../src/pulsemesh/sha256.js";
+} from "../examples/osm-geo/clients/pulsemesh/thread_codec.js";
+import { generateThreadKeypair, signThread } from "../examples/osm-geo/clients/pulsemesh/thread_crypto.js";
+import { sha256Utf8 } from "../examples/osm-geo/clients/pulsemesh/sha256.js";
 
 const EPOCH32 = sha256Utf8("pulsemesh-thread-reasons");
 const EPOCH_PREFIX8 = EPOCH32.subarray(0, 8);
