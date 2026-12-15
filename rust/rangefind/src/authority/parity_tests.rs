@@ -651,9 +651,18 @@ fn suggest_routing_matches_js() {
 #[test]
 fn cos_matches_v8_bit_for_bit() {
     let mut checker = Checker::default();
+    // The archived corpus uses Node 24.10 arm64 (fused multiply-add).
+    // Store just the differing V8 outputs from Node 24.10 x64, indexed by
+    // the exact input bits. fdlibm selects the same contract per target.
+    let unfused: Value = serde_json::from_str(include_str!("cos-x64.json")).unwrap();
     for pair in fixture("cos.json").as_array().unwrap() {
         let x = from_bits(&pair[0]);
-        checker.eq("Math.cos", &x, &pair[1], &bits(super::fdlibm::cos(x)));
+        let expected = if cfg!(target_arch = "aarch64") {
+            &pair[1]
+        } else {
+            unfused.get(pair[0].as_str().unwrap()).unwrap_or(&pair[1])
+        };
+        checker.eq("Math.cos", &x, expected, &bits(super::fdlibm::cos(x)));
     }
     checker.finish("Math.cos");
 }
