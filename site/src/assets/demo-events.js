@@ -5,8 +5,11 @@ if (location.origin === "https://rangefind.dev") {
   frame.hidden = true;
   frame.title = "Demo usage metrics";
   frame.referrerPolicy = "no-referrer";
-  frame.sandbox = "allow-scripts";
-  frame.src = "/demo-events.html#" + demo;
+  // GA cannot send from an opaque origin. Keep it on the other origin
+  // so it still cannot read the demo document or the user's search.
+  const metricsOrigin = "https://osm.rangefind.dev";
+  frame.sandbox = "allow-scripts allow-same-origin";
+  frame.src = metricsOrigin + "/demo-events.html#" + demo;
   const ready = new Promise((resolve) =>
     frame.addEventListener("load", resolve, { once: true }),
   );
@@ -14,7 +17,7 @@ if (location.origin === "https://rangefind.dev") {
     "demo-success",
     async () => {
       await ready;
-      frame.contentWindow.postMessage("demo_success", "*");
+      frame.contentWindow.postMessage("demo_success", metricsOrigin);
     },
     { once: true },
   );

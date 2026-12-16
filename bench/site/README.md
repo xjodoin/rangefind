@@ -34,6 +34,13 @@ CHROME_CHANNEL=chrome npm run bench
 
 ## Release verification
 
+When the analytics frame changes, copy the production build of
+`site/_site/demo-events.html` to the OSM public bucket at `demo-events.html`
+with HTML content type and no-cache before deploying Pages. The separate
+origin keeps analytics out of the demo DOM. In Chrome, verify collection
+requests for both demos contain only the clean page path and demo category,
+without search terms or coordinates. The local loader stub cannot test delivery.
+
 Deploy the Rangefind site before publishing the OSM status page so the new
 links resolve. Check the published timestamps and counts against the committed
 manifest. Test the dataset on the OSM URL and the application on /map/ in

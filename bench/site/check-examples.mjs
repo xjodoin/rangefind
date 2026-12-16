@@ -17,6 +17,8 @@ try {
       url.pathname.startsWith("/maplibre-gl@4.7.1/")
     )
       return route.continue();
+    if (url.hostname === "osm.rangefind.dev" && url.pathname === "/demo-events.html")
+      return route.fulfill({ path: "site/_site/demo-events.html" });
     if (url.hostname === "osm.rangefind.dev" && url.pathname !== "/")
       return route.continue();
     if (url.hostname === "www.googletagmanager.com")
@@ -91,9 +93,18 @@ try {
     assert((await events(page)).some((e) => e[1] === "demo_success"));
   }
   await page.goto("https://rangefind.dev/basic/?q=secret");
+  await page.waitForSelector("#out article");
   await page.fill("#q", "range");
   await page.click("button");
   const f = page.frames().find((f) => f.url().includes("demo-events"));
+  assert.equal(new URL(f.url()).origin, "https://osm.rangefind.dev");
+  assert(await f.evaluate(() => {
+    try {
+      return !parent.document;
+    } catch (error) {
+      return error.name === "SecurityError";
+    }
+  }));
   await f.waitForFunction(
     () => window.dataLayer?.some((e) => e[1] === "demo_success"),
     null,
