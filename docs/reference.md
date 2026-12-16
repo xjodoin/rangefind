@@ -1208,13 +1208,15 @@ shared surface), `selection.doc = { index, shard? }` is present and
 `resolveOsmSuggestion(engine, suggestion)` hydrates it into a one-result
 response (`plannerLane: "osmSuggestEntity"`) in a couple of range reads — no
 search. It throws when `selection.doc` is absent; fall back to
-`searchOsmQuery` with `selection.query`/`selection.shards` there.
+`searchOsmQuery` with `selection.query` and `selection.shards`. If the
+suggestion has a verified nearby match (`result.distanceMeters`), pass the
+same `near` location to distinguish namesakes within that shard.
 
 `suggestOsmQuery` also accepts `hydrate: true`: after collapsing and slicing,
 each remaining suggestion's best document is resolved into a real hit on
-`result` (at most one doc per dropdown row — the engine's overfetched inner
-suggest is never hydrated), so a map UI can show distance-annotated place
-previews or drop preview pins per keystroke. Composed suggestions
+`result`, so a map UI can show distances or preview pins. An exact nearby
+name can already have a verified `result` even with hydration disabled.
+The engine checks up to three document pointers to resolve a shared name. Composed suggestions
 (category-locality, collapsed streets) carry no document by design. Advisory
 and fail-open like every hydration path.
 

@@ -1203,11 +1203,10 @@ async function runSearch({ fit = false } = {}) {
     return;
   }
   if (areaBox) params.geo = { box: areaBox };
-  // Anchor plain queries to the user (or the viewport they chose): bare
-  // categories become nearest-first and text search tries the local shard
-  // before the world. Explicit modes — a suggestion's home shard, the area
-  // toggle, a discovery orbit — already carry stronger intent.
-  const anchor = !queryOverride && !areaBox && !hintedShards?.length ? searchAnchor() : null;
+  // A shared name can have several matches inside the suggested shard.
+  // Keep the location that distinguished a nearby venue from other matches.
+  const useAnchor = !hintedShards?.length || selectedSuggestionHint?.nearby;
+  const anchor = !queryOverride && !areaBox && useAnchor ? searchAnchor() : null;
   if (anchor) params.near = { lat: anchor.lat, lon: anchor.lon };
   if (!q && !useArea) {
     setResultsLoading(false);
@@ -1395,7 +1394,7 @@ function chooseSuggestion(suggestion) {
   queryInput.value = query;
   activeQueryOverride = null;
   selectedSuggestionHint = shards.length
-    ? { query, shards: [...shards] }
+    ? { query, shards: [...shards], nearby: Number.isFinite(item.result?.distanceMeters) }
     : null;
   clearButton.hidden = false;
   hideSuggestions();
