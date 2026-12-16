@@ -1,7 +1,7 @@
 <!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Run a static site search over five local documents with Rangefind and WebAssembly. Inspect the query code and build your own JSONL index.">
+<meta name="description" content="Run a static site search over five local documents with Rangefind’s compact browser reader. Inspect the query code and build your own JSONL index.">
 <link rel="canonical" href="https://rangefind.dev/basic/">
 <title>Static site search demo · Rangefind</title>
 <style>
@@ -13,19 +13,19 @@
   small { color: #666; }
 </style>
 <h1>Search a static site with Rangefind</h1>
-<p>Try “static search” or “range”. This browser searches five documents from static files using WebAssembly.</p>
+<p>Try “static search” or “range”. Search five documents from static files. Common text queries use a compact index. Other searches load WebAssembly on demand.</p>
 <p><a href="/docs/">Build your own index</a> · <a href="/docs/query-api/">Query options</a></p>
 <pre>await engine.search({ q: "range", size: 5 })</pre>
 <script type="module" src="/assets/demo-events.js"></script>
 <form id="form">
-  <input aria-label="Search documents" id="q" value="range static search" autofocus>
+  <input aria-label="Search documents" id="q" value="static search" autofocus>
   <button>Search</button>
 </form>
 <div id="out"></div>
 <script type="module">
   import { createSearch } from "./rangefind_wasm.mjs";
 
-  const engine = await createSearch({ baseUrl: new URL("./rangefind/", location.href).href });
+  const engine = await createSearch({ baseUrl: new URL("./text-index/", location.href).href });
   const form = document.querySelector("#form");
   const input = document.querySelector("#q");
   const out = document.querySelector("#out");

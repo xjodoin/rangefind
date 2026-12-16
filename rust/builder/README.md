@@ -78,3 +78,25 @@ downloaded or executed.
 Run `cargo test --locked --manifest-path rust/builder/Cargo.toml` for
 integration tests that build temporary indexes and query them with the
 Rust engine.
+
+## Browser text queries
+
+With the default English/French analyzer the engine checks whether query
+terms occur together. When the first analysis finds no matching documents,
+it tries the other language before spelling correction. Rebuild an index to
+enable this behavior.
+
+For plain text indexes with default analysis, the builder also writes
+checksummed gzip buckets under `browser/`. Publish these files with the
+manifest and serve them as binary data without HTTP content encoding.
+They contain folded vocabulary from indexed fields and a second encoding
+of the scored postings, increasing build size. Set `"browserText": false`
+to omit them. The builder skips this optimization for vectors, filters,
+custom analysis, or more than 50,000 documents, 250,000 terms or 2 million
+postings.
+
+Use the named `createSearch({ baseUrl })` export with a trailing slash over
+HTTPS or localhost. Plain searches with up to six recognized words that
+fold to ASCII can run without loading WebAssembly. Other operations, unknown
+words, and queries that need spelling correction still use the full engine.
+Keep the Wasm file available. Older indexes continue to use Wasm.

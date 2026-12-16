@@ -13,6 +13,7 @@ npm run build:example
 npm run build:osm-demo
 GA_MEASUREMENT_ID=G-TEST PATH_PREFIX=/ npm run build --workspace rangefind-site
 npm run check:seo
+node --test bench/site/check-browser-text.mjs
 npm ci --prefix bench/site
 CHROME_CHANNEL=chrome TEST_ATLAS=1 OSM_STATUS_HTML=../osm-rangefind-index/public/index.html node bench/site/check-examples.mjs
 ```

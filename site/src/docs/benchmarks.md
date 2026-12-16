@@ -10,7 +10,9 @@ order: 13
 
 {{ benchmarkTable | safe }}
 
-Rangefind returned results fastest on the median first query. Pagefind transferred the fewest bytes and found the most target articles in the top five. Orama loaded its full JSON index before the first search.
+Rangefind ranked the requested article first for all 51 titles. It also had the lowest median first-query latency and transferred the fewest bytes. Pagefind found 50 targets in its top five. Orama loaded its full JSON index before the first search.
+
+This run uses Rangefind 1.5.0. [Try compact browser search](/basic/) or [build a compatible index](https://github.com/xjodoin/rangefind/tree/v1.5.0/rust/builder). Its builder writes an additional 2.95 MB of compressed search data for this corpus. The browser downloads only the buckets needed to look up words and score documents, then reads the matching records. Unrecognized words and more complex requests can still trigger the full WebAssembly download. The local test does not measure the cost of multiple requests over a remote connection.
 
 The first query includes loading the engine, opening the index and retrieving up to five matches. The repeat runs the same query again in the same tab. Times and bytes are medians except for the cold p95, the 49th fastest of 51 first queries. The first two columns after the engine count queries where the requested article ranked first or appeared anywhere in the top five.
 

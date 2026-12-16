@@ -42,6 +42,18 @@ type Posting = (usize, usize);
 type Entry = (String, Vec<Posting>);
 pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value) -> Result<()> {
     let langs: Vec<_> = rows.iter().map(|r| language(r, c, a)).collect();
+    let bilingual = c.analysis == json!({});
+    if bilingual {
+        m["search"]["languageFallback"] = json!(true);
+    }
+    let compact = c.browser_text
+        && bilingual
+        && c.facets.is_empty()
+        && c.numbers.is_empty()
+        && c.booleans.is_empty()
+        && c.vectors.is_empty()
+        && rows.len() <= 50000;
+    let mut vocabulary = crate::browser::Vocabulary::new();
     let mut scores = vec![HashMap::<String, f64>::new(); rows.len()];
     let mut fields = Vec::new();
     let mut totals = json!({});
@@ -75,6 +87,13 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
                     text
                 };
                 budget = budget.saturating_sub(text.chars().count() + 1);
+                if compact {
+                    for token in rangefind::analysis::word_matches(&a.fold(&text)) {
+                        if token.word.is_ascii() && token.word.len() <= 64 {
+                            vocabulary.insert(token.word.to_owned());
+                        }
+                    }
+                }
                 let terms = a.tokenize(&text, lang, false);
                 length += terms.len();
                 runs.push(terms);
@@ -121,6 +140,9 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
         for (_, impact) in postings {
             *impact = (*impact as f64 * idf / 10.).round().max(1.) as usize;
         }
+    }
+    if compact && count <= 2_000_000 && entries.len() <= 250_000 {
+        crate::browser::write(out, a, vocabulary, &entries, m)?;
     }
     let mut archive = Archive::new(out.join("terms/packs"), c.pack_bytes)?;
     let mut keys = Vec::new();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.0 — 2026-12-16
+
+- The browser can search eligible static text indexes before loading the full WebAssembly engine. Rebuild with the 1.5.0 JSONL builder and deploy the complete directory, including the new browser files. Use the named `createSearch` export with a directory URL ending in a slash.
+- Default bilingual indexes retry the other language when query terms fail to match together. This recovers French titles such as “Radio France” and keeps search and count consistent.
+- [Compare the browser results](https://rangefind.dev/docs/benchmarks/) or [try the demo](https://rangefind.dev/basic/). Existing indexes and advanced queries still work through WebAssembly.
+
 ## 1.4.0 — 2026-12-16
 
 - Search and autocomplete check nearby venues with the exact name before choosing a distant city. Searches for “Olympia” near Montréal now find the theatre. When city names differ only in accents or case, the reader verifies the leading city's population and checks for a nearby namesake.

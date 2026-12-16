@@ -92,8 +92,12 @@ try {
     }
     assert((await events(page)).some((e) => e[1] === "demo_success"));
   }
+  const basicRequests = [];
+  page.on("request", request => basicRequests.push(new URL(request.url()).pathname));
   await page.goto("https://rangefind.dev/basic/?q=secret");
   await page.waitForSelector("#out article");
+  assert(basicRequests.some(path => path.startsWith("/basic/text-index/browser/")));
+  assert(!basicRequests.some(path => path.endsWith(".wasm")));
   await page.fill("#q", "range");
   await page.click("button");
   const f = page.frames().find((f) => f.url().includes("demo-events"));

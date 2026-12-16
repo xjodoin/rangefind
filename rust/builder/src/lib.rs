@@ -1,4 +1,5 @@
 //! A standalone, in-memory JSONL builder for small static search sites.
+mod browser;
 mod filters;
 mod storage;
 mod suggest;
@@ -59,6 +60,7 @@ pub struct Config {
     pub output: String,
     pub vectors: Vec<vectors::VectorField>,
     pub suggest: bool,
+    pub browser_text: bool,
     pub id_path: String,
     pub url_path: String,
     pub display: Option<Vec<String>>,
@@ -84,6 +86,7 @@ impl Default for Config {
             output: String::new(),
             vectors: vec![],
             suggest: true,
+            browser_text: true,
             id_path: "id".into(),
             url_path: "url".into(),
             display: None,

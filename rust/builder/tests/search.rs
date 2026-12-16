@@ -189,3 +189,36 @@ fn validation_never_replaces_an_existing_output() {
         "unchanged"
     );
 }
+
+#[test]
+fn bilingual_search_retries_only_when_the_primary_terms_do_not_cooccur() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("articles");
+    fs::write(
+        &input,
+        concat!(
+        "{\"id\":1,\"title\":\"Radio France\",\"body\":\"La radio et les nouvelles de Paris\"}\n",
+        "{\"id\":2,\"title\":\"France\",\"body\":\"The history of the country\"}\n",
+        "{\"id\":3,\"title\":\"Radio\",\"body\":\"The history of broadcasting\"}\n"
+    ),
+    )
+    .unwrap();
+    for enabled in [false, true] {
+        let out = tmp.path().join(enabled.to_string());
+        let cfg = Config {
+            browser_text: enabled,
+            ..Config::default()
+        };
+        let manifest = build(&input, &out, &cfg).unwrap();
+        assert_eq!(manifest.get("browserText").is_some(), enabled);
+        let client = engine(&out);
+        assert_eq!(query(&client, json!({"q":"Radio France"})), ["1"]);
+        assert_eq!(
+            client
+                .call_blocking("count", json!({"q":"Radio France"}))
+                .unwrap()["total"],
+            1
+        );
+        assert!(query(&client, json!({"q":"Paris broadcasting","typo":false})).is_empty());
+    }
+}

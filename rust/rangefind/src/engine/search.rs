@@ -887,6 +887,24 @@ impl IndexEngine {
         if plan.alt_plans.is_empty() || plan.base_terms.is_empty() {
             return Ok(Rc::new(plan));
         }
+        // A stem existing somewhere in the corpus does not prove that it
+        // occurs alongside the other words. For bilingual static indexes,
+        // retry the other complete analysis before attempting typo repair.
+        if self.manifest_at(&["search", "languageFallback"]) == true {
+            if self.run_count_search(&plan.base_terms).await?["total"] != 0 {
+                return Ok(Rc::new(plan));
+            }
+            let mut resolved = plan.clone();
+            for alt in &plan.alt_plans {
+                if self.run_count_search(&alt.base_terms).await?["total"] != 0 {
+                    resolved.language = alt.language.clone();
+                    resolved.analyzed_terms = alt.analyzed_terms.clone();
+                    resolved.base_terms = alt.base_terms.clone();
+                    break;
+                }
+            }
+            return Ok(Rc::new(resolved));
+        }
         let present = |found: &[super::index::TermHit], base: &[String]| {
             let set: HashSet<&str> = found.iter().map(|h| h.term.as_str()).collect();
             base.iter().filter(|t| set.contains(t.as_str())).count()

@@ -34,5 +34,9 @@ export function copyClient(dir) {
 if (resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const basic = join(repo, "examples/basic");
   buildExample(join(basic, "public/rangefind"), join(basic, "docs.jsonl"), join(basic, "rangefind.config.json"));
+  // The component examples still use the full index with facets and filters.
+  buildExample(join(basic, "public/text-index"), join(basic, "docs.jsonl"), {
+    display: ["title", "body", "category", "tags", "year", "published", "featured"],
+  });
   copyClient(join(basic, "public"));
 }

@@ -547,6 +547,10 @@ const sessionRegistry = typeof FinalizationRegistry === "function"
  * (`(url, ranges) => Promise<Uint8Array[] | null>`).
  */
 export async function createWasmSearch(options = {}) {
+  return (await openSession(options)).handle;
+}
+
+async function openSession(options) {
   const { wasm, fetch: fetchFn, transport, baseUrl, ...engineOptions } = options;
   const exports = await loadRangefindWasm(wasm);
   const session = new Session(exports, transport || fetchTransport(fetchFn), !transport);
@@ -568,7 +572,19 @@ export async function createWasmSearch(options = {}) {
     if (session.waiters.size) session.owner = handle;
     return pending;
   };
-  handle = {
+
+  handle = searchHandle(opened, call, () => {
+    if (closed) return;
+    closed = true;
+    sessionRegistry?.unregister(session);
+    session.close();
+  });
+  sessionRegistry?.register(handle, session, session);
+  return { handle, call };
+}
+
+function searchHandle(opened, call, close) {
+  return {
     summary: opened.summary,
     ...(opened.manifest ? { manifest: opened.manifest, shards: opened.manifest.shards } : {}),
     search: params => call("search", params),
@@ -628,20 +644,151 @@ export async function createWasmSearch(options = {}) {
       }
     },
     /** Release the engine, its wasm memory and its file handles. In-flight calls still settle. */
-    close: () => {
-      if (closed) return;
-      closed = true;
-      sessionRegistry?.unregister(session);
-      session.close();
-    }
+    close
   };
-  sessionRegistry?.register(handle, session, session);
-  return handle;
+}
+
+// A compact reader for the standalone builder's default bilingual text index.
+// Use the same stems, phrase impacts, document pointers and checksums as Rust.
+// Delegate other profiles, unknown words and advanced requests to Wasm.
+function compactReader(base, manifest, transport) {
+  const parts = new Map(), docs = new Map();
+  const { hashes, stopwords } = manifest.browserText;
+  const hex = bytes => Array.from(bytes, x => x.toString(16).padStart(2, "0")).join("");
+  function cached(cache, key, read) {
+    if (!cache.has(key)) {
+      if (cache.size >= 64) cache.delete(cache.keys().next().value);
+      const task = read().catch(error => { cache.delete(key); throw error; });
+      cache.set(key, task);
+    }
+    return cache.get(key);
+  }
+  async function unpack(bytes, digest) {
+    const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    if (hex(sum) !== digest) throw Error("Rangefind browser index checksum mismatch");
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new Response(stream).json();
+  }
+  function bucket(key) {
+    let hash = 2166136261;
+    for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    const digest = hashes[(hash >>> 0) % hashes.length];
+    return cached(parts, digest, async () => {
+      const [bytes] = await transport(base + "browser/" + digest + ".bin", []);
+      return unpack(bytes, digest);
+    });
+  }
+  function documentAt(index) {
+    return cached(docs, index, async () => {
+      const ptr = manifest.docs.pointers;
+      const [bytes] = await transport(base + ptr.file, [[ptr.dataOffset + 48 * index, 48]]);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const pack = ptr.pack_table[view.getUint32(0, true)];
+      const [body] = await transport(base + "docs/packs/" + pack,
+        [[view.getUint32(4, true), view.getUint32(8, true)]]);
+      const digest = hex(bytes.subarray(16));
+      const row = await unpack(body, digest);
+      if (row.index !== index) throw Error("Rangefind document index mismatch");
+      return row;
+    });
+  }
+  return async function search(params) {
+    if (typeof params?.q !== "string" || Object.keys(params).some(k => !["q", "page", "size"].includes(k))) return;
+    const { page = 1, size = 10 } = params;
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 100) return;
+    const normalized = params.q.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "")
+      .replaceAll("œ", "oe").replaceAll("æ", "ae").replaceAll("ß", "ss");
+    if (/[^\x00-\x7F]/.test(normalized)) return;
+    const words = normalized.match(/[a-z0-9]+/g);
+    if (!words || words.length > 6) return;
+    const forms = await Promise.all(words.map(async word => (await bucket(word))["w" + word]));
+    if (forms.some(pair => !pair)) return;
+    const plans = [0, 1].map(i => [...new Set(forms.map(pair => pair[i]).filter(Boolean))]);
+    const votes = stopwords.map(list => words.filter(word => list.includes(word)).length);
+    if (votes[1] >= 2 && votes[1] > votes[0]) plans.reverse();
+    if (!plans[0].length) return;
+    const terms = new Set();
+    for (const plan of plans) {
+      for (const n of [1, 2, 3]) {
+        for (let i = 0; i + n <= plan.length; i++) terms.add(plan.slice(i, i + n).join("_"));
+      }
+    }
+    const postings = new Map(await Promise.all([...terms].map(async term =>
+      [term, (await bucket(term))["p" + term] || []])));
+    // Evaluate each language independently. An English stem elsewhere in
+    // the index must not prevent a complete French match.
+    let matches;
+    for (const plan of plans) {
+      if (!plan.length) continue;
+      const minimum = plan.length <= 4 ? plan.length : plan.length - 1;
+      const counts = new Map();
+      for (const term of plan) {
+        for (const [id] of postings.get(term)) counts.set(id, (counts.get(id) || 0) + 1);
+      }
+      matches = new Map();
+      for (const [id, count] of counts) if (count >= minimum) matches.set(id, 0);
+      if (matches.size) break;
+    }
+    if (!matches.size) return; // Rust handles spelling corrections.
+    for (const list of postings.values()) {
+      for (const [id, impact] of list) if (matches.has(id)) matches.set(id, matches.get(id) + impact);
+    }
+    const start = (page - 1) * size;
+    const ranked = [...matches].sort(([a, x], [b, y]) => y - x || a - b);
+    const results = await Promise.all(ranked.slice(start, start + size).map(async ([index, score]) =>
+      ({ ...structuredClone(await documentAt(index)), score })));
+    return { total: matches.size, page, size, approximate: false, results,
+      stats: { exact: true, totalExact: true, topKProven: true, plannerLane: "browserText" } };
+  };
 }
 
 /** Map-compatible open: also expose the root manifest and shard descriptors. */
-export function createSearch(options = {}) {
-  return createWasmSearch({ ...options, includeManifest: true });
+export async function createSearch(options = {}) {
+  const base = absoluteBase(options.baseUrl);
+  const open = () => createWasmSearch({ ...options, includeManifest: true });
+  if (!globalThis.crypto?.subtle || !globalThis.DecompressionStream || !globalThis.structuredClone ||
+      !/^https?:\/\/.*\/$/.test(base) || Object.keys(options).some(k => k !== "baseUrl")) return open();
+  const transport = fetchTransport();
+  const response = await transport(base + "manifest.min.json", []);
+  if (!response) return createWasmSearch({ ...options, manifestName: "manifest.json", includeManifest: true });
+  const manifest = JSON.parse(decoder.decode(response[0]));
+  const sessionOptions = { ...options, manifest, includeManifest: true };
+  if (manifest?.browserText?.version !== 1 || "min_rangefind_version" in manifest ||
+      manifest.shards || manifest.generations || manifest.docs?.pointers?.recordBytes !== 48)
+    return createWasmSearch(sessionOptions);
+  const read = compactReader(base, structuredClone(manifest), transport);
+  const summary = { total: manifest.total, features: manifest.features, facets: [], kind: "single" };
+  let fallback, closed = false;
+  const call = async (method, params) => {
+    if (closed) throw Error("Rangefind engine is closed.");
+    active++;
+    try {
+      if (method === "search") {
+        const result = await read(params);
+        if (result) return result;
+      }
+      // Pass the original manifest and raw ABI call through unchanged, even
+      // for methods whose public signature takes more than one argument.
+      fallback ??= openSession(sessionOptions).catch(error => {
+        fallback = undefined;
+        throw error;
+      });
+      return await (await fallback).call(method, params);
+    } finally {
+      active--;
+      if (closed && !active) release();
+    }
+  };
+  let active = 0;
+  function release() {
+    transport.close();
+    fallback?.then(({ handle }) => handle.close(), () => {});
+  }
+  return searchHandle({ summary, manifest }, call, () => {
+    if (closed) return;
+    closed = true;
+    if (!active) release();
+  });
 }
 
 export default createWasmSearch;

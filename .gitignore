@@ -1,6 +1,7 @@
 node_modules/
 dist/
 examples/basic/public/rangefind/
+examples/basic/public/text-index/
 examples/basic/public/runtime.browser.js
 examples/basic/public/rangefind-search.js
 examples/basic/public/rangefind-search.css
