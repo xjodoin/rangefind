@@ -7,7 +7,7 @@ No WebView, local HTTP server, JavaScript engine, or platform channel is require
 
 ## Use the prebuilt SDK
 
-Download [rangefind-1.3.0-mobile.tar.gz](https://github.com/xjodoin/rangefind/releases/download/v1.3.0/rangefind-1.3.0-mobile.tar.gz)
+Download [rangefind-1.4.0-mobile.tar.gz](https://github.com/xjodoin/rangefind/releases/download/v1.4.0/rangefind-1.4.0-mobile.tar.gz)
 and verify it against SHA256SUMS in the release. Extract with `tar -xzf` to preserve
 the iOS framework link. Keep the mobile directory together and use the paths
 below relative to the extracted root. The archive includes both platforms.
@@ -31,6 +31,15 @@ Set `ANDROID_NDK_HOME` to select an NDK. Otherwise the script looks under the
 Android SDK. The Android targets are API 24 or newer. The Swift and Flutter
 packages support iOS 15 or newer. The script takes `host` for a local shared
 library and `all` for all three builds on a Mac.
+
+## Search index upgrades
+
+On open or a later shard lookup, inspect `code` and `minimumVersion` on Swift
+`RangefindClientError`, Kotlin `RangefindException` or Dart `RangefindException`.
+For `RANGEFIND_INDEX_INCOMPATIBLE`, prompt users to install an app update
+that includes the required Rangefind version or later. Retrying the same
+index with the same client cannot resolve the mismatch. The native message
+includes both versions. Published 1.3.0 SDKs predate this check.
 
 ## iOS
 

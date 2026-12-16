@@ -13,6 +13,7 @@ mod deps;
 mod host;
 mod js;
 mod locality;
+mod near_name;
 mod predict;
 mod quality;
 mod search;

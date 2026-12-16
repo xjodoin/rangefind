@@ -376,6 +376,7 @@ class Session {
         else {
           const error = new Error(item.error);
           if (item.code) error.code = item.code;
+          if (item.minimumVersion) error.minimumVersion = item.minimumVersion;
           waiter.reject(error);
         }
       }

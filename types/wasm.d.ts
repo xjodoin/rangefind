@@ -3,6 +3,12 @@
 
 export type WasmTransport = (url: string, ranges: Array<[number, number]>) => Promise<Uint8Array[] | null>;
 
+/** Rejection from opening an incompatible index or loading one of its shards. */
+export interface RangefindIndexCompatibilityError extends Error {
+  code: "RANGEFIND_INDEX_INCOMPATIBLE";
+  minimumVersion: string;
+}
+
 export interface WasmSearchOptions {
   baseUrl?: string;
   /** Module bytes, URL, or a compiled WebAssembly.Module (defaults to the bundled file). */

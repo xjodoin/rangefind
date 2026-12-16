@@ -177,7 +177,11 @@ impl Session {
                 false
             }
             Some(Err(error)) => {
-                done.push(json!({ "op": op, "ok": false, "error": error.message(), "code": error.code() }));
+                let mut reply = json!({ "op": op, "ok": false, "error": error.message(), "code": error.code() });
+                if let Some(version) = error.minimum_version() {
+                    reply["minimumVersion"] = json!(version);
+                }
+                done.push(reply);
                 false
             }
         });

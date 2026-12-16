@@ -35,7 +35,11 @@ class Rangefind internal constructor(private val bindings: Bindings) : Closeable
         val message = JSONObject().put("method", method).put("params", params)
         val response = JSONObject(bindings.request(handle, message.toString()))
         if (!response.getBoolean("ok")) {
-            throw RangefindException(response.optString("error", "Rangefind request failed"))
+            throw RangefindException(
+                response.optString("error", "Rangefind request failed"),
+                response.opt("code") as? String,
+                response.opt("minimumVersion") as? String
+            )
         }
         return if (response.isNull("value")) null else response.get("value")
     }
@@ -48,7 +52,11 @@ class Rangefind internal constructor(private val bindings: Bindings) : Closeable
     }
 }
 
-class RangefindException(message: String) : Exception(message)
+class RangefindException @JvmOverloads constructor(
+    message: String,
+    val code: String? = null,
+    val minimumVersion: String? = null
+) : Exception(message)
 
 internal interface Bindings {
     fun create(): Long

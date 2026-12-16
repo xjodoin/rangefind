@@ -29,6 +29,20 @@ void main() {
   });
 
   group('host ABI and native index', () {
+    test('index upgrade survives the worker boundary', () async {
+      final dir = await Directory.systemTemp.createTemp('rangefind-upgrade');
+      addTearDown(() => dir.delete(recursive: true));
+      await File('${dir.path}/manifest.min.json')
+          .writeAsString('{"min_rangefind_version":"99.0.0"}');
+      await expectLater(
+          Rangefind.open(baseUrl: dir.path, libraryPath: native.path),
+          throwsA(isA<RangefindException>()
+              .having((e) => e.code, 'code', 'RANGEFIND_INDEX_INCOMPATIBLE')
+              .having((e) => e.minimumVersion, 'minimumVersion', '99.0.0')
+              .having(
+                  (e) => e.message, 'message', contains('Update Rangefind'))));
+    });
+
     test('search, suggestions, counts and mixed filter values', () async {
       final engine = await open();
       addTearDown(engine.close);

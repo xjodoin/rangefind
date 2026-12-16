@@ -2,6 +2,24 @@ import XCTest
 import RangefindKit
 
 final class ClientTests: XCTestCase {
+    func testIndexUpgrade() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"min_rangefind_version":"99.0.0"}"#.utf8)
+            .write(to: dir.appendingPathComponent("manifest.min.json"))
+        let engine = RangefindClient()
+        do {
+            _ = try await engine.open(baseURL: dir.path)
+            XCTFail("Expected an upgrade request")
+        } catch let error as RangefindClientError {
+            XCTAssertEqual(error.code, "RANGEFIND_INDEX_INCOMPATIBLE")
+            XCTAssertEqual(error.minimumVersion, "99.0.0")
+            XCTAssertTrue(error.localizedDescription.contains("Update Rangefind"))
+        }
+        await engine.close()
+    }
+
     func testClosedClientCannotBeReopened() async throws {
         let engine = RangefindClient()
         await engine.close()

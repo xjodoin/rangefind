@@ -26,13 +26,29 @@ use std::{
     thread,
 };
 
+// Keep the shared host's error fields across the worker thread and FFI.
+#[derive(Debug)]
+struct Failure(Value);
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self(json!({"ok":false,"error":message}))
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
 #[derive(Default)]
 struct Client {
     search: Option<search::Search>,
     navigation: navigation::Navigation,
 }
 impl Client {
-    fn run(&mut self, input: &str) -> Result<Value, String> {
+    fn run(&mut self, input: &str) -> Result<Value, Failure> {
         let mut body: Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
         if !body.is_object() {
             return Err("Expected request object".into());
@@ -52,7 +68,7 @@ impl Client {
                 Ok(info)
             }
             "init" | "useRouteBase" | "regionFiles" | "route" | "snap" | "device" | "pulseMesh" => {
-                self.navigation.call(method, params)
+                self.navigation.call(method, params).map_err(Failure::from)
             }
             _ => {
                 if matches!(method, "places.search" | "places.suggest")
@@ -70,7 +86,7 @@ impl Client {
         }
     }
 }
-type Job = (String, SyncSender<Result<Value, String>>);
+type Job = (String, SyncSender<Result<Value, Failure>>);
 type Registry = Mutex<HashMap<u64, SyncSender<Job>>>;
 fn handles() -> &'static Registry {
     static HANDLES: OnceLock<Registry> = OnceLock::new();
@@ -119,7 +135,7 @@ fn request(id: u64, input: &str) -> String {
     })();
     match result {
         Ok(value) => json!({"ok":true,"value":value}),
-        Err(error) => json!({"ok":false,"error":error}),
+        Err(Failure(error)) => error,
     }
     .to_string()
 }

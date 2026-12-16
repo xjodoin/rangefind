@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0 — 2026-12-16
+
+- Search and autocomplete check nearby venues with the exact name before choosing a distant city. Searches for “Olympia” near Montréal now find the theatre. When city names differ only in accents or case, the reader verifies the leading city's population and checks for a nearby namesake.
+- Web, Swift, Kotlin and Flutter clients report `RANGEFIND_INDEX_INCOMPATIBLE` with `minimumVersion` when a search manifest requires a newer reader. The message includes the installed and required versions. Handle the error on open and when a search first loads a region.
+- Unmarked indexes retain their existing behavior. Compact search still requires Rangefind 1.3.0 or later. Install 1.4.0 to receive upgrade guidance for future formats.
+
 ## 1.3.0 — 2026-12-16
 
 - Native and WebAssembly readers support street-based address pages, adaptive filter bitmaps, dictionary-compressed pages and compact autocomplete. Existing indexes remain readable. Upgrade readers before publishing these new formats.

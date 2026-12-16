@@ -618,6 +618,20 @@ const { results } = await engine.search({ q: "static search", size: 10 });
 hydrateRows, loadBuildTelemetry, loadIndexOptimizer, loadSegmentManifest,
 loadFacetValues }`.
 
+### Index compatibility
+
+A search manifest can declare `"min_rangefind_version": "1.3.0"` to specify the
+oldest compatible reader. Use a complete semantic version. The engine checks
+each manifest before loading its data, including shards opened on demand.
+Handle both opening and query failures. Incompatible clients receive an error
+with `code === "RANGEFIND_INDEX_INCOMPATIBLE"` and `minimumVersion` set to
+the required version. The message includes the installed version and upgrade
+instructions. An invalid version is a manifest error, not an upgrade request.
+
+Missing declarations preserve legacy behavior. Readers released before
+this check ignore the declaration and can still report a low-level format
+error on first use. Deploy updated readers before switching formats.
+
 ### `createSearch(options)`
 
 | Option | Default | Clamp | Purpose |

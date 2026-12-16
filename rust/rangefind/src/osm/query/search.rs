@@ -822,7 +822,12 @@ async fn search_osm_query_base(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let nearby = parse_nearby_category_intent(&q, &lexicon);
     let intent = if nearby.is_some() { None } else { parse_osm_query_intent(&q, &lexicon) };
     if nearby.is_none() && allows_exact_locality(intent.as_ref()) && possible_locality_query(&q, &lexicon) {
-        if let Some(exact) = exact_locality_hit(ctx, &params).await {
+        if let Some(anchor) = anchor.filter(|_| can_verify_name(ctx, &params) && ctx.has("suggest")) {
+            if let Some(found) = super::near_name::search(ctx, &params, &q, anchor).await {
+                return Ok(found);
+            }
+        }
+        if let Some(exact) = exact_locality_hit(ctx, &params, false).await {
             return Ok(locality_exact_response(&exact.place, &params, &q));
         }
     }
@@ -1342,6 +1347,12 @@ fn allows_exact_locality(intent: Option<&QueryIntent>) -> bool {
     intent.is_none_or(|intent| !intent.has_connector() && intent.category.corrected_from.is_some())
 }
 
+fn can_verify_name(ctx: &Ctx<'_>, params: &Value) -> bool {
+    number_nullish(field(params, "page"), 1.0) == 1.0
+        && !["geo", "near", "filters", "facets", "vector", "sort", "highlight"].iter().any(|key| is_truthy(field(params, key)))
+        && params["includeResults"] != false && params["authority"] != false && params["rerank"] != false && ctx.has("hydrateRows")
+}
+
 struct ExactLocality {
     place: Locality,
     winner: Value,
@@ -1350,11 +1361,8 @@ struct ExactLocality {
 
 // Verify a unique name or a population-weighted locality directly.
 // Never fan out for an optional lookup.
-async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocality> {
-    if number_nullish(field(params, "page"), 1.0) != 1.0
-        || ["geo", "near", "filters", "facets", "vector", "sort", "highlight"].iter().any(|key| is_truthy(field(params, key)))
-        || params["includeResults"] == false || params["authority"] == false || params["rerank"] == false || !ctx.has("hydrateRows")
-    {
+async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value, unique_only: bool) -> Option<ExactLocality> {
+    if !can_verify_name(ctx, params) {
         return None;
     }
     let q = params["q"].as_str()?.trim();
@@ -1377,11 +1385,33 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
     let mut winner = Value::Null;
     let mut local = None;
     let mut unique_at_root = true;
+    let mut population_proof = None;
     if scope.is_empty() {
         let lookup = authority_lookup_cached(ctx, q).await.ok()?;
         if !lookup.is_null() {
-            winner = unique(&lookup["matches"], true)?;
+            winner = match unique(&lookup["matches"], true) {
+                Some(item) => item,
+                None if !unique_only => {
+                    // Multiple spellings may fold together (Paris, París). Only
+                    // accept a sole highest weight backed by live population.
+                    let mut matches = lookup["matches"].as_array()?.iter()
+                        .filter(|item| item["full"] == true && fold_value(item.get("text")) == name)
+                        .collect::<Vec<_>>();
+                    matches.sort_by(|a, b| compare_numbers(number(b.get("weight")), number(a.get("weight"))));
+                    let [best, next, ..] = matches.as_slice() else { return None };
+                    let weight = best["weight"].as_f64()?;
+                    if weight <= next["weight"].as_f64()? || best["count"].as_f64()? <= 1.0 || best["doc"].is_null() {
+                        return None;
+                    }
+                    population_proof = Some(weight);
+                    (*best).clone()
+                }
+                None => return None,
+            };
             unique_at_root = winner["count"].as_f64() == Some(1.0);
+            if unique_only && !unique_at_root {
+                return None;
+            }
             scope = explicit_shard_scope(&winner);
             if scope.len() > 1 {
                 return None;
@@ -1423,7 +1453,7 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
         local = Some(page);
     }
     let unique = winner["count"].as_f64()? == 1.0;
-    if winner["doc"].as_u64().is_none() || (!unique && winner["weight"].as_f64()? <= winner["count"].as_f64()?)
+    if (unique_only && !unique) || winner["doc"].as_u64().is_none() || (!unique && winner["weight"].as_f64()? <= winner["count"].as_f64()?)
         || (regions.is_some() && winner["docShard"].as_str()? != scope.first()?)
     {
         return None;
@@ -1432,7 +1462,8 @@ async fn exact_locality_hit(ctx: &Ctx<'_>, params: &Value) -> Option<ExactLocali
     hydrate_osm_suggestions(ctx, std::slice::from_mut(&mut item)).await;
     let hit = item.get("result")?;
     let kind = hit["type"].as_str()?;
-    if hit["category"] != "place" || !LOCALITY_TYPES.contains(&kind)
+    if population_proof.is_some_and(|weight| hit["population"].as_f64() != Some(weight))
+        || hit["category"] != "place" || !LOCALITY_TYPES.contains(&kind)
         || (matches!(kind, "village" | "hamlet") && (!unique_at_root || !unique))
         || (!hit["index"].is_null() && hit["index"] != winner["doc"])
         || (!winner["docShard"].is_null() && !hit["shard"].is_null() && hit["shard"] != winner["docShard"])
@@ -1753,7 +1784,7 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         && nullish(field(&params, "shards")) && input_offset == original_len
         && allows_exact_locality(intent.as_ref()) && possible_locality_query(&q, &lexicon)
     {
-        exact_locality_hit(ctx, &params).await.filter(|hit| hit.winner["count"].as_f64() == Some(1.0))
+        exact_locality_hit(ctx, &params, true).await
     } else {
         None
     };
@@ -1767,7 +1798,15 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         }
         let size = if has_house_number(&input) { requested_size } else { js_max(32.0, requested_size) };
         request = set(request, vec![("size", num(size))]);
-        (ctx.suggest(request).await?, None)
+        let page = ctx.suggest(request).await?;
+        let destination = match anchor {
+            Some(anchor) if !coverage.is_empty() && input_offset == original_len && intent.is_none()
+                && can_verify_name(ctx, &params) && possible_locality_query(&q, &lexicon) => {
+                super::near_name::verified_destination(ctx, &page, &q, &coverage, anchor).await
+            }
+            _ => None,
+        };
+        (page, destination)
     };
     let mut collapsed = collapse_street_suggestions(&response, &set(params, vec![("size", num(requested_size))]));
     let has_exact = verified.is_some();

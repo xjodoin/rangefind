@@ -8,7 +8,9 @@ import 'package:ffi/ffi.dart';
 
 /// The native engine rejected a request or the worker could not start.
 final class RangefindException implements Exception {
-  const RangefindException(this.message);
+  const RangefindException(this.message, {this.code, this.minimumVersion});
+  final String? code;
+  final String? minimumVersion;
   final String message;
   @override
   String toString() => 'RangefindException: $message';
@@ -58,7 +60,9 @@ final class EngineWorker {
       if (ok) {
         result.complete(value);
       } else {
-        result.completeError(RangefindException(value.toString()));
+        result.completeError(value is RangefindException
+            ? value
+            : RangefindException(value.toString()));
       }
     } else {
       // The VM sends [message, stackTrace] for an unhandled isolate error
@@ -109,8 +113,7 @@ Future<void> _run((SendPort, String?) args) async {
         final value = engine.request(method, params);
         replies.send((id, true, value));
       } catch (e) {
-        replies.send(
-            (id, false, e is RangefindException ? e.message : e.toString()));
+        replies.send((id, false, e is RangefindException ? e : e.toString()));
       }
     }
   } finally {
@@ -162,7 +165,10 @@ final class _Native {
             jsonDecode(output.toDartString()) as Map<String, dynamic>;
         if (response['ok'] != true) {
           throw RangefindException(
-              response['error']?.toString() ?? 'Native request failed');
+            response['error']?.toString() ?? 'Native request failed',
+            code: response['code'] as String?,
+            minimumVersion: response['minimumVersion'] as String?,
+          );
         }
         return response['value'];
       } finally {

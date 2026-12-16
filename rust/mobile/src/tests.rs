@@ -127,3 +127,24 @@ fn two_native_peers_find_each_other() {
         second.peers()
     );
 }
+
+#[test]
+fn incompatible_index_reports_required_version_over_ffi() {
+    let id = rfm_new();
+    let response = call(
+        id,
+        "open",
+        json!({
+            "baseUrl":std::env::temp_dir(),
+            "manifest":{"min_rangefind_version":"99.0.0"}
+        }),
+    );
+    rfm_close(id);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["code"], "RANGEFIND_INDEX_INCOMPATIBLE");
+    assert_eq!(response["minimumVersion"], "99.0.0");
+    assert!(response["error"]
+        .as_str()
+        .unwrap()
+        .contains("Rangefind 99.0.0 or later"));
+}

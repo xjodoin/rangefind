@@ -1,4 +1,4 @@
-use crate::{io::Source, places};
+use crate::{io::Source, places, Failure};
 use rangefind::host::Session;
 use serde_json::{json, Value};
 mod reads;
@@ -11,7 +11,7 @@ pub struct Search {
     shards: Vec<Value>,
 }
 impl Search {
-    pub fn open(mut options: Value) -> Result<(Self, Value), String> {
+    pub fn open(mut options: Value) -> Result<(Self, Value), Failure> {
         let source = Source::new(options["baseUrl"].as_str().ok_or("Missing baseUrl")?)?;
         if source.base.as_str() == "https://osm.rangefind.dev/"
             && options.get("localityHintsUrl").is_none()
@@ -51,7 +51,7 @@ impl Search {
             "license":meta["license"].as_str().unwrap_or("ODbL-1.0"),"summary":result["summary"]});
         Ok((search, info))
     }
-    pub fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+    pub fn call(&mut self, method: &str, mut params: Value) -> Result<Value, Failure> {
         let places = method.starts_with("places.");
         let operation = if places {
             places::prepare(method, &mut params)?
@@ -78,16 +78,22 @@ impl Search {
         let value = match self.finish(op) {
             // A stale overlapping region can be missing a facet file. Retry
             // covering shards independently before failing the whole lookup.
-            Err(e) if method == "places.reverse" && params["shards"].is_null() => {
+            Err(e)
+                if e.0["minimumVersion"].is_null()
+                    && method == "places.reverse"
+                    && params["shards"].is_null() =>
+            {
                 let mut found = None;
                 for id in self.coverage(&params) {
                     params["shards"] = json!([id]);
                     let op = self.session.call(self.engine, operation, params.clone());
-                    if let Ok(page) = self.finish(op) {
-                        if page["results"][0].is_object() {
+                    match self.finish(op) {
+                        Ok(page) if page["results"][0].is_object() => {
                             found = Some(page);
                             break;
                         }
+                        Err(err) if !err.0["minimumVersion"].is_null() => return Err(err),
+                        _ => {}
                     }
                 }
                 found.ok_or(e)?
@@ -141,7 +147,7 @@ impl Search {
         ids.sort_by(|a, b| a.0.total_cmp(&b.0));
         ids.into_iter().take(8).map(|(_, id)| id).collect()
     }
-    fn finish(&mut self, op: u32) -> Result<Value, String> {
+    fn finish(&mut self, op: u32) -> Result<Value, Failure> {
         loop {
             let mut poll = self.session.poll();
             let requests = poll["requests"].as_array().ok_or("Invalid poll")?;
@@ -174,7 +180,14 @@ impl Search {
                 return if done["ok"] == true {
                     Ok(done["value"].take())
                 } else {
-                    Err(done["error"].as_str().unwrap_or("Query failed").into())
+                    let mut failure =
+                        Failure::from(done["error"].as_str().unwrap_or("Query failed"));
+                    for key in ["code", "minimumVersion"] {
+                        if done[key].is_string() {
+                            failure.0[key] = done[key].take();
+                        }
+                    }
+                    Err(failure)
                 };
             }
             if no_reads {

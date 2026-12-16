@@ -17,10 +17,21 @@ class RangefindTest {
         override fun request(handle: Long, json: String): String {
             assertEquals(42L, handle)
             calls++
+            if (JSONObject(json).getString("method") == "upgrade") {
+                return """{"ok":false,"error":"Update Rangefind","code":"RANGEFIND_INDEX_INCOMPATIBLE","minimumVersion":"99.0.0"}"""
+            }
             if (JSONObject(json).getString("method") == "fail") {
                 return """{"ok":false,"error":"unavailable"}"""
             }
             return JSONObject().put("ok", true).put("value", JSONObject(json)).toString()
+        }
+    }
+
+    @Test fun reportsMinimumVersion() {
+        Rangefind(TestBindings()).use { client ->
+            val error = assertThrows(RangefindException::class.java) { client.request("upgrade") }
+            assertEquals("99.0.0", error.minimumVersion)
+            assertEquals("RANGEFIND_INDEX_INCOMPATIBLE", error.code)
         }
     }
 

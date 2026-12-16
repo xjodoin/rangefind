@@ -9,6 +9,7 @@
 pub mod authority_lane;
 pub mod bundles;
 pub mod cache_cost;
+mod compatibility;
 pub mod docs;
 pub mod federation;
 pub mod filters;
@@ -70,6 +71,7 @@ pub(crate) fn open_with_io(io: Rc<io::Io>, base: String, options: EngineOptions,
             Some(manifest) => manifest.clone(),
             None => load_manifest(&io, &base, options.manifest_name.as_deref()).await?,
         };
+        compatibility::check(&manifest)?;
         if manifest.get("shards").map(Value::is_array).unwrap_or(false) {
             let sharded = federation::ShardedEngine::new(manifest, options, base, io, runtime.clone())?;
             return Ok(Engine { kind: EngineKind::Sharded(Rc::new(sharded)), runtime, extensions: Default::default() });

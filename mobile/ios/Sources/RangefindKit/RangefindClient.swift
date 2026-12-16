@@ -7,6 +7,21 @@ public enum RangefindClientError: LocalizedError {
     case invalidRequest
     case invalidResponse
     case native(String)
+    case incompatibleIndex(message: String, minimumVersion: String)
+
+    public var minimumVersion: String? {
+        if case .incompatibleIndex(_, let version) = self { return version }
+        return nil
+    }
+
+    public var code: String? {
+        minimumVersion == nil ? nil : "RANGEFIND_INDEX_INCOMPATIBLE"
+    }
+
+    fileprivate static func failure(_ message: String, _ minimum: String?) -> Self {
+        if let minimum { return .incompatibleIndex(message: message, minimumVersion: minimum) }
+        return .native(message)
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -14,7 +29,7 @@ public enum RangefindClientError: LocalizedError {
         case .closed: return "The Rangefind client is closed."
         case .invalidRequest: return "Rangefind requires valid JSON arguments."
         case .invalidResponse: return "Rangefind returned an invalid response."
-        case .native(let message): return message
+        case .native(let message), .incompatibleIndex(let message, _): return message
         }
     }
 }
@@ -89,7 +104,7 @@ public final class RangefindClient: Sendable {
             throw RangefindClientError.invalidResponse
         }
         guard envelope["ok"] as? Bool == true else {
-            throw RangefindClientError.native(envelope["error"] as? String ?? "Rangefind request failed.")
+            throw RangefindClientError.failure(envelope["error"] as? String ?? "Rangefind request failed.", envelope["minimumVersion"] as? String)
         }
         guard let value = envelope["value"] as? [String: Any] else { throw RangefindClientError.invalidResponse }
         return value
@@ -113,12 +128,15 @@ public final class RangefindClient: Sendable {
 
     private struct Response<Output: Decodable>: Decodable {
         let value: Output
-        private enum Keys: CodingKey { case ok, value, error }
+        private enum Keys: CodingKey { case ok, value, error, minimumVersion }
 
         init(from decoder: Decoder) throws {
             let fields = try decoder.container(keyedBy: Keys.self)
             guard try fields.decode(Bool.self, forKey: .ok) else {
-                throw RangefindClientError.native(try fields.decode(String.self, forKey: .error))
+                throw RangefindClientError.failure(
+                    try fields.decode(String.self, forKey: .error),
+                    try fields.decodeIfPresent(String.self, forKey: .minimumVersion)
+                )
             }
             value = try fields.decode(Output.self, forKey: .value)
         }
