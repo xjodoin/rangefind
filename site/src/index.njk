@@ -42,9 +42,9 @@ description: "Rangefind is a static search engine: BM25F relevance, typo correct
     </div>
   </div>
   <div class="hero__stats">
-    <div class="stat"><div class="stat__value">7.2M</div><div class="stat__label">Wikipedia pages in one index</div></div>
-    <div class="stat"><div class="stat__value">128 ms</div><div class="stat__label">cold two-word query, top-10</div></div>
-    <div class="stat"><div class="stat__value">2.3 MiB</div><div class="stat__label">fetched for it — not 26 GB</div></div>
+    <div class="stat"><div class="stat__value">10,000</div><div class="stat__label">French Wikipedia excerpts</div></div>
+    <div class="stat"><div class="stat__value">{{ engines[0].cold }} ms</div><div class="stat__label">median first title search</div></div>
+    <div class="stat"><div class="stat__value">{{ engines[0].repeat }} ms</div><div class="stat__label">median repeat search</div></div>
     <div class="stat"><div class="stat__value">$0/mo</div><div class="stat__label">servers, licenses, per-query fees</div></div>
   </div>
 </div>
@@ -207,23 +207,23 @@ await rf.search({ q: "byte ranges" });</code></pre>
 
   <div class="band">
     <div class="band__inner">
-      <span class="eyebrow">debug/build-telemetry.json</span>
-      <h2>Historical benchmarks · Rangefind 0.x</h2>
+      <span class="eyebrow">Browser benchmark · Rangefind {{ engines[0].version }}</span>
+      <h2>Finding an article by title</h2>
       <div class="band__cols">
         <div>
           <table class="bench-table">
-            <thead><tr><th>corpus</th><th>docs</th><th>index</th><th>cold query</th></tr></thead>
+            <thead><tr><th>Engine</th><th>Top 5</th><th>Cold</th><th>Repeat</th></tr></thead>
             <tbody>
-              <tr><td>French Wikipedia</td><td class="num">2.75M</td><td>5.3 GB</td><td>7–66 ms</td></tr>
-              <tr><td>English Wikipedia</td><td class="num">7.19M</td><td>9.1 GB</td><td>128 ms · 2.3 MiB</td></tr>
-              <tr><td>OSM Québec (geo)</td><td class="num">6.1M</td><td>9.5 GB</td><td>5–13 ms nearest</td></tr>
-              <tr><td>OSM United States</td><td class="num">32.8M</td><td>11 GB</td><td>7–16 ms nearest</td></tr>
+              {% for row in engines %}
+              <tr><td>{{ row.name }}</td><td class="num">{{ row.top5 }}/{{ row.queries }}</td><td>{{ row.cold }} ms</td><td>{{ row.repeat }} ms</td></tr>
+              {% endfor %}
             </tbody>
           </table>
           <p style="margin-top:0.9rem">
-            Every number comes from committed benchmark scripts you can rerun,
-            with quality checked against Lucene and Tantivy oracles.
-            <a href="{{ '/docs/benchmarks/' | url }}">See the methodology →</a>
+            We searched 10,000 French Wikipedia excerpts in Chrome on localhost.
+            Top 5 counts titles that returned the right article among the first five matches.
+            Times are medians across 51 titles.
+            <a href="{{ '/docs/benchmarks/' | url }}">Compare transfer sizes and see the method →</a>
           </p>
         </div>
         <div>

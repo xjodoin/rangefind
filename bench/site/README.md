@@ -1,8 +1,7 @@
 # Search visibility checks
 
 Run from a full checkout with the Rust and Wasm toolchains in the main README.
-The comparison uses a fixed Git revision of the corpus. Fetch that revision
-first if using a shallow checkout. Browser tests require Chrome or a Playwright
+Browser tests require Chrome or a Playwright
 Chromium install. Omit CHROME_CHANNEL for the latter.
 
 From the repository root, build the same inputs as the Pages workflow.
@@ -24,12 +23,15 @@ to skip the companion site, or TEST_ATLAS to skip the full map and MapLibre.
 The metadata and snippet checks in check:seo work without an OSM connection.
 
 To regenerate the comparison, run the following after building the package.
-This replaces results.json. Inspect the per-query results before updating the
-table in site/src/docs/benchmarks.md.
+Supply the original French Wikipedia JSONL extract or a new snapshot with
+at least 10,000 distinct records containing id, title and body. The runner
+retains 512 Unicode code points of body per record. Check corpusSHA256 in
+results.json to identify the normalized input. The site reads the new results
+directly when rebuilt. Inspect the per-query results before publishing.
 
 ```sh
 cd bench/site
-CHROME_CHANNEL=chrome npm run bench
+CHROME_CHANNEL=chrome npm run bench -- /path/to/frwiki.jsonl
 ```
 
 ## Release verification

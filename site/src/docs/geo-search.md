@@ -1,7 +1,7 @@
 ---
 compatibility: 1.x and 0.x reference
 title: Geo search
-lede: Radius filters, viewport queries, and exact nearest-neighbor over millions of points — from a static file, in single-digit milliseconds.
+lede: Radius filters, viewport queries, and exact nearest-neighbor over millions of points from static files.
 description: Rangefind geo search — static KD trees, near/box/distance-sort/boost queries, text-plus-geo, and the OpenStreetMap integration for building place and address search.
 order: 11
 ---
@@ -30,15 +30,9 @@ await rf.search({ q: "pizza", geo: { near: { lat, lon, radiusMeters: 20000 }, bo
 
 Nearest-neighbor sort is **exact** — the tree search carries early-stop
 proofs, so it visits only the leaves that could contain a closer point.
-Measured on OpenStreetMap corpora: cold nearest queries touch 1–3 leaves and
-run in 7–16 ms whether the index holds 4 million points or 33 million;
-warm queries run in well under a millisecond. Text+geo queries verify the
-geo filter per document through hidden coordinate doc-values, so the two
-lanes always agree exactly.
-
-The tree's branch-paged root keeps the cold footprint tiny: a viewport query
-against a 3.4 GB Québec index transfers a few hundred kilobytes, not the
-tree.
+Text and geo queries check the filter against each document's stored
+coordinates. For viewport searches the client reads the tree branches
+that intersect the visible area.
 
 ## The OpenStreetMap integration
 

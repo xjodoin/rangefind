@@ -1,681 +1,1856 @@
 {
-  "revision": "ee36558f7095776dee9d10b3005234331d7c5665",
+  "measuredAt": "2026-12-16T19:03:13.316Z",
+  "documents": 10000,
+  "corpusSHA256": "ab922958c889d06db1a1e6006ab7b49aef2e3ccdace5ec23725d561e6bfcef06",
+  "versions": {
+    "Rangefind": "1.4.0",
+    "Pagefind": "1.6.0",
+    "Orama": "3.1.18"
+  },
   "cpu": "Apple M4 Pro",
   "browser": "159.0.8154.59",
   "results": {
     "Rangefind": {
-      "top5": 17,
-      "coldMs": 34,
-      "warmMs": 0.2,
-      "bytes": 5181947,
+      "top1": 40,
+      "top5": 40,
+      "coldMs": 40.4,
+      "p95Ms": 56.6,
+      "warmMs": 0.4,
+      "bytes": 5243835,
       "results": [
         {
-          "q": "Benchmarks",
-          "id": "1",
+          "q": "Premier concile œcuménique du Vatican",
+          "id": "709",
           "hits": [
-            "1",
-            "13"
+            "709"
           ],
-          "coldMs": 46.1,
+          "coldMs": 47.7,
+          "warmMs": 0.4,
+          "bytes": 5315829
+        },
+        {
+          "q": "Saint Zacharie  Var",
+          "id": "17203",
+          "hits": [
+            "17203"
+          ],
+          "coldMs": 37.9,
+          "warmMs": 0.3,
+          "bytes": 5243835
+        },
+        {
+          "q": "Architecture  informatique",
+          "id": "9700",
+          "hits": [
+            "9700",
+            "4605",
+            "764",
+            "1980"
+          ],
+          "coldMs": 42.3,
           "warmMs": 0.5,
-          "bytes": 5180923
+          "bytes": 5214362
         },
         {
-          "q": "Build configuration",
-          "id": "2",
+          "q": "Patinage à roulettes",
+          "id": "2619",
           "hits": [
-            "2",
-            "14",
-            "8",
-            "1"
+            "2619"
           ],
-          "coldMs": 34.3,
-          "warmMs": 0.2,
-          "bytes": 5181947
-        },
-        {
-          "q": "CLI   MCP server",
-          "id": "3",
-          "hits": [
-            "3"
-          ],
-          "coldMs": 34,
-          "warmMs": 0.2,
-          "bytes": 5204146
-        },
-        {
-          "q": "Geo search",
-          "id": "4",
-          "hits": [
-            "4",
-            "14",
-            "1",
-            "3",
-            "6"
-          ],
-          "coldMs": 39.1,
-          "warmMs": 0.2,
-          "bytes": 5205822
-        },
-        {
-          "q": "Hosting the index",
-          "id": "5",
-          "hits": [
-            "5",
-            "8",
-            "17",
-            "13",
-            "11"
-          ],
-          "coldMs": 34.4,
-          "warmMs": 0.2,
-          "bytes": 5205810
-        },
-        {
-          "q": "How it works",
-          "id": "6",
-          "hits": [
-            "6",
-            "11",
-            "1",
-            "12"
-          ],
-          "coldMs": 33.8,
-          "warmMs": 0.2,
-          "bytes": 5205455
-        },
-        {
-          "q": "Incremental updates",
-          "id": "7",
-          "hits": [
-            "7",
-            "17",
-            "9",
-            "5",
-            "6"
-          ],
-          "coldMs": 33.7,
-          "warmMs": 0.2,
-          "bytes": 5180419
-        },
-        {
-          "q": "Getting started",
-          "id": "8",
-          "hits": [
-            "8",
-            "5",
-            "15"
-          ],
-          "coldMs": 33.6,
-          "warmMs": 0.2,
-          "bytes": 5205520
-        },
-        {
-          "q": "Multilingual analysis",
-          "id": "9",
-          "hits": [
-            "9",
-            "1"
-          ],
-          "coldMs": 34.5,
+          "coldMs": 38.1,
           "warmMs": 0.3,
-          "bytes": 5205060
+          "bytes": 5212980
         },
         {
-          "q": "Node runtime",
-          "id": "10",
+          "q": "Langues par zone géographique",
+          "id": "1852",
           "hits": [
-            "10",
-            "14",
-            "5",
-            "9",
-            "1"
+            "1852"
           ],
-          "coldMs": 33.3,
-          "warmMs": 0.2,
-          "bytes": 5180460
+          "coldMs": 40.9,
+          "warmMs": 0.4,
+          "bytes": 5299423
         },
         {
-          "q": "Plugins",
-          "id": "11",
+          "q": "Guillaume le Conquérant",
+          "id": "17141",
           "hits": [
-            "11",
-            "16"
+            "17141",
+            "3902",
+            "3579",
+            "3645",
+            "16118"
           ],
-          "coldMs": 36.4,
-          "warmMs": 0.2,
-          "bytes": 5179324
+          "coldMs": 41.5,
+          "warmMs": 0.4,
+          "bytes": 5313429
         },
         {
-          "q": "PulseMesh threads",
-          "id": "12",
+          "q": "Clément V",
+          "id": "17736",
           "hits": [
-            "12",
-            "13"
+            "17736",
+            "5084",
+            "9051"
           ],
-          "coldMs": 33.9,
+          "coldMs": 37.6,
           "warmMs": 0.3,
-          "bytes": 5179037
+          "bytes": 5182936
         },
         {
-          "q": "PulseMesh live traffic",
-          "id": "13",
+          "q": "Le Mesnil Germain",
+          "id": "16115",
+          "hits": [],
+          "coldMs": 45.9,
+          "warmMs": 0.5,
+          "bytes": 5261204
+        },
+        {
+          "q": "Chiffre de Vigenère",
+          "id": "1890",
+          "hits": [],
+          "coldMs": 46.8,
+          "warmMs": 0.7,
+          "bytes": 5244889
+        },
+        {
+          "q": "Télé poubelle",
+          "id": "5167",
           "hits": [
-            "13",
-            "12",
-            "15"
+            "5167"
           ],
-          "coldMs": 34.6,
+          "coldMs": 36.6,
           "warmMs": 0.3,
-          "bytes": 5179608
+          "bytes": 5214317
         },
         {
-          "q": "Query API",
-          "id": "14",
+          "q": "Prince Buster",
+          "id": "2524",
           "hits": [
-            "14",
-            "16",
-            "11",
-            "4",
-            "3"
+            "2524"
           ],
-          "coldMs": 34,
-          "warmMs": 0.2,
-          "bytes": 5205716
+          "coldMs": 35.2,
+          "warmMs": 0.4,
+          "bytes": 5216516
         },
         {
-          "q": "Routing   itineraries",
-          "id": "15",
+          "q": "Radio France",
+          "id": "17366",
+          "hits": [],
+          "coldMs": 40.8,
+          "warmMs": 0.8,
+          "bytes": 5268926
+        },
+        {
+          "q": "Courson  Calvados",
+          "id": "13611",
           "hits": [
-            "15",
-            "4",
-            "12"
+            "13611",
+            "16230"
           ],
-          "coldMs": 34.7,
+          "coldMs": 37.3,
+          "warmMs": 0.4,
+          "bytes": 5224512
+        },
+        {
+          "q": "Fernand Verhaegen",
+          "id": "6738",
+          "hits": [
+            "6738"
+          ],
+          "coldMs": 35.5,
           "warmMs": 0.3,
-          "bytes": 5180298
+          "bytes": 5215854
         },
         {
-          "q": "Search component",
-          "id": "16",
+          "q": "American National Standards Institute",
+          "id": "188",
           "hits": [
-            "16",
-            "11",
-            "2"
+            "188"
           ],
-          "coldMs": 33.1,
-          "warmMs": 0.2,
-          "bytes": 5206321
+          "coldMs": 38.8,
+          "warmMs": 0.4,
+          "bytes": 5277889
         },
         {
-          "q": "Sharded indexes",
-          "id": "17",
+          "q": "Georges Colombier",
+          "id": "9310",
+          "hits": [],
+          "coldMs": 43.1,
+          "warmMs": 0.8,
+          "bytes": 5271204
+        },
+        {
+          "q": "Aleksandr Khalifman",
+          "id": "7783",
           "hits": [
-            "17",
-            "3",
-            "14",
-            "7",
-            "6"
+            "7783"
           ],
-          "coldMs": 33.5,
+          "coldMs": 35.2,
+          "warmMs": 0.3,
+          "bytes": 5210284
+        },
+        {
+          "q": "Picardie  ancienne région administrative",
+          "id": "2316",
+          "hits": [
+            "2316"
+          ],
+          "coldMs": 37.2,
+          "warmMs": 0.3,
+          "bytes": 5249972
+        },
+        {
+          "q": "Coulombs  Calvados",
+          "id": "13605",
+          "hits": [
+            "13605"
+          ],
+          "coldMs": 35.9,
+          "warmMs": 0.3,
+          "bytes": 5224374
+        },
+        {
+          "q": "Carte à puce",
+          "id": "726",
+          "hits": [
+            "726"
+          ],
+          "coldMs": 37.5,
+          "warmMs": 0.3,
+          "bytes": 5217018
+        },
+        {
+          "q": "Table divisée des isotopes",
+          "id": "17990",
+          "hits": [
+            "17990",
+            "17984"
+          ],
+          "coldMs": 42.1,
+          "warmMs": 0.3,
+          "bytes": 5274086
+        },
+        {
+          "q": "Andromède  constellation",
+          "id": "5973",
+          "hits": [
+            "5973",
+            "6032",
+            "6393"
+          ],
+          "coldMs": 40.9,
+          "warmMs": 0.4,
+          "bytes": 5251081
+        },
+        {
+          "q": "Cristal qui songe",
+          "id": "11196",
+          "hits": [
+            "11196",
+            "12191"
+          ],
+          "coldMs": 42.8,
+          "warmMs": 0.4,
+          "bytes": 5274443
+        },
+        {
+          "q": "Liste des communes de la Meuse",
+          "id": "7869",
+          "hits": [
+            "7869"
+          ],
+          "coldMs": 42.3,
+          "warmMs": 0.4,
+          "bytes": 5284703
+        },
+        {
+          "q": "Histoire du Mexique",
+          "id": "1418",
+          "hits": [
+            "1418",
+            "5938",
+            "695",
+            "15259",
+            "8025"
+          ],
+          "coldMs": 40.8,
+          "warmMs": 0.5,
+          "bytes": 5258201
+        },
+        {
+          "q": "Linus Torvalds",
+          "id": "1718",
+          "hits": [
+            "1718",
+            "8253"
+          ],
+          "coldMs": 37.9,
           "warmMs": 0.2,
-          "bytes": 5180851
+          "bytes": 5210908
+        },
+        {
+          "q": "Auferstanden aus Ruinen",
+          "id": "14792",
+          "hits": [
+            "14792"
+          ],
+          "coldMs": 36.3,
+          "warmMs": 0.3,
+          "bytes": 5216386
+        },
+        {
+          "q": "Sun Microsystems",
+          "id": "2910",
+          "hits": [
+            "2910",
+            "18089",
+            "11325",
+            "6469",
+            "6406"
+          ],
+          "coldMs": 37.7,
+          "warmMs": 0.3,
+          "bytes": 5215063
+        },
+        {
+          "q": "Eça de Queiroz",
+          "id": "7001",
+          "hits": [],
+          "coldMs": 43.4,
+          "warmMs": 0.4,
+          "bytes": 5238637
+        },
+        {
+          "q": "Kimi ga yo",
+          "id": "13988",
+          "hits": [
+            "13988"
+          ],
+          "coldMs": 37.5,
+          "warmMs": 0.2,
+          "bytes": 5233837
+        },
+        {
+          "q": "Années 490",
+          "id": "9848",
+          "hits": [
+            "9848",
+            "13448",
+            "9842",
+            "3796",
+            "3828"
+          ],
+          "coldMs": 56.6,
+          "warmMs": 0.8,
+          "bytes": 5285414
+        },
+        {
+          "q": "Masse atomique",
+          "id": "15723",
+          "hits": [
+            "15723",
+            "4707",
+            "6796",
+            "12380",
+            "6147"
+          ],
+          "coldMs": 39.4,
+          "warmMs": 0.3,
+          "bytes": 5240929
+        },
+        {
+          "q": "Ruslan Ponomariov",
+          "id": "7785",
+          "hits": [
+            "7785"
+          ],
+          "coldMs": 35.9,
+          "warmMs": 0.2,
+          "bytes": 5210923
+        },
+        {
+          "q": "René Barjavel",
+          "id": "2633",
+          "hits": [
+            "2633",
+            "11311",
+            "11908"
+          ],
+          "coldMs": 40.4,
+          "warmMs": 0.3,
+          "bytes": 5237172
+        },
+        {
+          "q": "Mont McKinley",
+          "id": "12560",
+          "hits": [
+            "12560",
+            "3419"
+          ],
+          "coldMs": 36.8,
+          "warmMs": 0.3,
+          "bytes": 5191816
+        },
+        {
+          "q": "Ah  My Goddess",
+          "id": "10395",
+          "hits": [
+            "10395"
+          ],
+          "coldMs": 38.5,
+          "warmMs": 0.4,
+          "bytes": 5234120
+        },
+        {
+          "q": "16 septembre",
+          "id": "3820",
+          "hits": [],
+          "coldMs": 44.1,
+          "warmMs": 0.8,
+          "bytes": 5252453
+        },
+        {
+          "q": "42  nombre",
+          "id": "11682",
+          "hits": [],
+          "coldMs": 41.7,
+          "warmMs": 0.5,
+          "bytes": 5246986
+        },
+        {
+          "q": "Canton de Soleure",
+          "id": "12263",
+          "hits": [],
+          "coldMs": 45.9,
+          "warmMs": 0.7,
+          "bytes": 5303550
+        },
+        {
+          "q": "Démographie du Mexique",
+          "id": "6299",
+          "hits": [
+            "6299"
+          ],
+          "coldMs": 37.1,
+          "warmMs": 0.3,
+          "bytes": 5211391
+        },
+        {
+          "q": "Valérian et Laureline",
+          "id": "11128",
+          "hits": [],
+          "coldMs": 46.3,
+          "warmMs": 0.7,
+          "bytes": 5306451
+        },
+        {
+          "q": "Intégrale elliptique",
+          "id": "12553",
+          "hits": [
+            "12553",
+            "15823"
+          ],
+          "coldMs": 37.7,
+          "warmMs": 0.3,
+          "bytes": 5220254
+        },
+        {
+          "q": "Liste d émulateurs d ordinateur",
+          "id": "4054",
+          "hits": [
+            "4054",
+            "4055"
+          ],
+          "coldMs": 40.5,
+          "warmMs": 0.3,
+          "bytes": 5268960
+        },
+        {
+          "q": "Liste des communes de l Eure",
+          "id": "7999",
+          "hits": [
+            "7999",
+            "8004"
+          ],
+          "coldMs": 42.6,
+          "warmMs": 0.5,
+          "bytes": 5313320
+        },
+        {
+          "q": "Puy de Dôme",
+          "id": "7760",
+          "hits": [],
+          "coldMs": 46.4,
+          "warmMs": 0.8,
+          "bytes": 5270190
+        },
+        {
+          "q": "Art nouveau",
+          "id": "249",
+          "hits": [
+            "249",
+            "12652",
+            "11914",
+            "5925",
+            "13753"
+          ],
+          "coldMs": 39.3,
+          "warmMs": 0.4,
+          "bytes": 5235332
+        },
+        {
+          "q": "Yamauchi Fusajirō",
+          "id": "1107",
+          "hits": [
+            "1107",
+            "1376"
+          ],
+          "coldMs": 36.7,
+          "warmMs": 0.3,
+          "bytes": 5216209
+        },
+        {
+          "q": "La Chapelle Yvon",
+          "id": "16070",
+          "hits": [],
+          "coldMs": 48,
+          "warmMs": 0.9,
+          "bytes": 5308528
+        },
+        {
+          "q": "Évaluation économique de la biodiversité",
+          "id": "6660",
+          "hits": [
+            "6660"
+          ],
+          "coldMs": 56.7,
+          "warmMs": 0.3,
+          "bytes": 5267475
+        },
+        {
+          "q": "Années 820",
+          "id": "9752",
+          "hits": [
+            "9752",
+            "12515",
+            "4246",
+            "12529"
+          ],
+          "coldMs": 68.7,
+          "warmMs": 0.7,
+          "bytes": 5256715
+        },
+        {
+          "q": "Réarrangement de Beckmann",
+          "id": "6596",
+          "hits": [
+            "6596"
+          ],
+          "coldMs": 37.3,
+          "warmMs": 0.3,
+          "bytes": 5236440
         }
       ]
     },
     "Pagefind": {
-      "top5": 17,
-      "coldMs": 79.8,
-      "warmMs": 0.9,
-      "bytes": 90156,
+      "top1": 49,
+      "top5": 50,
+      "coldMs": 82.3,
+      "p95Ms": 90.3,
+      "warmMs": 0.8,
+      "bytes": 297282,
       "results": [
         {
-          "q": "Benchmarks",
-          "id": "1",
+          "q": "Premier concile œcuménique du Vatican",
+          "id": "709",
           "hits": [
-            "1",
-            "13"
+            "709"
+          ],
+          "coldMs": 84.6,
+          "warmMs": 1,
+          "bytes": 343015
+        },
+        {
+          "q": "Saint Zacharie  Var",
+          "id": "17203",
+          "hits": [
+            "17203"
+          ],
+          "coldMs": 77.8,
+          "warmMs": 0.7,
+          "bytes": 302138
+        },
+        {
+          "q": "Architecture  informatique",
+          "id": "9700",
+          "hits": [
+            "9700",
+            "764",
+            "4605",
+            "1980"
+          ],
+          "coldMs": 81.5,
+          "warmMs": 0.6,
+          "bytes": 267476
+        },
+        {
+          "q": "Patinage à roulettes",
+          "id": "2619",
+          "hits": [
+            "2619"
+          ],
+          "coldMs": 80.3,
+          "warmMs": 0.6,
+          "bytes": 294113
+        },
+        {
+          "q": "Langues par zone géographique",
+          "id": "1852",
+          "hits": [
+            "1852"
+          ],
+          "coldMs": 79.9,
+          "warmMs": 0.8,
+          "bytes": 296281
+        },
+        {
+          "q": "Guillaume le Conquérant",
+          "id": "17141",
+          "hits": [
+            "17141",
+            "16118",
+            "3579",
+            "3902",
+            "3645"
+          ],
+          "coldMs": 85.1,
+          "warmMs": 1,
+          "bytes": 330559
+        },
+        {
+          "q": "Clément V",
+          "id": "17736",
+          "hits": [
+            "17736",
+            "5381",
+            "9304",
+            "12452",
+            "3716"
+          ],
+          "coldMs": 82,
+          "warmMs": 1.7,
+          "bytes": 271641
+        },
+        {
+          "q": "Le Mesnil Germain",
+          "id": "16115",
+          "hits": [
+            "16115"
+          ],
+          "coldMs": 82.3,
+          "warmMs": 1,
+          "bytes": 316899
+        },
+        {
+          "q": "Chiffre de Vigenère",
+          "id": "1890",
+          "hits": [
+            "1890"
+          ],
+          "coldMs": 84,
+          "warmMs": 0.7,
+          "bytes": 346970
+        },
+        {
+          "q": "Télé poubelle",
+          "id": "5167",
+          "hits": [
+            "5167"
+          ],
+          "coldMs": 85.4,
+          "warmMs": 0.6,
+          "bytes": 267246
+        },
+        {
+          "q": "Prince Buster",
+          "id": "2524",
+          "hits": [
+            "2524"
+          ],
+          "coldMs": 81.8,
+          "warmMs": 0.6,
+          "bytes": 266551
+        },
+        {
+          "q": "Radio France",
+          "id": "17366",
+          "hits": [
+            "17366",
+            "350",
+            "16590",
+            "12071",
+            "9346"
+          ],
+          "coldMs": 85.3,
+          "warmMs": 1.1,
+          "bytes": 304751
+        },
+        {
+          "q": "Courson  Calvados",
+          "id": "13611",
+          "hits": [
+            "13611",
+            "16230"
+          ],
+          "coldMs": 80.3,
+          "warmMs": 0.6,
+          "bytes": 264506
+        },
+        {
+          "q": "Fernand Verhaegen",
+          "id": "6738",
+          "hits": [
+            "6738"
+          ],
+          "coldMs": 80.2,
+          "warmMs": 0.5,
+          "bytes": 265776
+        },
+        {
+          "q": "American National Standards Institute",
+          "id": "188",
+          "hits": [
+            "188"
+          ],
+          "coldMs": 83.9,
+          "warmMs": 0.9,
+          "bytes": 325652
+        },
+        {
+          "q": "Georges Colombier",
+          "id": "9310",
+          "hits": [
+            "9310"
+          ],
+          "coldMs": 79.6,
+          "warmMs": 0.4,
+          "bytes": 259649
+        },
+        {
+          "q": "Aleksandr Khalifman",
+          "id": "7783",
+          "hits": [
+            "7783"
+          ],
+          "coldMs": 80.4,
+          "warmMs": 0.4,
+          "bytes": 268937
+        },
+        {
+          "q": "Picardie  ancienne région administrative",
+          "id": "2316",
+          "hits": [
+            "2316"
+          ],
+          "coldMs": 83.4,
+          "warmMs": 0.8,
+          "bytes": 324904
+        },
+        {
+          "q": "Coulombs  Calvados",
+          "id": "13605",
+          "hits": [
+            "13605"
+          ],
+          "coldMs": 75.4,
+          "warmMs": 0.5,
+          "bytes": 264106
+        },
+        {
+          "q": "Carte à puce",
+          "id": "726",
+          "hits": [
+            "726"
+          ],
+          "coldMs": 78.9,
+          "warmMs": 0.7,
+          "bytes": 297282
+        },
+        {
+          "q": "Table divisée des isotopes",
+          "id": "17990",
+          "hits": [
+            "17990",
+            "17984"
+          ],
+          "coldMs": 89,
+          "warmMs": 1.5,
+          "bytes": 398630
+        },
+        {
+          "q": "Andromède  constellation",
+          "id": "5973",
+          "hits": [
+            "5973",
+            "6032",
+            "6393"
+          ],
+          "coldMs": 80.3,
+          "warmMs": 0.7,
+          "bytes": 267814
+        },
+        {
+          "q": "Cristal qui songe",
+          "id": "11196",
+          "hits": [
+            "11196",
+            "12191"
           ],
           "coldMs": 83.1,
           "warmMs": 0.7,
-          "bytes": 90156
+          "bytes": 295398
         },
         {
-          "q": "Build configuration",
-          "id": "2",
+          "q": "Liste des communes de la Meuse",
+          "id": "7869",
           "hits": [
-            "2",
-            "14",
-            "8",
-            "3",
-            "1"
+            "7869"
           ],
-          "coldMs": 79.6,
-          "warmMs": 0.9,
-          "bytes": 90156
+          "coldMs": 95.5,
+          "warmMs": 2.7,
+          "bytes": 423495
         },
         {
-          "q": "CLI   MCP server",
-          "id": "3",
+          "q": "Histoire du Mexique",
+          "id": "1418",
           "hits": [
-            "3"
+            "1418",
+            "5938",
+            "695",
+            "8025",
+            "16581"
           ],
-          "coldMs": 77.5,
+          "coldMs": 86.4,
+          "warmMs": 1,
+          "bytes": 313490
+        },
+        {
+          "q": "Linus Torvalds",
+          "id": "1718",
+          "hits": [
+            "1718",
+            "8253"
+          ],
+          "coldMs": 80.8,
           "warmMs": 0.5,
-          "bytes": 90156
+          "bytes": 271477
         },
         {
-          "q": "Geo search",
-          "id": "4",
+          "q": "Auferstanden aus Ruinen",
+          "id": "14792",
           "hits": [
-            "4",
-            "14",
-            "1",
-            "17",
-            "6"
+            "14792"
           ],
-          "coldMs": 80.1,
-          "warmMs": 1.2,
-          "bytes": 90156
-        },
-        {
-          "q": "Hosting the index",
-          "id": "5",
-          "hits": [
-            "5",
-            "8",
-            "17",
-            "13",
-            "11"
-          ],
-          "coldMs": 81.2,
-          "warmMs": 1.4,
-          "bytes": 90156
-        },
-        {
-          "q": "How it works",
-          "id": "6",
-          "hits": [
-            "6",
-            "1",
-            "11",
-            "12"
-          ],
-          "coldMs": 80.6,
-          "warmMs": 0.9,
-          "bytes": 90156
-        },
-        {
-          "q": "Incremental updates",
-          "id": "7",
-          "hits": [
-            "7",
-            "9",
-            "5",
-            "17",
-            "6"
-          ],
-          "coldMs": 81.4,
-          "warmMs": 0.8,
-          "bytes": 90156
-        },
-        {
-          "q": "Getting started",
-          "id": "8",
-          "hits": [
-            "8",
-            "5",
-            "15"
-          ],
-          "coldMs": 78.8,
+          "coldMs": 79.7,
           "warmMs": 0.5,
-          "bytes": 90156
+          "bytes": 263945
         },
         {
-          "q": "Multilingual analysis",
-          "id": "9",
+          "q": "Sun Microsystems",
+          "id": "2910",
           "hits": [
-            "9",
-            "1"
+            "2910",
+            "6469",
+            "11325",
+            "18089",
+            "6406"
           ],
-          "coldMs": 79,
+          "coldMs": 80.4,
           "warmMs": 0.5,
-          "bytes": 90156
+          "bytes": 268585
         },
         {
-          "q": "Node runtime",
-          "id": "10",
+          "q": "Eça de Queiroz",
+          "id": "7001",
           "hits": [
-            "10",
-            "14",
-            "5",
-            "9",
-            "1"
+            "7001"
           ],
-          "coldMs": 78.4,
+          "coldMs": 78.7,
           "warmMs": 0.7,
-          "bytes": 90156
+          "bytes": 337332
         },
         {
-          "q": "Plugins",
-          "id": "11",
+          "q": "Kimi ga yo",
+          "id": "13988",
           "hits": [
-            "11",
-            "16"
+            "13988"
+          ],
+          "coldMs": 84.4,
+          "warmMs": 1.4,
+          "bytes": 318430
+        },
+        {
+          "q": "Années 490",
+          "id": "9848",
+          "hits": [
+            "9848",
+            "13448",
+            "7990",
+            "3796",
+            "3828"
+          ],
+          "coldMs": 81.7,
+          "warmMs": 1.3,
+          "bytes": 299996
+        },
+        {
+          "q": "Masse atomique",
+          "id": "15723",
+          "hits": [
+            "15723",
+            "4707",
+            "6147",
+            "14155",
+            "12380"
+          ],
+          "coldMs": 79.4,
+          "warmMs": 0.9,
+          "bytes": 280057
+        },
+        {
+          "q": "Ruslan Ponomariov",
+          "id": "7785",
+          "hits": [
+            "7785"
+          ],
+          "coldMs": 80.5,
+          "warmMs": 0.4,
+          "bytes": 261085
+        },
+        {
+          "q": "René Barjavel",
+          "id": "2633",
+          "hits": [
+            "2633",
+            "11311",
+            "11908"
+          ],
+          "coldMs": 82.9,
+          "warmMs": 0.7,
+          "bytes": 270513
+        },
+        {
+          "q": "Mont McKinley",
+          "id": "12560",
+          "hits": [
+            "12560",
+            "3419"
+          ],
+          "coldMs": 82,
+          "warmMs": 1.3,
+          "bytes": 271145
+        },
+        {
+          "q": "Ah  My Goddess",
+          "id": "10395",
+          "hits": [
+            "10395"
+          ],
+          "coldMs": 84.6,
+          "warmMs": 0.8,
+          "bytes": 299900
+        },
+        {
+          "q": "16 septembre",
+          "id": "3820",
+          "hits": [
+            "3820",
+            "3617",
+            "3812",
+            "9027",
+            "3657"
+          ],
+          "coldMs": 82.4,
+          "warmMs": 1.2,
+          "bytes": 272039
+        },
+        {
+          "q": "42  nombre",
+          "id": "11682",
+          "hits": [
+            "11682",
+            "4792",
+            "11135",
+            "14228",
+            "4881"
+          ],
+          "coldMs": 81.5,
+          "warmMs": 0.9,
+          "bytes": 266661
+        },
+        {
+          "q": "Canton de Soleure",
+          "id": "12263",
+          "hits": [
+            "12263"
+          ],
+          "coldMs": 84.4,
+          "warmMs": 0.9,
+          "bytes": 339397
+        },
+        {
+          "q": "Démographie du Mexique",
+          "id": "6299",
+          "hits": [
+            "6299"
+          ],
+          "coldMs": 83.5,
+          "warmMs": 0.8,
+          "bytes": 307374
+        },
+        {
+          "q": "Valérian et Laureline",
+          "id": "11128",
+          "hits": [
+            "11128",
+            "11131",
+            "11129"
+          ],
+          "coldMs": 83.6,
+          "warmMs": 0.7,
+          "bytes": 321748
+        },
+        {
+          "q": "Intégrale elliptique",
+          "id": "12553",
+          "hits": [
+            "12553",
+            "15823"
           ],
           "coldMs": 79.8,
           "warmMs": 0.5,
-          "bytes": 90156
+          "bytes": 270491
         },
         {
-          "q": "PulseMesh threads",
-          "id": "12",
-          "hits": [
-            "12",
-            "13"
-          ],
-          "coldMs": 78.3,
-          "warmMs": 1,
-          "bytes": 90156
+          "q": "Liste d émulateurs d ordinateur",
+          "id": "4054",
+          "hits": [],
+          "coldMs": 84.4,
+          "warmMs": 2.1,
+          "bytes": 330727
         },
         {
-          "q": "PulseMesh live traffic",
-          "id": "13",
+          "q": "Liste des communes de l Eure",
+          "id": "7999",
           "hits": [
-            "13",
-            "12",
-            "15"
+            "7999",
+            "8004",
+            "92",
+            "5462",
+            "1123"
           ],
-          "coldMs": 82.6,
+          "coldMs": 90.3,
+          "warmMs": 3.7,
+          "bytes": 419939
+        },
+        {
+          "q": "Puy de Dôme",
+          "id": "7760",
+          "hits": [
+            "2320",
+            "7760",
+            "7879",
+            "10147",
+            "10373"
+          ],
+          "coldMs": 86.9,
           "warmMs": 1.1,
-          "bytes": 90156
+          "bytes": 346929
         },
         {
-          "q": "Query API",
-          "id": "14",
+          "q": "Art nouveau",
+          "id": "249",
           "hits": [
-            "14",
-            "16",
-            "11",
-            "4",
-            "3"
+            "249",
+            "12652",
+            "11914",
+            "5925",
+            "13753"
           ],
-          "coldMs": 81.7,
-          "warmMs": 1,
-          "bytes": 90156
+          "coldMs": 83.3,
+          "warmMs": 0.9,
+          "bytes": 273380
         },
         {
-          "q": "Routing   itineraries",
-          "id": "15",
+          "q": "Yamauchi Fusajirō",
+          "id": "1107",
           "hits": [
-            "15",
-            "4",
-            "12"
+            "1107",
+            "1376"
           ],
-          "coldMs": 80.3,
-          "warmMs": 1.2,
-          "bytes": 90156
+          "coldMs": 81.5,
+          "warmMs": 0.5,
+          "bytes": 277543
         },
         {
-          "q": "Search component",
-          "id": "16",
+          "q": "La Chapelle Yvon",
+          "id": "16070",
           "hits": [
-            "16",
-            "11",
-            "2"
+            "16070"
           ],
-          "coldMs": 79.7,
+          "coldMs": 78.4,
           "warmMs": 0.8,
-          "bytes": 90156
+          "bytes": 319016
         },
         {
-          "q": "Sharded indexes",
-          "id": "17",
+          "q": "Évaluation économique de la biodiversité",
+          "id": "6660",
           "hits": [
-            "17",
-            "3",
-            "14",
-            "1",
-            "6"
+            "6660"
           ],
-          "coldMs": 79.7,
-          "warmMs": 1.1,
-          "bytes": 90156
+          "coldMs": 90.9,
+          "warmMs": 0.9,
+          "bytes": 415103
+        },
+        {
+          "q": "Années 820",
+          "id": "9752",
+          "hits": [
+            "9752",
+            "12515",
+            "4246",
+            "12529",
+            "16403"
+          ],
+          "coldMs": 84.3,
+          "warmMs": 0.8,
+          "bytes": 300011
+        },
+        {
+          "q": "Réarrangement de Beckmann",
+          "id": "6596",
+          "hits": [
+            "6596"
+          ],
+          "coldMs": 84.6,
+          "warmMs": 0.8,
+          "bytes": 351191
         }
       ]
     },
     "Orama": {
-      "top5": 17,
-      "coldMs": 15.4,
-      "warmMs": 0,
-      "bytes": 804686,
+      "top1": 19,
+      "top5": 28,
+      "coldMs": 331.3,
+      "p95Ms": 357.2,
+      "warmMs": 1.2,
+      "bytes": 38225654,
       "results": [
         {
-          "q": "Benchmarks",
-          "id": "1",
+          "q": "Premier concile œcuménique du Vatican",
+          "id": "709",
           "hits": [
-            "1",
-            "13"
+            "17583",
+            "8816",
+            "12580",
+            "8422",
+            "13646"
           ],
-          "coldMs": 17.2,
-          "warmMs": 0,
-          "bytes": 804686
+          "coldMs": 336.9,
+          "warmMs": 8,
+          "bytes": 38225654
         },
         {
-          "q": "Build configuration",
-          "id": "2",
+          "q": "Saint Zacharie  Var",
+          "id": "17203",
           "hits": [
-            "2",
-            "17",
-            "8",
-            "1",
-            "3"
+            "17356",
+            "10413",
+            "16977",
+            "6167",
+            "16358"
           ],
-          "coldMs": 15.3,
+          "coldMs": 323,
+          "warmMs": 1.6,
+          "bytes": 38225654
+        },
+        {
+          "q": "Architecture  informatique",
+          "id": "9700",
+          "hits": [
+            "9700",
+            "176",
+            "1493",
+            "4711",
+            "2303"
+          ],
+          "coldMs": 327.3,
+          "warmMs": 0.3,
+          "bytes": 38225654
+        },
+        {
+          "q": "Patinage à roulettes",
+          "id": "2619",
+          "hits": [
+            "573",
+            "986",
+            "8330",
+            "1855",
+            "155"
+          ],
+          "coldMs": 354,
+          "warmMs": 23.8,
+          "bytes": 38225654
+        },
+        {
+          "q": "Langues par zone géographique",
+          "id": "1852",
+          "hits": [
+            "2475",
+            "14003",
+            "16837",
+            "4659",
+            "1205"
+          ],
+          "coldMs": 327.8,
+          "warmMs": 7.9,
+          "bytes": 38225654
+        },
+        {
+          "q": "Guillaume le Conquérant",
+          "id": "17141",
+          "hits": [
+            "5000",
+            "17883",
+            "2742",
+            "1807",
+            "6778"
+          ],
+          "coldMs": 357.2,
+          "warmMs": 12.3,
+          "bytes": 38225654
+        },
+        {
+          "q": "Clément V",
+          "id": "17736",
+          "hits": [
+            "3123",
+            "3170",
+            "6642",
+            "3159",
+            "15267"
+          ],
+          "coldMs": 346.5,
+          "warmMs": 7.6,
+          "bytes": 38225654
+        },
+        {
+          "q": "Le Mesnil Germain",
+          "id": "16115",
+          "hits": [
+            "5000",
+            "17883",
+            "2742",
+            "1807",
+            "6778"
+          ],
+          "coldMs": 351,
+          "warmMs": 10.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Chiffre de Vigenère",
+          "id": "1890",
+          "hits": [
+            "8745",
+            "851",
+            "7943",
+            "15776",
+            "1890"
+          ],
+          "coldMs": 351,
+          "warmMs": 16,
+          "bytes": 38225654
+        },
+        {
+          "q": "Télé poubelle",
+          "id": "5167",
+          "hits": [
+            "5167",
+            "15298",
+            "2984",
+            "2990",
+            "2624"
+          ],
+          "coldMs": 322.1,
+          "warmMs": 0.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "Prince Buster",
+          "id": "2524",
+          "hits": [
+            "2524",
+            "12554",
+            "2400",
+            "12563",
+            "12320"
+          ],
+          "coldMs": 325,
+          "warmMs": 0.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "Radio France",
+          "id": "17366",
+          "hits": [
+            "12120",
+            "2291",
+            "16984",
+            "2578",
+            "2625"
+          ],
+          "coldMs": 324,
+          "warmMs": 1,
+          "bytes": 38225654
+        },
+        {
+          "q": "Courson  Calvados",
+          "id": "13611",
+          "hits": [
+            "13611",
+            "544",
+            "16191",
+            "16278",
+            "16301"
+          ],
+          "coldMs": 319.7,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Fernand Verhaegen",
+          "id": "6738",
+          "hits": [
+            "6738",
+            "7002",
+            "9244",
+            "10663",
+            "9398"
+          ],
+          "coldMs": 322,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "CLI   MCP server",
-          "id": "3",
+          "q": "American National Standards Institute",
+          "id": "188",
           "hits": [
-            "3",
-            "5",
-            "15",
-            "13",
-            "11"
+            "5118",
+            "8609",
+            "188",
+            "1992",
+            "6772"
           ],
-          "coldMs": 15.4,
+          "coldMs": 336.7,
+          "warmMs": 0.7,
+          "bytes": 38225654
+        },
+        {
+          "q": "Georges Colombier",
+          "id": "9310",
+          "hits": [
+            "13588",
+            "13587",
+            "9310",
+            "9519",
+            "13316"
+          ],
+          "coldMs": 324,
           "warmMs": 0,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Geo search",
-          "id": "4",
+          "q": "Aleksandr Khalifman",
+          "id": "7783",
           "hits": [
-            "4",
-            "16",
-            "2",
-            "17",
-            "15"
+            "7783",
+            "14795",
+            "9659",
+            "7680"
           ],
-          "coldMs": 15.1,
+          "coldMs": 316.9,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Hosting the index",
-          "id": "5",
+          "q": "Picardie  ancienne région administrative",
+          "id": "2316",
           "hits": [
-            "11",
-            "5",
-            "17",
-            "7",
-            "2"
+            "2316",
+            "1558",
+            "14346",
+            "392",
+            "6444"
           ],
-          "coldMs": 14.8,
+          "coldMs": 319,
+          "warmMs": 1.8,
+          "bytes": 38225654
+        },
+        {
+          "q": "Coulombs  Calvados",
+          "id": "13605",
+          "hits": [
+            "13605",
+            "544",
+            "16191",
+            "16278",
+            "16301"
+          ],
+          "coldMs": 323.7,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Carte à puce",
+          "id": "726",
+          "hits": [
+            "573",
+            "986",
+            "8330",
+            "1855",
+            "155"
+          ],
+          "coldMs": 355.3,
+          "warmMs": 22.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "Table divisée des isotopes",
+          "id": "17990",
+          "hits": [
+            "7943",
+            "17990",
+            "966",
+            "17984",
+            "9610"
+          ],
+          "coldMs": 328.7,
+          "warmMs": 5.6,
+          "bytes": 38225654
+        },
+        {
+          "q": "Andromède  constellation",
+          "id": "5973",
+          "hits": [
+            "5973",
+            "6032",
+            "6393",
+            "5761",
+            "5869"
+          ],
+          "coldMs": 324.9,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "How it works",
-          "id": "6",
+          "q": "Cristal qui songe",
+          "id": "11196",
           "hits": [
-            "6",
-            "15",
-            "1",
-            "4",
-            "12"
+            "14275",
+            "11196",
+            "10306",
+            "14534",
+            "12975"
           ],
-          "coldMs": 15.6,
-          "warmMs": 0,
-          "bytes": 804686
+          "coldMs": 324,
+          "warmMs": 3,
+          "bytes": 38225654
         },
         {
-          "q": "Incremental updates",
-          "id": "7",
+          "q": "Liste des communes de la Meuse",
+          "id": "7869",
           "hits": [
-            "7",
-            "9",
-            "3",
-            "5",
-            "2"
+            "7943",
+            "966",
+            "16086",
+            "1902",
+            "8745"
           ],
-          "coldMs": 15.6,
+          "coldMs": 348.3,
+          "warmMs": 22,
+          "bytes": 38225654
+        },
+        {
+          "q": "Histoire du Mexique",
+          "id": "1418",
+          "hits": [
+            "17583",
+            "8816",
+            "12580",
+            "993",
+            "13646"
+          ],
+          "coldMs": 325.1,
+          "warmMs": 7.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "Linus Torvalds",
+          "id": "1718",
+          "hits": [
+            "1718",
+            "8253"
+          ],
+          "coldMs": 322.7,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Getting started",
-          "id": "8",
+          "q": "Auferstanden aus Ruinen",
+          "id": "14792",
           "hits": [
-            "8"
+            "14792",
+            "355",
+            "13064",
+            "12660",
+            "6709"
           ],
-          "coldMs": 15.2,
-          "warmMs": 0,
-          "bytes": 804686
+          "coldMs": 320.3,
+          "warmMs": 0.5,
+          "bytes": 38225654
         },
         {
-          "q": "Multilingual analysis",
-          "id": "9",
+          "q": "Sun Microsystems",
+          "id": "2910",
           "hits": [
-            "9",
-            "1",
-            "7",
-            "2",
-            "6"
+            "2910",
+            "13121",
+            "18089",
+            "6469",
+            "11325"
           ],
-          "coldMs": 15.6,
+          "coldMs": 317.9,
+          "warmMs": 0.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "Eça de Queiroz",
+          "id": "7001",
+          "hits": [
+            "8745",
+            "851",
+            "7943",
+            "15776",
+            "14231"
+          ],
+          "coldMs": 334.8,
+          "warmMs": 16.1,
+          "bytes": 38225654
+        },
+        {
+          "q": "Kimi ga yo",
+          "id": "13988",
+          "hits": [
+            "1255",
+            "12860",
+            "13988",
+            "17609",
+            "3361"
+          ],
+          "coldMs": 320,
+          "warmMs": 1.7,
+          "bytes": 38225654
+        },
+        {
+          "q": "Années 490",
+          "id": "9848",
+          "hits": [
+            "9848",
+            "13448",
+            "1625",
+            "9842",
+            "7990"
+          ],
+          "coldMs": 345.5,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Masse atomique",
+          "id": "15723",
+          "hits": [
+            "15723",
+            "14155",
+            "6147",
+            "6917",
+            "15738"
+          ],
+          "coldMs": 329.6,
+          "warmMs": 0.3,
+          "bytes": 38225654
+        },
+        {
+          "q": "Ruslan Ponomariov",
+          "id": "7785",
+          "hits": [
+            "7785",
+            "8703"
+          ],
+          "coldMs": 340.3,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Node runtime",
-          "id": "10",
+          "q": "René Barjavel",
+          "id": "2633",
           "hits": [
-            "10",
-            "9",
-            "15",
-            "5",
-            "14"
+            "2633",
+            "12434",
+            "13087",
+            "11892",
+            "2585"
           ],
-          "coldMs": 16.6,
-          "warmMs": 0,
-          "bytes": 804686
-        },
-        {
-          "q": "Plugins",
-          "id": "11",
-          "hits": [
-            "11",
-            "16"
-          ],
-          "coldMs": 15.4,
-          "warmMs": 0,
-          "bytes": 804686
-        },
-        {
-          "q": "PulseMesh threads",
-          "id": "12",
-          "hits": [
-            "12",
-            "13",
-            "6",
-            "15"
-          ],
-          "coldMs": 15.9,
+          "coldMs": 324.7,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "PulseMesh live traffic",
-          "id": "13",
+          "q": "Mont McKinley",
+          "id": "12560",
           "hits": [
-            "13",
-            "12",
-            "15",
-            "5",
-            "16"
+            "13868",
+            "17358",
+            "17250",
+            "16203",
+            "12560"
           ],
-          "coldMs": 15.3,
-          "warmMs": 0,
-          "bytes": 804686
+          "coldMs": 345.3,
+          "warmMs": 0.6,
+          "bytes": 38225654
         },
         {
-          "q": "Query API",
-          "id": "14",
+          "q": "Ah  My Goddess",
+          "id": "10395",
           "hits": [
-            "14",
-            "16",
-            "5",
-            "3",
-            "11"
+            "12027",
+            "1977",
+            "14418",
+            "8717",
+            "5342"
           ],
-          "coldMs": 15,
+          "coldMs": 335.4,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "16 septembre",
+          "id": "3820",
+          "hits": [
+            "7037",
+            "3340",
+            "7661",
+            "7659",
+            "7978"
+          ],
+          "coldMs": 334.9,
+          "warmMs": 1.2,
+          "bytes": 38225654
+        },
+        {
+          "q": "42  nombre",
+          "id": "11682",
+          "hits": [
+            "9857",
+            "14738",
+            "11682",
+            "17050",
+            "14737"
+          ],
+          "coldMs": 329.2,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Canton de Soleure",
+          "id": "12263",
+          "hits": [
+            "851",
+            "8745",
+            "7943",
+            "15776",
+            "14231"
+          ],
+          "coldMs": 344.4,
+          "warmMs": 18.3,
+          "bytes": 38225654
+        },
+        {
+          "q": "Démographie du Mexique",
+          "id": "6299",
+          "hits": [
+            "17583",
+            "8816",
+            "12580",
+            "13646",
+            "17099"
+          ],
+          "coldMs": 338.2,
+          "warmMs": 9.1,
+          "bytes": 38225654
+        },
+        {
+          "q": "Valérian et Laureline",
+          "id": "11128",
+          "hits": [
+            "11098",
+            "6343",
+            "3858",
+            "8628",
+            "17591"
+          ],
+          "coldMs": 342.9,
+          "warmMs": 8.8,
+          "bytes": 38225654
+        },
+        {
+          "q": "Intégrale elliptique",
+          "id": "12553",
+          "hits": [
+            "12553",
+            "13729",
+            "17095",
+            "14329",
+            "14560"
+          ],
+          "coldMs": 331.2,
           "warmMs": 0.1,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Routing   itineraries",
-          "id": "15",
+          "q": "Liste d émulateurs d ordinateur",
+          "id": "4054",
           "hits": [
-            "15",
-            "4",
-            "17",
-            "1",
-            "12"
+            "5535",
+            "15080",
+            "9797",
+            "7153",
+            "7151"
           ],
-          "coldMs": 15.9,
+          "coldMs": 363.7,
+          "warmMs": 26.9,
+          "bytes": 38225654
+        },
+        {
+          "q": "Liste des communes de l Eure",
+          "id": "7999",
+          "hits": [
+            "966",
+            "7943",
+            "1823",
+            "1771",
+            "5291"
+          ],
+          "coldMs": 377.7,
+          "warmMs": 35.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Puy de Dôme",
+          "id": "7760",
+          "hits": [
+            "8745",
+            "851",
+            "7943",
+            "2320",
+            "15776"
+          ],
+          "coldMs": 336.3,
+          "warmMs": 15.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Art nouveau",
+          "id": "249",
+          "hits": [
+            "11355",
+            "249",
+            "4649",
+            "5252",
+            "4284"
+          ],
+          "coldMs": 331.3,
+          "warmMs": 0.9,
+          "bytes": 38225654
+        },
+        {
+          "q": "Yamauchi Fusajirō",
+          "id": "1107",
+          "hits": [
+            "1107",
+            "1376",
+            "2794"
+          ],
+          "coldMs": 320,
           "warmMs": 0,
-          "bytes": 804686
+          "bytes": 38225654
         },
         {
-          "q": "Search component",
-          "id": "16",
+          "q": "La Chapelle Yvon",
+          "id": "16070",
           "hits": [
-            "16",
-            "4",
-            "2",
-            "9",
-            "11"
+            "16086",
+            "17913",
+            "1902",
+            "12902",
+            "16089"
           ],
-          "coldMs": 14.6,
-          "warmMs": 0,
-          "bytes": 804686
+          "coldMs": 337.4,
+          "warmMs": 10.1,
+          "bytes": 38225654
         },
         {
-          "q": "Sharded indexes",
-          "id": "17",
+          "q": "Évaluation économique de la biodiversité",
+          "id": "6660",
           "hits": [
-            "17",
-            "9",
-            "3",
-            "7",
-            "4"
+            "16086",
+            "1902",
+            "8745",
+            "7943",
+            "16843"
           ],
-          "coldMs": 14.5,
-          "warmMs": 0.1,
-          "bytes": 804686
+          "coldMs": 353.4,
+          "warmMs": 22.7,
+          "bytes": 38225654
+        },
+        {
+          "q": "Années 820",
+          "id": "9752",
+          "hits": [
+            "9752",
+            "12515",
+            "1625",
+            "8263",
+            "4246"
+          ],
+          "coldMs": 341.9,
+          "warmMs": 0.5,
+          "bytes": 38225654
+        },
+        {
+          "q": "Réarrangement de Beckmann",
+          "id": "6596",
+          "hits": [
+            "8745",
+            "851",
+            "7943",
+            "15776",
+            "14231"
+          ],
+          "coldMs": 348,
+          "warmMs": 15.8,
+          "bytes": 38225654
         }
       ]
     }

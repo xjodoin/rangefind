@@ -118,6 +118,23 @@ export default function (eleventyConfig) {
     return [name, source.replace('import("/map/', 'import("https://rangefind.dev/map/') + "console.log(await example());"];
   })));
 
+  // Publish the same run in the homepage, comparison and agent guide.
+  const report = JSON.parse(readFileSync(resolve(siteDir, "../bench/site/results.json"), "utf8"));
+  const engines = Object.entries(report.results).map(([name, row]) => ({
+    name, version: report.versions[name], queries: row.results.length,
+    top1: row.top1, top5: row.top5, cold: row.coldMs, repeat: row.warmMs, p95: row.p95Ms,
+    bytes: row.bytes.toLocaleString("en-US"),
+  }));
+  const benchmarkTable = [
+    `Measured on ${report.measuredAt.slice(0, 10)} in Chrome ${report.browser} on an ${report.cpu}.`,
+    "",
+    "| Engine | First | Top 5 | Cold | Cold p95 | Repeat | Cold bytes |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
+    ...engines.map(r => `| ${r.name} ${r.version} | ${r.top1}/${r.queries} | ${r.top5}/${r.queries} | ${r.cold} ms | ${r.p95} ms | ${r.repeat} ms | ${r.bytes} |`),
+  ].join("\n");
+  eleventyConfig.addGlobalData("benchmarkTable", benchmarkTable);
+  eleventyConfig.addGlobalData("engines", engines);
+
   // llms-full.txt: every docs page as raw Markdown (front matter stripped,
   // title/lede promoted to a heading), in nav order.
   eleventyConfig.addGlobalData("llmsFullDocs", () => {
@@ -135,7 +152,7 @@ export default function (eleventyConfig) {
       if (!version) throw new Error("Missing compatibility in " + file);
       const slug = file === "index.md" ? "" : file.replace(/\.md$/u, "/");
       const canonical = "https://rangefind.dev/docs/" + slug;
-      pages.push({ order, text: `## ${title}\n\n${version} · ${canonical}\n\n${lede ? `> ${lede}\n\n` : ""}${match[2].trim()}` });
+      pages.push({ order, text: `## ${title}\n\n${version} · ${canonical}\n\n${lede ? `> ${lede}\n\n` : ""}${match[2].trim().replace("{{ benchmarkTable | safe }}", benchmarkTable)}` });
     }
     return pages.sort((a, b) => a.order - b.order).map(page => page.text).join("\n\n---\n\n");
   });

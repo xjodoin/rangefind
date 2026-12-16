@@ -196,3 +196,27 @@ const cliGuide = read(resolve(siteRoot, "docs/cli-mcp/index.html"));
 for (const pin of ["rangefind@0.6.2", "rangefind-mcp@0.3.2"]) {
   assert.ok(cliGuide.includes(`<!--email_off-->${pin}<!--/email_off-->`));
 }
+
+const benchmark = JSON.parse(read("bench/site/results.json"));
+const comparison = pages.get("/docs/benchmarks/");
+assert.equal(benchmark.documents, 10000);
+for (const output of [home, comparison, full]) {
+  assert.doesNotMatch(output, /Historical benchmarks|Historical 0\.x measurements|7–66 ms|17 title queries|benchmarkTable/u);
+}
+const targets = benchmark.results.Rangefind.results.map(({ id, q }) => [id, q]);
+assert.equal(new Set(targets.map(([id]) => id)).size, 51);
+for (const [name, stats] of Object.entries(benchmark.results)) {
+  assert.deepEqual(stats.results.map(({ id, q }) => [id, q]), targets);
+  assert.equal(stats.top5, stats.results.filter(row => row.hits.includes(row.id)).length);
+  assert.equal(stats.top1, stats.results.filter(row => row.hits[0] === row.id).length);
+  for (const key of ["bytes", "coldMs", "warmMs"]) {
+    const values = stats.results.map(row => row[key]).sort((a, b) => a - b);
+    assert.equal(values[25], stats[key]);
+    if (key === "coldMs") assert.equal(values[48], stats.p95Ms);
+  }
+  for (const output of [home, comparison, full]) {
+    assert.ok(output.includes(stats.top5 + "/51") && output.includes(stats.coldMs + " ms"), name);
+  }
+  assert.ok(full.includes(name + " " + benchmark.versions[name]));
+  assert.ok(comparison.includes(stats.bytes.toLocaleString("en-US")));
+}

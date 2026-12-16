@@ -24,10 +24,9 @@ A query for `harbor lights` costs roughly:
    terms; early termination stops as soon as the top-k is provably correct.
 4. **Documents** — range-read the payloads for the ten winners.
 
-On a 7.2M-page English Wikipedia index, that whole cold sequence is
-~128 ms and 2.3 MiB for a two-word query — and single-term queries run
-7–66 ms. Warm queries reuse cached directory pages and often touch one
-request, or none.
+Repeat searches can reuse cached directory pages and postings. The
+[browser comparison](/docs/benchmarks/) measures the difference between
+first and repeat searches on French Wikipedia excerpts.
 
 ## What's in the index directory
 
@@ -67,8 +66,7 @@ documents in worker threads and spills postings into bounded immutable
 segments; a reduce pass merges segments into the final packs; sidecar passes
 write facets, doc-values, geo trees, vectors, autocomplete, and typo
 structures. Every phase checkpoints, so an interrupted build resumes instead
-of restarting — 2.75M French Wikipedia pages build in about 10 minutes on a
-laptop with peak memory under 5 GB.
+of restarting.
 
 ## Relevance
 
