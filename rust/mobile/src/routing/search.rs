@@ -245,6 +245,38 @@ struct Link {
     cost: u64,
     kind: Kind,
 }
+// Cache immutable child links, never a route or a live cost. Bucket
+// determines both class factors and bans. All remaining static access
+// restrictions participate in the key. Dirty traffic bypasses this table.
+#[derive(Hash, Eq, PartialEq)]
+struct ExpansionKey {
+    level: usize,
+    from: u32,
+    to: u32,
+    cost: u64,
+    bucket: usize,
+    mask: u32,
+    vehicle: [u32; 4],
+}
+#[derive(Default)]
+pub(super) struct Expansions {
+    paths: HashMap<ExpansionKey, Box<[Link]>>,
+    links: usize,
+}
+impl Expansions {
+    fn insert(&mut self, key: ExpansionKey, links: Vec<Link>) {
+        if links.is_empty() || links.len() > 4096 {
+            return;
+        }
+        if self.paths.len() >= 1024 || self.links + links.len() > 16384 {
+            self.paths.clear();
+            self.links = 0;
+        }
+        self.links += links.len();
+        self.paths.insert(key, links.into_boxed_slice());
+    }
+}
+
 #[derive(Default)]
 struct Search {
     queue: BinaryHeap<Reverse<(u64, u32)>>,
@@ -450,6 +482,24 @@ impl Graph {
                         });
                     }
                     Kind::Shortcut(level) => {
+                        let key = ExpansionKey {
+                            level,
+                            from: edge.from,
+                            to: edge.to,
+                            cost: edge.cost,
+                            bucket: rules.bucket,
+                            mask: rules.mask,
+                            vehicle: rules.vehicle,
+                        };
+                        if rules.live.is_empty() {
+                            if let Some(saved) = self.cache.borrow().expansions.paths.get(&key) {
+                                expanded.extend_from_slice(saved);
+                                if expanded.len() > 500_000 {
+                                    return Err("Too many route segments".into());
+                                }
+                                continue;
+                            }
+                        }
                         let path = self
                             .shortest(
                                 rules,
@@ -463,7 +513,10 @@ impl Graph {
                         if path.cost != edge.cost {
                             return Err("Route shortcut weight mismatch".into());
                         }
-                        expanded.extend(path.links);
+                        expanded.extend_from_slice(&path.links);
+                        if rules.live.is_empty() {
+                            self.cache.borrow_mut().expansions.insert(key, path.links);
+                        }
                     }
                 }
                 if expanded.len() > 500_000 {

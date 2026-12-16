@@ -6,13 +6,13 @@
   <meta name="description" content="Try a free Google Maps search alternative powered by Rangefind and OpenStreetMap. Search places and addresses with no API key or per-request bill.">
   <meta name="robots" content="index,follow,max-image-preview:large">
   <meta name="theme-color" content="#14161d">
-  <title>Free Google Maps Search Alternative Demo | Rangefind</title>
+  <title>Rangefind Atlas · Explore places and get directions</title>
   <link rel="canonical" href="https://rangefind.dev/map/">
   <link rel="icon" href="https://rangefind.dev/assets/favicon.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="en_CA">
   <meta property="og:site_name" content="Rangefind">
-  <meta property="og:title" content="Free Google Maps Search Alternative Demo | Rangefind">
+  <meta property="og:title" content="Rangefind Atlas · Explore places and get directions">
   <meta property="og:description" content="Search the live public OpenStreetMap index from your browser with no API key, search server, or per-request bill.">
   <meta property="og:url" content="https://rangefind.dev/map/">
   <meta property="og:image" content="https://rangefind.dev/assets/og.png">
@@ -20,7 +20,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Rangefind Atlas — live client-only OpenStreetMap place and address search.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Free Google Maps Search Alternative Demo | Rangefind">
+  <meta name="twitter:title" content="Rangefind Atlas · Explore places and get directions">
   <meta name="twitter:description" content="Search the live public OpenStreetMap index with no API key or per-request bill.">
   <meta name="twitter:image" content="https://rangefind.dev/assets/og.png">
   <link rel="sitemap" href="https://rangefind.dev/sitemap.xml">
@@ -105,6 +105,11 @@
       <h2 id="placeLensTitle">Explore this place</h2>
       <p id="placeLensCopy">Place information loaded directly from OpenStreetMap.</p>
       <div id="placeLensBadges" class="place-lens__badges" aria-label="Place summary"></div>
+      <div class="pin-actions">
+        <button type="button" id="pinDirections">Directions</button>
+        <button type="button" id="pinSave" aria-pressed="false">Save</button>
+        <button type="button" id="pinShare">Share pin</button>
+      </div>
       <dl id="placeLensFacts" class="place-lens__facts"></dl>
       <div id="placeLensLinks" class="place-lens__links" aria-label="Place actions"></div>
       <p class="place-lens__orbit-label">Search within 2.5 km</p>
@@ -149,8 +154,9 @@
             </button>
           </span>
         </div>
-        <p class="eyebrow">FREE GOOGLE MAPS SEARCH ALTERNATIVE / OSM INDEX</p>
-        <h1>Search the planet.<br><em>No search server.</em></h1>
+        <h1 class="visually-hidden">Explore places with Rangefind</h1>
+        <details class="coverage-info">
+          <summary>Map coverage</summary>
         <p id="indexMeta" class="index-meta">Opening the public index directly from static files…</p>
 
         <div class="index-metrics" aria-label="Index statistics">
@@ -167,6 +173,7 @@
             <span>planet indexed</span>
           </div>
         </div>
+        </details>
       </header>
 
       <section class="search-area" aria-label="Search controls">
@@ -174,7 +181,7 @@
           <button id="modeSearchTab" type="button" role="tab" aria-selected="true" class="active">Search</button>
           <button id="modeDirectionsTab" type="button" role="tab" aria-selected="false">
             Directions
-            <span class="mode-switch__badge" aria-hidden="true">new</span>
+
           </button>
         </div>
         <div id="searchControls">
@@ -197,12 +204,20 @@
           <ul id="suggestList" role="listbox" hidden></ul>
         </div>
 
-        <div class="query-examples" aria-label="Example searches">
-          <span>Examples</span>
-          <button type="button" data-query="pharmacy near me">pharmacy near me</button>
-          <button type="button" data-query="Monaco">Monaco</button>
-          <button type="button" data-query="pharmacy in Birmingham">pharmacy in Birmingham</button>
+        <div class="explore-actions">
+          <button type="button" id="filterButton" aria-haspopup="dialog">Filters</button>
+          <button type="button" id="savedButton" aria-haspopup="dialog">Saved</button>
+          <div class="nearby-strip" role="group" aria-label="Search nearby">
+            <button type="button" data-query="cafe">Cafés</button>
+            <button type="button" data-query="restaurant">Food</button>
+            <button type="button" data-query="pharmacy">Pharmacies</button>
+            <button type="button" data-query="parking">Parking</button>
+            <button type="button" data-query="gas station">Fuel</button>
+            <button type="button" data-query="hotel">Hotels</button>
+            <button type="button" data-query="supermarket">Groceries</button>
+          </div>
         </div>
+        <div id="activeFilters" aria-label="Applied filters"></div>
 
         <div class="search-toolbar">
           <label class="area-toggle">
@@ -231,6 +246,20 @@
             <code>npm run setup:osm-demo-route</code>
           </p>
           <div id="directionsForm">
+            <div id="travelModes" role="group" aria-label="Travel mode" hidden>
+              <button type="button" data-profile="car" aria-pressed="true">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 10 2-5h12l2 5m-16 0h16l2 3v5H2v-5l2-3ZM5 18v2m14-2v2M6 14h2m8 0h2"/></svg>
+                Drive
+              </button>
+              <button type="button" data-profile="bike" aria-pressed="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="16" r="4"/><circle cx="19" cy="16" r="4"/><path d="m5 16 4-8h7l-5 8H5m6 0L8 5H6m13 11L15 4h3"/></svg>
+                Bike
+              </button>
+              <button type="button" data-profile="foot" aria-pressed="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="14" cy="4" r="2"/><path d="m5 12 2-3 5-2 4 5h3M12 7l-2 7 5 3 1 5M9 17l-4 5"/></svg>
+                Walk
+              </button>
+            </div>
             <ol id="stopList" class="stop-list" aria-label="Route stops"></ol>
             <div class="directions-toolbar">
               <button id="addStopButton" class="directions-add" type="button">
@@ -263,6 +292,12 @@
 
       <section class="results" aria-label="Search results">
         <p id="statusLine" class="status-line" data-state="loading" aria-live="polite">Loading the place index…</p>
+        <div id="emptyState" class="empty-state">
+          <span class="empty-state__graphic" aria-hidden="true"><i></i><i></i><i></i></span>
+          <strong id="emptyTitle">Find a place</strong>
+          <p id="emptyCopy">Search by name or address, or try a category with a place such as “pharmacy in Birmingham”.</p>
+        </div>
+        <ol id="resultList" hidden></ol>
         <details id="queryReceipt" class="query-receipt" hidden>
           <summary>
             <span class="query-receipt__label"><i aria-hidden="true"></i> Query X-Ray</span>
@@ -305,7 +340,7 @@
           <div id="routeNavActions" class="route-nav-actions" hidden>
             <button id="navDemoButton" class="route-nav-actions__primary" type="button">
               <span class="route-nav-actions__play" aria-hidden="true"></span>
-              Start demo drive
+              Preview route
             </button>
             <button id="navGpsButton" class="route-nav-actions__secondary" type="button">Use my location</button>
           </div>
@@ -326,6 +361,8 @@
           </details>
         </section>
 
+        <details id="trafficPanel">
+          <summary>Traffic and trip sharing</summary>
         <section id="meshCard" class="mesh-card" aria-label="Live traffic" hidden>
           <header class="mesh-card__header">
             <div>
@@ -509,12 +546,7 @@
             </div>
           </div>
         </section>
-        <div id="emptyState" class="empty-state">
-          <span class="empty-state__graphic" aria-hidden="true"><i></i><i></i><i></i></span>
-          <strong id="emptyTitle">Find a place</strong>
-          <p id="emptyCopy">Search by name or address, or try a category with a place such as “pharmacy in Birmingham”.</p>
-        </div>
-        <ol id="resultList" hidden></ol>
+        </details>
       </section>
 
       <footer class="panel-footer">
@@ -528,6 +560,19 @@
       </footer>
     </aside>
   </main>
+  <dialog id="filterDialog" class="explore-dialog" aria-labelledby="filterTitle">
+    <form id="filterForm">
+      <header><h2 id="filterTitle">Filter places</h2><button type="button" data-close aria-label="Close filters">×</button></header>
+      <p>Show places with every selected feature. Places with missing tags are excluded.</p>
+      <div id="filterChoices"></div>
+      <footer><button type="reset">Reset</button><button type="submit">Apply filters</button></footer>
+    </form>
+  </dialog>
+  <dialog id="savedDialog" class="explore-dialog" aria-labelledby="savedTitle">
+    <header><h2 id="savedTitle">Saved places</h2><button type="button" data-close aria-label="Close saved places">×</button></header>
+    <p>Pins stay in this browser. Clearing site data removes them.</p>
+    <div id="savedList"></div>
+  </dialog>
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script type="module" src="app.js"></script>
 </body>

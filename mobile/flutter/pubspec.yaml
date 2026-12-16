@@ -1,6 +1,6 @@
 name: rangefind
 description: Flutter FFI bindings for the native Rangefind static search engine.
-version: 1.1.0
+version: 1.2.0
 repository: https://github.com/xjodoin/rangefind
 publish_to: none
 

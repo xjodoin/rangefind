@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — 2026-12-15
+
+- Search uses optional geographic indexes for accessibility, payment, services and amenities. Older indexes continue to use the existing filters. Improved matching for place names, addresses and combined filters.
+- The [map](https://rangefind.dev/map/) supports saved and shared pins, combined place filters and multi-stop directions by car, bicycle and on foot. Directions preserve partial roads and bends.
+- Native and map readers now support compact road cells and lossless shortcut compression. Each mode keeps its own routing graph. Readers still support existing graphs. Upgrade clients before serving compact graphs.
+- The native runtime and web map reuse shortcut expansions. Native search combines nearby reads and limits concurrent requests.
+- [Download the mobile SDK and desktop tools](https://github.com/xjodoin/rangefind/releases/tag/v1.2.0). The npm package provides search. The routing client is distributed with the map and native SDK.
+
 ## 1.1.0 — 2026-12-14
 
 - Added Swift, Kotlin and Flutter packages sharing one Rust engine. Dart FFI uses the same iOS XCFramework and Android shared libraries as the native apps.

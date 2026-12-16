@@ -45,6 +45,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::build(false)
+    }
+    fn build(compact: bool) -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -56,7 +59,7 @@ impl Fixture {
         ));
         fs::create_dir(&path).unwrap();
         let mut cell = b"RFRC".to_vec();
-        ints(&mut cell, &[14, 0, 0, 4]);
+        ints(&mut cell, &[if compact { 15 } else { 14 }, 0, 0, 4]);
         zig(&mut cell, 450000000);
         zig(&mut cell, -730000000);
         cell.extend([4, 1]);
@@ -89,7 +92,7 @@ impl Fixture {
                     1,
                     4,
                     0,
-                    i * 2,
+                    if compact { 0 } else { i * 2 },
                 ],
             );
         }
@@ -127,8 +130,16 @@ impl Fixture {
         var(&mut root, 120000);
         zig(&mut root, -730000000);
         ints(&mut root, &[0, 0]);
-        segment(&mut pack, &cell, &mut root);
-        segment(&mut pack, &geo, &mut root);
+        if compact {
+            cell.extend([0, 0, 0]); // three straight lines
+            let mut ptr = Vec::new();
+            segment(&mut pack, &cell, &mut ptr);
+            root.extend_from_slice(&ptr);
+            root.extend_from_slice(&ptr);
+        } else {
+            segment(&mut pack, &cell, &mut root);
+            segment(&mut pack, &geo, &mut root);
+        }
         ints(&mut root, &[0, 0]);
         segment(&mut pack, b"RFRO\x03\x01\x00\x00\x00", &mut root);
         text(&mut root, "names.gz");
@@ -310,5 +321,103 @@ fn montreal_to_quebec_by_highway() -> Result<()> {
     assert!((220_000.0..330_000.0).contains(&primary["distanceMeters"].as_f64().unwrap()));
     assert!(primary["steps"].as_array().unwrap().len() > 5);
     assert_ne!(primary["charges"]["toll"], true);
+    Ok(())
+}
+
+#[test]
+fn shared_members_expose_only_matching_streams() -> Result<()> {
+    let mut data = b"RFRP".to_vec();
+    ints(&mut data, &[2, 9]);
+    for mask in 1..=7 {
+        // One two-point line per mask. Reset the delta origin for each stream.
+        ints(&mut data, &[6, 1, 2, 2 * mask, 0, 2, 0]);
+    }
+    for (profile, expected) in [
+        ("car", vec![1, 3, 5, 7]),
+        ("bike", vec![2, 3, 6, 7]),
+        ("foot", vec![4, 5, 6, 7]),
+    ] {
+        let geom = Geometry::read(&data, 9, profile)?;
+        for (i, lat) in expected.into_iter().enumerate() {
+            let line = geom.oriented((i as u32) * 2 + 1)?;
+            assert_eq!((line[0].0, line[1].0), (f64::from(lat + 1), f64::from(lat)));
+        }
+        assert!(geom.points(8).is_err());
+    }
+    assert!(Geometry::read(&data, 9, "unknown").is_err());
+    assert!(Geometry::read(&data, 10, "bike").is_err());
+    data.pop();
+    assert!(Geometry::read(&data, 9, "car").is_err());
+    Ok(())
+}
+
+#[test]
+fn multi_profile_directory_requires_explicit_matching_mode() -> Result<()> {
+    let f = Fixture::new();
+    let manifest = json!({"format":"rfroute-multi-v1","profiles":{
+        "car":{"root":"root.gz","profile":"car"},
+        "bike":{"root":"root.gz","profile":"bike"}
+    }});
+    fs::write(f.0.join("manifest.json"), manifest.to_string()).unwrap();
+    let mut routing = Routing::default();
+    assert_eq!(f.open(&mut routing)?["routing"], false);
+    let mut args = json!({"routeBase":f.0,"baseUrl":f.0,"routeProfile":"car","dataset":"Quebec"});
+    assert_eq!(routing.call("init", &args)?["routing"], true);
+    assert_eq!(routing.epoch(), "source");
+    assert_eq!(routing.call("regionFiles", &args)?["profile"], "car");
+    assert_eq!(
+        routing.call("route", &request())?["primary"]["seconds"],
+        80.
+    );
+    for profile in ["bike", "foot"] {
+        args["routeProfile"] = json!(profile);
+        assert_eq!(routing.call("useRouteBase", &args)?["routing"], false);
+        assert!(routing.call("route", &request()).is_err());
+        assert!(routing.call("regionFiles", &args).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_single_read_survives_geometry_first_lookup_and_trim() -> Result<()> {
+    let fixture = Fixture::build(true);
+    let mut engine = Routing::default();
+    fixture.open(&mut engine)?;
+    assert_eq!(engine.locate(0, 2, 4095)?, (45.008, -73.));
+    assert_eq!(engine.current()?.cache.borrow().requests, 1);
+    let route = engine.call("route", &request())?;
+    assert_eq!(route["primary"]["seconds"], 80.);
+    engine.current()?.cache.borrow_mut().decoded_bytes = 17 << 20;
+    assert_eq!(engine.locate(0, 4, 4095)?, (45.012, -73.));
+    assert_eq!(engine.current()?.cache.borrow().requests, 0);
+    let mut limited = request();
+    limited["avoid"] = json!({"tolls":true});
+    assert!(engine.call("route", &limited).is_err());
+    Ok(())
+}
+
+#[test]
+fn predictive_shortcuts_preserve_negative_deltas_and_access() -> Result<()> {
+    let data: &[u8] = &[
+        82, 70, 82, 79, 4, 1, 0, 2, 0, 1, 3, 2, 2, 20, 7, 3, 1, 9, 0, 1, 0, 3, 1,
+    ];
+    let overlay = Overlay::read(data, false, 2)?;
+    let e = overlay.row(0)[0];
+    assert_eq!(
+        (e.to, e.cost, e.clique, e.limit, e.flags),
+        (1, 10, true, 3, 1)
+    );
+    assert_eq!(overlay.row(0)[1].cost, 5);
+    assert_eq!(overlay.row(1)[0].cost, 8);
+    assert!(Overlay::read(&data[..data.len() - 1], false, 2).is_err());
+    let slice = Overlay::read(
+        &[
+            82, 70, 84, 83, 2, 1, 0, 2, 3, 8, 2, 2, 20, 7, 3, 1, 9, 0, 1, 1, 0, 3, 1,
+        ],
+        true,
+        10,
+    )?;
+    assert_eq!(slice.row(9)[0].cost, 8);
+    assert_eq!(slice.row(8)[1].to, 8);
     Ok(())
 }

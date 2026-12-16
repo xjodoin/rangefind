@@ -109,6 +109,15 @@ export function evaluateExpectations(response, expect = {}) {
       actual
     );
   }
+  if (expect.allConstraintMatches?.length) {
+    const matches = rows.map(row => row?.constraintMatches || {});
+    addCheck(
+      checks,
+      "allConstraintMatches",
+      matches.length > 0 && matches.every(result => expect.allConstraintMatches.every(key => result[key] === true)),
+      matches
+    );
+  }
   if (expect.topDetailFields?.length) {
     const actual = Object.keys(top?.details || {});
     addCheck(

@@ -10,9 +10,11 @@
 //! distance ordering (`runGeoTextNearestByDocValues` and the geo-sort branch
 //! of `executeSearch`) and `attachGeoDistances`.
 
+mod access;
+
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -49,6 +51,7 @@ const GEO_TEXT_SORT_BUDGET_MESSAGE: &str =
 /// Per-engine geo caches (`geoTreeRootCache`, `geoBranchPageCache`,
 /// `geoLeafPageCache`, `geoCellDirectoryCache`, `geoCellBlockCache`).
 struct GeoState {
+    access: PromiseCache<String, Bytes>,
     roots: PromiseCache<String, Rc<GeoTreeRoot>>,
     branches: PromiseCache<LeafKey, Rc<GeoBranchPage>>,
     leaves: PromiseCache<LeafKey, Rc<CachedLeaf>>,
@@ -303,6 +306,7 @@ struct LeafStream<'a> {
     queue: VecDeque<Candidate<GeoLeafEntry>>,
     batch_size: usize,
     ready: VecDeque<(Candidate<GeoLeafEntry>, Rc<CachedLeaf>)>,
+    allowed: Option<&'a BTreeMap<usize, Vec<usize>>>,
     mode: StreamMode,
 }
 
@@ -317,7 +321,9 @@ enum StreamMode {
 
 impl<'a> LeafStream<'a> {
     fn leaf_candidates(&mut self, leaves: &[GeoLeafEntry]) -> Vec<Candidate<GeoLeafEntry>> {
-        let mut out: Vec<Candidate<GeoLeafEntry>> = leaves.iter().filter_map(|leaf| leaf_candidate(self.geo, leaf, self.block_plan)).collect();
+        let mut out: Vec<Candidate<GeoLeafEntry>> = leaves.iter()
+            .filter(|leaf| self.allowed.is_none_or(|a| a.contains_key(&leaf.index)))
+            .filter_map(|leaf| leaf_candidate(self.geo, leaf, self.block_plan)).collect();
         self.tracking.candidate_leaves += out.len();
         if self.distance_sorted {
             sort_by_distance(&mut out, |leaf| leaf.index);
@@ -334,6 +340,7 @@ impl<'a> LeafStream<'a> {
         tracking: Tracking,
         block_plan: Option<&'a BlockFilterPlan>,
         first_batch_hint: usize,
+        allowed: Option<&'a BTreeMap<usize, Vec<usize>>>,
     ) -> Self {
         let max_batch = engine.options.geo_leaf_page_batch_size;
         let first_batch = GEO_LEAF_PAGE_FIRST_BATCH_SIZE.max(first_batch_hint).min(max_batch);
@@ -349,6 +356,7 @@ impl<'a> LeafStream<'a> {
             queue: VecDeque::new(),
             batch_size: first_batch,
             ready: VecDeque::new(),
+            allowed,
             mode: StreamMode::Leaves,
         };
         if root.levels == 1 {
@@ -357,7 +365,12 @@ impl<'a> LeafStream<'a> {
             return stream;
         }
         let mut branches: Vec<Candidate<GeoBranchEntry>> =
-            root.branches.as_deref().unwrap_or(&[]).iter().filter_map(|branch| branch_candidate(geo, branch, block_plan)).collect();
+            root.branches.as_deref().unwrap_or(&[]).iter()
+                .filter_map(|branch| branch_candidate(geo, branch, block_plan))
+                .filter(|c| allowed.is_none_or(|a| {
+                    let start = c.item.first_leaf_index as usize;
+                    a.range(start..start.saturating_add(c.item.leaf_count as usize)).next().is_some()
+                })).collect();
         stream.tracking.candidate_branches = branches.len();
         if !distance_sorted {
             branches.sort_by_key(|item| item.item.index);
@@ -402,6 +415,7 @@ impl<'a> LeafStream<'a> {
             queue: candidates.into(),
             batch_size: first_batch,
             ready: VecDeque::new(),
+            allowed: None,
             mode: StreamMode::Leaves,
         }
     }
@@ -532,6 +546,7 @@ impl IndexEngine {
         }
         let budget = self.cache_budget();
         let state = Rc::new(GeoState {
+            access: PromiseCache::budgeted(budget, "geoAccess"),
             roots: PromiseCache::budgeted(budget, "geoTreeRoots"),
             branches: PromiseCache::budgeted(budget, "geoBranchPages"),
             leaves: PromiseCache::budgeted(budget, "geoLeafPages"),
@@ -920,15 +935,28 @@ impl IndexEngine {
         let mut tracking = Tracking::default();
         let geo_block_plan = if doc_filter_plan.as_ref().map(|p| p.active).unwrap_or(false) { Some(self.make_block_filter_plan(filters)?) } else { None };
         let mut cell_branch_stats = BatchStats::default();
-        let (root, cell_routing) =
-            join2(self.load_geo_tree_root(&geo.field), self.geo_cell_routed_leaves(geo, doc_filter_plan.as_ref(), &mut cell_branch_stats)).await;
+        // The sparse index covers type too, so it can replace the entire
+        // category-cell lookup. Keep the usual parallel root fetch on both paths.
+        let (root, (access, cell_routing)) = join2(self.load_geo_tree_root(&geo.field), async {
+            let access = self.geo_access(geo, doc_filter_plan.as_ref()).await;
+            let cells = if access.is_none() {
+                self.geo_cell_routed_leaves(geo, doc_filter_plan.as_ref(), &mut cell_branch_stats).await
+            } else {
+                Ok(None)
+            };
+            (access, cells)
+        }).await;
         let (root, cell_routing) = (root?, cell_routing?);
         tracking.branch_fetch.add(cell_branch_stats);
         let Some(root) = root else { return Ok(None) };
+        let selected = access.as_ref().and_then(|a| a.select(&root));
         let effective_plan: Option<DocFilterPlan> = doc_filter_plan.map(|plan| {
             let mut plan = plan;
             if let Some(routing) = &cell_routing {
                 plan.facets.retain(|(field, _)| Some(field) != routing.facet.as_ref());
+            }
+            if let Some(access) = access.as_ref().filter(|_| selected.is_some()) {
+                plan.facets.retain(|(field, _)| !access.covers(field));
             }
             plan.active = !plan.facets.is_empty() || !plan.numbers.is_empty() || !plan.booleans.is_empty() || plan.geo.is_some();
             plan
@@ -990,12 +1018,13 @@ impl IndexEngine {
             Some(routing) => {
                 LeafStream::routed(self, geo, root.clone(), &routing.leaves, distance_sorted, tracking, geo_block_plan.as_ref(), first_batch_hint)
             }
-            None => LeafStream::tree(self, geo, root.clone(), distance_sorted, tracking, geo_block_plan.as_ref(), first_batch_hint),
+            None => LeafStream::tree(self, geo, root.clone(), distance_sorted, tracking, geo_block_plan.as_ref(), first_batch_hint, selected.as_ref()),
         };
         let capsules_enabled = self.options.get("geoCapsules") != &Value::Bool(false);
         let ordinals = |index: usize, count: usize| {
-            let all = if cell_routing.is_none() { count } else { 0 };
-            let routed = cell_routing.as_ref().and_then(|r| r.ordinals_by_leaf.get(&index));
+            let all = if cell_routing.is_none() && selected.is_none() { count } else { 0 };
+            let routed = cell_routing.as_ref().and_then(|r| r.ordinals_by_leaf.get(&index))
+                .or_else(|| selected.as_ref().and_then(|a| a.get(&index)));
             (0..all).chain(routed.into_iter().flatten().copied().take_while(move |i| *i < count))
         };
         let possible = |candidate: &Candidate<GeoLeafEntry>, leaf: &CachedLeaf, i: usize| {
@@ -1208,7 +1237,11 @@ impl IndexEngine {
         } else {
             collected.len()
         };
-        let exact_total = !stopped_early;
+        // Sparse routing may exhaust the last eligible leaf before the usual
+        // distance cutoff. Keep the capped nearest-page total, but never call
+        // it exact when more matching points were seen than fit in the page.
+        let truncated = selected.is_some() && distance_sorted && points_accepted > matched;
+        let exact_total = !stopped_early && !truncated;
         let mut lane = String::from(if distance_sorted {
             "nearest"
         } else if route_sorted {
@@ -1239,6 +1272,9 @@ impl IndexEngine {
         stats.insert("geoCandidateBranches".into(), json!(tracking.candidate_branches));
         stats.insert("geoBranchPagesFetched".into(), json!(tracking.branch_fetch.fetched));
         stats.insert("geoCandidateLeaves".into(), json!(tracking.candidate_leaves));
+        if selected.is_some() {
+            stats.insert("geoAccessIndex".into(), json!(true));
+        }
         stats.insert("geoCategoryCellLevel".into(), cell_routing.as_ref().map(|r| json!(r.level)).unwrap_or(Value::Null));
         stats.insert("geoCategoryCells".into(), json!(cell_routing.as_ref().map(|r| r.cells).unwrap_or(0)));
         stats.insert("geoCategoryCellBlocksWanted".into(), json!(cell_routing.as_ref().map(|r| r.blocks_wanted).unwrap_or(0)));
@@ -1337,7 +1373,7 @@ impl IndexEngine {
             }
         }
         let mut doc_set: HashSet<i32> = HashSet::new();
-        let mut stream = LeafStream::tree(self, geo, root.clone(), false, tracking, Some(&block_plan), GEO_LEAF_PAGE_FIRST_BATCH_SIZE);
+        let mut stream = LeafStream::tree(self, geo, root.clone(), false, tracking, Some(&block_plan), GEO_LEAF_PAGE_FIRST_BATCH_SIZE, None);
         while let Some((candidate, leaf_page)) = stream.next().await? {
             for i in 0..leaf_page.count {
                 if candidate.geo_definite || geo.point_matches_e7(leaf_page.lats_e7[i] as i64, leaf_page.lons_e7[i] as i64) {

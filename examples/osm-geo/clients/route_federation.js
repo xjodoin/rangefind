@@ -235,7 +235,7 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
   });
   const graphOptions = { ...(options.graphOptions || {}) };
   if (!graphOptions.fetch) graphOptions.fetch = fetcher;
-  const openGraph = options.openGraph || ((index, base) => openRouteGraphUrl(base, graphOptions));
+  const openGraph = options.openGraph || ((index, base) => openRouteGraphUrl(base, { ...graphOptions, profile }));
   const portalMeta = region => {
     const index = indexes.get(region);
     return index?.portals || index?.manifest?.portals || null;

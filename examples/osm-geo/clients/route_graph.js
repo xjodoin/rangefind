@@ -209,7 +209,7 @@ export function decodeRouteCell(bytes) {
   assertMagic(bytes, ROUTE_CELL_MAGIC, "Invalid Rangefind route cell block.");
   const state = { pos: ROUTE_CELL_MAGIC.length };
   const version = readVarint(bytes, state);
-  if (version !== CELL_VERSION) {
+  if (version !== CELL_VERSION && version !== 15) {
     throw new Error(`Unsupported route cell version ${version}.`);
   }
   const hasLanes = version >= 6;
@@ -250,6 +250,8 @@ export function decodeRouteCell(bytes) {
   const extLat = new Int32Array(edgeCount);
   const extLon = new Int32Array(edgeCount);
   const geomRefs = new Uint32Array(edgeCount);
+  const shapeSources = version === 15 ? new Uint32Array(edgeCount) : null;
+  let shapeCount = 0;
   let cursor = 0;
   for (let node = 0; node < nodeCount; node++) {
     const degree = readVarint(bytes, state);
@@ -282,16 +284,53 @@ export function decodeRouteCell(bytes) {
         extLat[cursor] = latE7[node] + readZigzag(bytes, state);
         extLon[cursor] = lonE7[node] + readZigzag(bytes, state);
       }
-      geomRefs[cursor] = readVarint(bytes, state);
+      const ref = readVarint(bytes, state);
+      if (shapeSources) {
+        const back = Math.floor(ref / 2);
+        if (back > shapeCount || cursor >= edgeCount) throw new Error("Invalid route shape reference");
+        geomRefs[cursor] = (shapeCount - back) * 2 + (ref & 1);
+        if (!back) shapeSources[shapeCount++] = node;
+      } else geomRefs[cursor] = ref;
       cursor++;
     }
   }
-  if (state.pos !== bytes.length) throw new Error("Trailing bytes in Rangefind route cell block.");
+  let geometry;
+  if (shapeSources) {
+    // Each reference is assigned in first-encounter order. Endpoint
+    // coordinates come from the same cell, even on boundary crossings.
+    const polylines = new Array(shapeCount);
+    for (let edge = 0, id = 0; id < shapeCount; id++, edge++) {
+      while (edge < edgeCount && (geomRefs[edge] >>> 1) !== id) edge++;
+      if (edge === edgeCount || state.pos >= bytes.length) throw new Error("Missing route shape");
+      const n = readVarint(bytes, state);
+      if (n * 2 > bytes.length - state.pos) throw new Error("Invalid route shape size");
+      const line = new Int32Array(n * 2 + 4);
+      const a = shapeSources[id], b = targets[edge] - firstNode;
+      const external = b < 0 || b >= nodeCount;
+      const reverse = geomRefs[edge] & 1;
+      const start = reverse ? line.length - 2 : 0;
+      const end = line.length - 2 - start;
+      line[start] = latE7[a];
+      line[start+1] = lonE7[a];
+      line[end] = external ? extLat[edge] : latE7[b];
+      line[end+1] = external ? extLon[edge] : lonE7[b];
+      for (let j = 2; j < line.length - 2; j += 2) {
+        const lat = line[j-2] + readZigzag(bytes, state);
+        const lon = line[j-1] + readZigzag(bytes, state);
+        if (Math.abs(lat) > 9e8 || Math.abs(lon) > 18e8) throw new Error("Invalid route shape point");
+        line[j] = lat;
+        line[j+1] = lon;
+      }
+      polylines[id] = line;
+    }
+    geometry = {cellId, polylines};
+  }
+  if (cursor !== edgeCount || state.pos !== bytes.length) throw new Error("Trailing or incomplete bytes in Rangefind route cell block.");
   return {
     cellId, firstNode, nodeCount, latE7, lonE7, rowStart, targets, weights, distsDm,
     nameIds, classes, junctions, speeds, condRules, signs, limits, bans, charges, laneSigns, laneReach, flags,
     laneOffsets, laneMasks: Uint8Array.from(laneMasks), laneAccess: Uint8Array.from(laneAccess),
-    extLat, extLon, geomRefs
+    extLat, extLon, geomRefs, geometry
   };
 }
 
@@ -325,18 +364,40 @@ export function encodeRouteGeometry(geometry) {
   return Uint8Array.from(out);
 }
 
-export function decodeRouteGeometry(bytes) {
+export function decodeRouteGeometry(bytes, profile) {
+  if (bytes[3] === ROUTE_CELL_MAGIC[3] && bytes[4] === 15) return decodeRouteCell(bytes).geometry;
   assertMagic(bytes, ROUTE_GEOMETRY_MAGIC, "Invalid Rangefind route geometry block.");
   const state = { pos: ROUTE_GEOMETRY_MAGIC.length };
   const version = readVarint(bytes, state);
-  if (version !== GEOMETRY_VERSION) throw new Error(`Unsupported route geometry version ${version}.`);
+  if (version !== GEOMETRY_VERSION && version !== 2) throw new Error(`Unsupported route geometry version ${version}.`);
   const cellId = readVarint(bytes, state);
+  if (version === 1) return { cellId, polylines: decodeLines(bytes, state) };
+  const bit = profile === "car" ? 1 : profile === "bike" ? 2 : profile === "foot" ? 4 : 0;
+  if (!bit) throw new Error("Shared geometry requires a routing profile");
+  const polylines = [];
+  for (let mask = 1; mask <= 7; mask++) {
+    const length = readVarint(bytes, state);
+    const end = state.pos + length;
+    if (end > bytes.length) throw new Error("Truncated shared geometry");
+    if (length && (mask & bit)) {
+      for (const line of decodeLines(bytes.subarray(state.pos, end), { pos: 0 })) polylines.push(line);
+    }
+    state.pos = end;
+  }
+  if (state.pos !== bytes.length) throw new Error("Trailing shared geometry bytes");
+  return { cellId, polylines };
+}
+
+function decodeLines(bytes, state) {
   const count = readVarint(bytes, state);
+  if (count > bytes.length - state.pos) throw new Error("Invalid geometry count");
   const polylines = new Array(count);
   let prevLat = 0;
   let prevLon = 0;
   for (let p = 0; p < count; p++) {
-    const points = new Int32Array(readVarint(bytes, state) * 2);
+    const length = readVarint(bytes, state) * 2;
+    if (!length || length > bytes.length - state.pos) throw new Error("Invalid geometry length");
+    const points = new Int32Array(length);
     points[0] = prevLat + readZigzag(bytes, state);
     points[1] = prevLon + readZigzag(bytes, state);
     for (let i = 2; i < points.length; i += 2) {
@@ -348,7 +409,7 @@ export function decodeRouteGeometry(bytes) {
     polylines[p] = points;
   }
   if (state.pos !== bytes.length) throw new Error("Trailing bytes in Rangefind route geometry block.");
-  return { cellId, polylines };
+  return polylines;
 }
 
 // Resolves an edge's geometry reference against its leaf's geometry block:
@@ -529,7 +590,7 @@ export function decodeRouteTopSlice(bytes) {
   assertMagic(bytes, ROUTE_TOP_SLICE_MAGIC, "Invalid Rangefind route top slice.");
   const state = { pos: ROUTE_TOP_SLICE_MAGIC.length };
   const version = readVarint(bytes, state);
-  if (version !== TOP_SLICE_VERSION) throw new Error(`Unsupported route top slice version ${version}.`);
+  if (version !== TOP_SLICE_VERSION && version !== 2) throw new Error(`Unsupported route top slice version ${version}.`);
   const level = readVarint(bytes, state);
   const cellId = readVarint(bytes, state);
   const rowCount = readVarint(bytes, state);
@@ -542,13 +603,29 @@ export function decodeRouteTopSlice(bytes) {
   const limits = new Uint32Array(edgeCount);
   const pathFlags = new Uint8Array(edgeCount);
   let previousNode = 0;
+  const predictor = version === 2 ? new Uint32Array(4096) : null;
   let cursor = 0;
   for (let row = 0; row < rowCount; row++) {
     previousNode += readVarint(bytes, state);
     nodes[row] = previousNode;
     const degree = readVarint(bytes, state);
     rowStart[row + 1] = rowStart[row] + degree;
+    let last = previousNode, delta = 0;
     for (let i = 0; i < degree; i++) {
+      if (predictor) {
+        last += readZigzag(bytes, state);
+        delta += readZigzag(bytes, state);
+        const cost = predictor[last & 4095] + delta;
+        if (last < 0 || last >= 0x100000000 || cost < 0 || cost > 0xffffffff ||
+            cursor >= edgeCount || state.pos >= bytes.length) throw new Error("Invalid shortcut");
+        targets[cursor] = last;
+        predictor[last & 4095] = weights[cursor] = cost;
+        const flags = readVarint(bytes, state);
+        isClique[cursor] = flags & 1;
+        if (flags & 2) limits[cursor] = readVarint(bytes, state);
+        pathFlags[cursor++] = flags >>> 2;
+        continue;
+      }
       targets[cursor] = previousNode + readZigzag(bytes, state);
       const packed = readVarint(bytes, state);
       weights[cursor] = Math.floor(packed / 2);
@@ -566,7 +643,7 @@ export function decodeRouteOverlay(bytes) {
   assertMagic(bytes, ROUTE_OVERLAY_MAGIC, "Invalid Rangefind route overlay block.");
   const state = { pos: ROUTE_OVERLAY_MAGIC.length };
   const version = readVarint(bytes, state);
-  if (version !== OVERLAY_VERSION) throw new Error(`Unsupported route overlay version ${version}.`);
+  if (version !== OVERLAY_VERSION && version !== 4) throw new Error(`Unsupported route overlay version ${version}.`);
   const level = readVarint(bytes, state);
   const cellId = readVarint(bytes, state);
   const nodeCount = readVarint(bytes, state);
@@ -583,11 +660,27 @@ export function decodeRouteOverlay(bytes) {
   const limits = new Uint32Array(edgeCount);
   const pathFlags = new Uint8Array(edgeCount);
   const isClique = new Uint8Array(edgeCount);
+  const predictor = version === 4 ? new Uint32Array(4096) : null;
   let cursor = 0;
   for (let node = 0; node < nodeCount; node++) {
     const degree = readVarint(bytes, state);
     rowStart[node + 1] = rowStart[node] + degree;
+    let last = node, delta = 0;
     for (let i = 0; i < degree; i++) {
+      if (predictor) {
+        last += readZigzag(bytes, state);
+        delta += readZigzag(bytes, state);
+        const cost = predictor[last & 4095] + delta;
+        if (last < 0 || last >= nodeCount || cost < 0 || cost > 0xffffffff ||
+            cursor >= edgeCount || state.pos >= bytes.length) throw new Error("Invalid shortcut");
+        targetIndex[cursor] = last;
+        predictor[last & 4095] = weights[cursor] = cost;
+        const flags = readVarint(bytes, state);
+        isClique[cursor] = flags & 1;
+        if (flags & 2) limits[cursor] = readVarint(bytes, state);
+        pathFlags[cursor++] = flags >>> 2;
+        continue;
+      }
       targetIndex[cursor] = node + readZigzag(bytes, state);
       const packed = readVarint(bytes, state);
       weights[cursor] = Math.floor(packed / 2);
@@ -597,7 +690,7 @@ export function decodeRouteOverlay(bytes) {
       cursor++;
     }
   }
-  if (state.pos !== bytes.length) throw new Error("Trailing bytes in Rangefind route overlay block.");
+  if (cursor !== edgeCount || state.pos !== bytes.length) throw new Error("Incomplete route overlay block.");
   return { level, cellId, nodes, rowStart, targetIndex, weights, limits, pathFlags, isClique };
 }
 

@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name = 'rangefind'
-  s.version = '1.1.0'
+  s.version = '1.2.0'
   s.summary = 'Flutter bindings for the native Rangefind search engine.'
   s.homepage = 'https://github.com/xjodoin/rangefind'
   s.license = { :type => 'MIT' }

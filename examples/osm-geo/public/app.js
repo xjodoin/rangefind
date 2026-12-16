@@ -24,6 +24,9 @@ import { createPulseMeshDemo } from "./pulsemesh-demo.js";
 import { encodeQr, qrSvg } from "./qr.browser.js";
 import { geometryFeatureBounds, resultGeometryFeature } from "./result_geometry.js";
 
+import { candidatesFor, graphLoader, modes, regionalGraphs } from "./route_profiles.js";
+import { filters, pinLink, placeKey, readSaved, sharedPin, toggleSaved } from "./places.js";
+
 const queryInput = document.querySelector("#queryInput");
 const searchButton = document.querySelector("#searchButton");
 const suggestList = document.querySelector("#suggestList");
@@ -60,6 +63,168 @@ const placeLensFacts = document.querySelector("#placeLensFacts");
 const placeLensLinks = document.querySelector("#placeLensLinks");
 const placeLensClose = document.querySelector("#placeLensClose");
 const mapPickButton = document.querySelector("#mapPickButton");
+
+const filterButton = document.querySelector("#filterButton");
+const filterDialog = document.querySelector("#filterDialog");
+const filterForm = document.querySelector("#filterForm");
+const savedDialog = document.querySelector("#savedDialog");
+const savedList = document.querySelector("#savedList");
+const saveButton = document.querySelector("#pinSave");
+const pinFromUrl = sharedPin(location.href);
+let applied = {};
+
+for (const dialog of [filterDialog, savedDialog]) {
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+}
+for (const [key, label] of Object.entries(filters)) {
+  const choice = document.createElement("label");
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.name = key;
+  choice.append(box, label);
+  document.querySelector("#filterChoices").append(choice);
+}
+
+filterButton.onclick = () => {
+  for (const box of filterForm.querySelectorAll("input")) box.checked = Boolean(applied[box.name]);
+  filterDialog.showModal();
+};
+
+function updateFilters(next) {
+  applied = next;
+  const keys = Object.keys(next);
+  filterButton.textContent = keys.length ? `Filters · ${keys.length}` : "Filters";
+  const chips = document.querySelector("#activeFilters");
+  chips.replaceChildren(...keys.map(key => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.textContent = filters[key] + " ×";
+    chip.setAttribute("aria-label", "Remove " + filters[key]);
+    chip.onclick = () => {
+      const remaining = { ...applied };
+      delete remaining[key];
+      updateFilters(remaining);
+      refreshFiltered();
+    };
+    return chip;
+  }));
+  if (searchPanel.dataset.snap === "peek") snapSheet("peek");
+}
+
+function refreshFiltered() {
+  cancelSuggestions();
+  if (queryInput.value.trim() || areaToggle.checked) {
+    runSearch();
+  } else {
+    queryInput.focus();
+    setStatus(Object.keys(applied).length ? "Choose a nearby category or enter a search" : "Ready to search", "ready");
+  }
+}
+
+filterForm.onsubmit = event => {
+  event.preventDefault();
+  updateFilters(Object.fromEntries(Array.from(new FormData(filterForm).keys(), key => [key, true])));
+  filterDialog.close();
+  refreshFiltered();
+};
+
+function updateSaveButton(item) {
+  const saved = readSaved().some(entry => placeKey(entry) === placeKey(item));
+  saveButton.textContent = saved ? "Saved" : "Save";
+  saveButton.setAttribute("aria-pressed", String(saved));
+}
+
+saveButton.onclick = () => {
+  if (!selectedPlace) return;
+  try {
+    const saved = toggleSaved(selectedPlace);
+    updateSaveButton(selectedPlace);
+    showToast(saved ? "Saved in this browser" : "Removed from saved places");
+  } catch {
+    showToast("Browser storage is unavailable", "error");
+  }
+};
+
+function showPin(item) {
+  // A pending search or a delayed map refresh must not replace this pin.
+  ++searchToken;
+  clearTimeout(moveTimer);
+  cancelSuggestions();
+  setMapPickActive(false);
+  setResultsLoading(false);
+  areaToggle.checked = false;
+  anchoredQueryActive = false;
+  activeQueryOverride = selectedSuggestionHint = null;
+  queryInput.value = "";
+  clearButton.hidden = true;
+  updateFilters({});
+  queryReceipt.hidden = true;
+  renderResults([item]);
+  setStatus(item.name || item.title, "ready");
+  map.jumpTo({ center: [item.lon, item.lat], zoom: 16 });
+  mapHudText.textContent = "Selected pin";
+  openPlaceLens(item);
+  setPanelCollapsed(true, item.name || item.title);
+}
+
+document.querySelector("#savedButton").onclick = () => {
+  cancelSuggestions();
+  const saved = readSaved();
+  savedList.replaceChildren();
+  if (!saved.length) savedList.textContent = "Open a place and select Save to find it here.";
+  for (const place of saved) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const location = document.createElement("small");
+    location.textContent = resultLocation(place) || `${place.lat.toFixed(5)}, ${place.lon.toFixed(5)}`;
+    button.append(place.name || place.title || place.id, location);
+    button.onclick = () => {
+      savedDialog.close();
+      showPin(place);
+    };
+    savedList.append(button);
+  }
+  savedDialog.showModal();
+};
+
+document.querySelector("#pinShare").onclick = async () => {
+  if (!selectedPlace) return;
+  const url = pinLink(location.href, selectedPlace);
+  try {
+    if (navigator.share) await navigator.share({ title: "Rangefind pin", url });
+    else {
+      await navigator.clipboard.writeText(url);
+      showToast("Pin link copied");
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") window.prompt("Copy the pin link", url);
+  }
+};
+
+document.querySelector("#pinDirections").onclick = () => {
+  if (!selectedPlace) return;
+  const { lat, lon, title, name } = selectedPlace;
+  const label = name || title || "Dropped pin";
+  hidePlaceLens();
+  setPanelCollapsed(false);
+  setDirectionsMode(true);
+  if (routeAvailable === false) return;
+  let stop = stops.at(-1);
+  if (stop.text || stop.place) {
+    if (stop.place?.lat === lat && stop.place?.lon === lon && !stop.error) return;
+    if (stops.length >= MAX_STOPS) {
+      showToast("Remove a stop before adding another", "error");
+      return;
+    }
+    stop = newStop();
+    stops.push(stop);
+    renderStops();
+  }
+  stop.text = label;
+  stop.input.value = label;
+  setStopPlace(stops.length - 1, { lat, lon, label });
+  if (!stops[0].place) stops[0].input.focus();
+};
 
 // The client ships with Rangefind; ../osm-rangefind-index independently
 // publishes the rolling regional shards. Every root-manifest update is picked
@@ -241,7 +406,7 @@ geolocateControl.on("geolocate", event => {
     mapHudText.textContent = "Searches now prioritize places near you";
   }
 });
-if (navigator.permissions?.query) {
+if (!pinFromUrl && navigator.permissions?.query) {
   navigator.permissions.query({ name: "geolocation" })
     .then(status => {
       if (status.state !== "granted") return;
@@ -706,6 +871,7 @@ function openPlaceLens(item) {
   selectedPlace = item;
   const selection = ++placeSelection;
   paintPlaceLens(item);
+  placeLens.scrollTo(0, 0);
   placeLens.focus({ preventScroll: true });
   if (!item.detailsPending) return;
   appendFact("Details", "Loading…");
@@ -738,6 +904,7 @@ function paintPlaceLens(item) {
     yesNoDetail(details.payment_cards, "Cards"),
     yesNoDetail(details.payment_contactless, "Contactless")
   ].filter(Boolean).join(" · ");
+  updateSaveButton(item);
   placeLensTitle.textContent = title;
   placeLensEyebrow.textContent = postalArea
     ? "Postal code area"
@@ -864,6 +1031,7 @@ function markerFor(item, index) {
 
 function renderResults(results, { fit = false, query = "" } = {}) {
   clearMarkers();
+  resultList.parentElement.scrollTop = 0;
   resultList.replaceChildren();
   const bounds = new maplibregl.LngLatBounds();
   const visibleResults = results.slice(0, resultLimit());
@@ -937,13 +1105,14 @@ function renderResults(results, { fit = false, query = "" } = {}) {
     body.append(meta);
 
     const details = item.details && typeof item.details === "object" ? item.details : {};
-    const chipValues = [
+    const chipValues = [...new Set([
+      ...Object.keys(filters).filter(key => item.constraintMatches?.[key]).map(key => filters[key]),
       item.openNow === true ? "Open now" : item.openNow === false ? "Closed" : details.opening_hours ? "Hours" : "",
       details.brand,
       details.cuisine ? detailText(details.cuisine) : "",
       yesNoDetail(details.wheelchair, "Accessible"),
       yesNoDetail(details.delivery, "Delivery")
-    ].filter(Boolean).slice(0, 3);
+    ].filter(Boolean))].slice(0, 3);
     if (chipValues.length) {
       const chips = document.createElement("span");
       chips.className = "result-card__chips";
@@ -982,6 +1151,10 @@ function renderResults(results, { fit = false, query = "" } = {}) {
   }
 
   if (!visibleResults.length) {
+    if (Object.keys(applied).length) {
+      showEmpty("No places match these filters", "Remove a filter or search another area. Some places have incomplete information.");
+      return;
+    }
     showEmpty(
       query ? "No signal found" : "This view is quiet",
       query
@@ -1000,7 +1173,8 @@ function renderResults(results, { fit = false, query = "" } = {}) {
 }
 
 async function runSearch({ fit = false } = {}) {
-  if (!engine) return;
+  if (!engine || (directionsMode && !activeQueryOverride?.params?.route)) return;
+  clearTimeout(moveTimer);
   if (mapPickActive) setMapPickActive(false);
   const token = ++searchToken;
   const q = queryInput.value.trim();
@@ -1014,6 +1188,7 @@ async function runSearch({ fit = false } = {}) {
 
   const params = {
     ...(queryOverride?.params || { q }),
+    ...(Object.keys(applied).length ? { constraints: applied } : {}),
     size: resultLimit(),
     trace: true
   };
@@ -1035,6 +1210,7 @@ async function runSearch({ fit = false } = {}) {
   const anchor = !queryOverride && !areaBox && !hintedShards?.length ? searchAnchor() : null;
   if (anchor) params.near = { lat: anchor.lat, lon: anchor.lon };
   if (!q && !useArea) {
+    setResultsLoading(false);
     anchoredQueryActive = false;
     hidePlaceLens();
     queryReceipt.hidden = true;
@@ -1050,7 +1226,7 @@ async function runSearch({ fit = false } = {}) {
   // Previous results and the place card stay visible (dimmed) while the new
   // answer streams in — a slow query should read as "working", not "wiped".
   setResultsLoading(true);
-  setStatus("Scanning static byte ranges…", "loading");
+  setStatus("Finding places…", "loading");
   mapHudText.textContent = q ? `Searching “${q}”` : "Scanning this viewport";
   const started = performance.now();
   try {
@@ -1063,17 +1239,12 @@ async function runSearch({ fit = false } = {}) {
     anchoredQueryActive = Boolean(anchor) && !resolvedLocation;
     setResultsLoading(false);
     hidePlaceLens();
+    if (searchPanel.dataset.snap === "peek") snapSheet("half");
     renderResults(response.results, {
       fit: fit || resolvedLocation || (addressLookup && areaWasChecked),
       query: q
     });
     const ms = Math.round(performance.now() - started);
-    const queried = response.stats?.shardsQueried;
-    const available = response.stats?.shards || engine.shards?.length;
-    const shardText = queried != null
-      ? ` · ${formatNumber(queried)} of ${formatNumber(available)} shards`
-      : "";
-    const directText = hintedShards?.length ? " · direct suggestion route" : "";
     const nearLane = response.stats?.plannerLane === "osmCategoryNearby"
       || response.stats?.plannerLane === "osmNearText"
       || response.stats?.plannerLane === "osmNearExactText"
@@ -1082,12 +1253,10 @@ async function runSearch({ fit = false } = {}) {
       || response.stats?.plannerLane === "osmNearFuzzyGeo";
     const nearText = nearLane && anchor ? ` · near ${anchor.source}` : "";
     const modeText = queryOverride?.mode ? ` · ${queryOverride.mode}` : "";
-    const plannerText = PLANNER_LABELS.has(plannerLane) ? ` · ${PLANNER_LABELS.get(plannerLane)}` : "";
     const shown = Math.min(response.results.length, resultLimit());
-    const timing = `${(ms / 1000).toFixed(1)}s${shardText}`;
-    setStatus(response.total
-      ? `Showing ${formatNumber(shown)} of ${formatNumber(response.total)}${response.approximate ? "+" : ""} matches · ${timing}${directText}${nearText}${modeText}${plannerText}`
-      : `No matches · ${timing}${directText}${nearText}${modeText}${plannerText}`);
+    setStatus(shown
+      ? `${formatNumber(shown)} ${shown === 1 ? "place" : "places"}${nearText}${modeText}`
+      : "No matches");
     renderQueryReceipt(response, shown, {
       query: q,
       kind: "search",
@@ -1235,7 +1404,7 @@ function chooseSuggestion(suggestion) {
   // (a couple of small range reads) instead of re-running the query as a
   // search. Anything else — categories, streets, ambiguous names — still
   // needs the planner.
-  if (item.selection?.doc) {
+  if (item.selection?.doc && !Object.keys(applied).length) {
     runEntitySelection(item, query);
     return;
   }
@@ -1508,6 +1677,8 @@ queryInput.addEventListener("keydown", event => {
 queryInput.addEventListener("blur", () => setTimeout(hideSuggestions, 150));
 
 clearButton.addEventListener("click", () => {
+  updateFilters({});
+  setResultsLoading(false);
   queryInput.value = "";
   activeQueryOverride = null;
   selectedSuggestionHint = null;
@@ -1551,11 +1722,11 @@ for (const action of document.querySelectorAll("[data-orbit-query]")) {
 for (const example of document.querySelectorAll("[data-query]")) {
   example.addEventListener("click", () => {
     queryInput.value = example.dataset.query;
+    selectedSuggestionHint = null;
     activeQueryOverride = null;
     clearButton.hidden = false;
-    areaToggle.checked = false;
     cancelSuggestions();
-    runSearch({ fit: true });
+    runSearch({ fit: !areaToggle.checked });
   });
 }
 
@@ -1589,6 +1760,7 @@ map.on("click", event => {
   const lat = Number(event.lngLat?.lat);
   const lon = Number(event.lngLat?.lng);
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  updateFilters({});
   const coordinateQuery = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
   setMapPickActive(false);
   activeQueryOverride = {
@@ -1612,7 +1784,7 @@ map.on("movestart", event => {
 map.on("moveend", event => {
   if (!engine) return;
   // Area toggle: the box IS the query, so any settle re-runs it.
-  if (areaToggle.checked) {
+  if (areaToggle.checked && (!selectedPlace || event.originalEvent)) {
     clearTimeout(moveTimer);
     moveTimer = setTimeout(() => runSearch(), 250);
     return;
@@ -1644,6 +1816,8 @@ const stopListEl = document.querySelector("#stopList");
 const addStopButton = document.querySelector("#addStopButton");
 const swapStopsButton = document.querySelector("#swapStopsButton");
 const clearStopsButton = document.querySelector("#clearStopsButton");
+const travelModes = document.querySelector("#travelModes");
+const trafficPanel = document.querySelector("#trafficPanel");
 const departureRow = document.querySelector("#departureRow");
 const tripEndRow = document.querySelector("#tripEndRow");
 const routeReceipt = document.querySelector("#routeReceipt");
@@ -1674,7 +1848,10 @@ let routeEngine = null;
 let routeAvailable = null; // null = probing, false = missing, true = ready
 let routeCoverage = null;
 let routeBucketNames = [];
-let routeCatalogIndexes = null; // null while local, else the car-profile regions
+let routeCatalogIndexes = null;
+let activeIndex = null;
+let routeProfile = "car";
+let meshWired = false;
 let routeRegionLabel = "";
 let directionsMode = false;
 let stops = [];
@@ -1712,17 +1889,10 @@ function stopLetter(index) {
 }
 
 function bucketLabel(name) {
+  if (routeProfile !== "car") return modes[routeProfile].name;
   if (name === "peak") return "rush-hour metric";
   if (name === "base") return routeBucketNames.length > 1 ? "free-flow metric" : "static metric";
   return `${name} metric`;
-}
-
-function coverageCenter() {
-  if (!routeCoverage) return null;
-  return {
-    lat: (routeCoverage.minLat + routeCoverage.maxLat) / 2,
-    lon: (routeCoverage.minLon + routeCoverage.maxLon) / 2
-  };
 }
 
 // fitBounds silently no-ops (with a console warning) when the padding cannot
@@ -1761,86 +1931,131 @@ function activateRouteGraph(engine, label) {
   routeCoverage = { minLat: minLat / 1e7, maxLat: maxLat / 1e7, minLon: minLon / 1e7, maxLon: maxLon / 1e7 };
   routeBucketNames = engine.root.buckets.map(bucket => bucket.name);
   routeAvailable = true;
-  departureRow.hidden = routeBucketNames.length < 2;
+  renderTravelModes();
   modeDirectionsTab.title = label
     ? `Turn-by-turn routing computed in this browser — ${label}`
     : "Turn-by-turn routing computed in this browser";
   // Live traffic is bound to this exact index build (its sourceHash is
   // the mesh epoch), so the card only exists once the graph is open.
-  wireMeshControls();
-}
-
-// Catalog bboxes are [minLat, minLon, maxLat, maxLon] in degrees.
-function regionCovers(index, point, pad = COVERAGE_PAD_DEG) {
-  const [minLat, minLon, maxLat, maxLon] = index.bbox;
-  return point.lat >= minLat - pad && point.lat <= maxLat + pad
-    && point.lon >= minLon - pad && point.lon <= maxLon + pad;
-}
-
-function regionArea(index) {
-  const [minLat, minLon, maxLat, maxLon] = index.bbox;
-  return Math.max(0, maxLat - minLat) * Math.max(0, maxLon - minLon);
-}
-
-// Open the published graph covering `point` and make it the active one.
-// Regions are tried tightest-first: a small graph is the cheaper open, and
-// where coverage nests the local build is the more detailed one. A region
-// published by an older builder than this client simply does not open, so
-// the search continues with the next candidate instead of failing outright.
-async function openRegionFor(point) {
-  if (!routeCatalogIndexes) return false;
-  const candidates = routeCatalogIndexes
-    .filter(index => regionCovers(index, point))
-    .sort((left, right) => regionArea(left) - regionArea(right));
-  for (const index of candidates) {
-    try {
-      const engine = await openRouteGraphUrl(resolveIndexBase(OSM_ROUTE_CATALOG_URL, index.base));
-      activateRouteGraph(engine, humanize(index.region));
-      return true;
-    } catch {
-      // Try the next region that covers this point.
-    }
+  if (routeProfile === "car" && !meshWired) {
+    meshWired = true;
+    wireMeshControls();
+  } else {
+    renderMeshCard();
   }
-  return false;
 }
 
-async function loadRouteCatalog() {
-  const response = await fetch(OSM_ROUTE_CATALOG_URL, { cache: "no-store" });
-  if (!response.ok) throw new Error(`route catalog ${response.status}`);
-  const catalog = await response.json();
-  const indexes = (catalog.indexes || [])
-    .filter(index => index.profile === "car" && index.base && Array.isArray(index.bbox) && index.bbox.length === 4);
-  if (!indexes.length) throw new Error("route catalog publishes no car regions");
-  return indexes;
+const loadGraph = graphLoader(index =>
+  openRouteGraphUrl(resolveIndexBase(OSM_ROUTE_CATALOG_URL, index.base), { profile: index.profile }));
+
+function renderTravelModes() {
+  const profiles = new Set(routeCatalogIndexes?.map(index => index.profile));
+  travelModes.hidden = profiles.size < 2;
+  for (const button of travelModes.querySelectorAll("[data-profile]")) {
+    button.hidden = !profiles.has(button.dataset.profile);
+    button.setAttribute("aria-pressed", String(button.dataset.profile === routeProfile));
+  }
+  departureRow.hidden = routeProfile !== "car" || routeBucketNames.length < 2;
+  trafficPanel.hidden = routeProfile !== "car";
+  if (trafficPanel.hidden) trafficPanel.open = false;
+  if (directionsMode && searchPanel.dataset.snap === "peek") snapSheet("peek");
 }
 
-// A locally published graph wins when present — it is how the demo is
-// developed offline — and otherwise the demo routes on the published planet
-// catalog, opening the one region the current view needs.
+// Search-only sessions never need the planet routing catalog. A shared
+// traffic link still opens its graph immediately, even outside Directions.
+let routeDiscovery;
+function ensureRouting() {
+  return routeDiscovery ??= initRouteGraph();
+}
+
 async function initRouteGraph() {
   try {
     const probe = await fetch("route-graph/manifest.json").catch(() => null);
     if (probe?.ok) {
-      activateRouteGraph(await openRouteGraphUrl("route-graph/"), "");
-      return;
-    }
-    routeCatalogIndexes = await loadRouteCatalog();
-    const center = map.getCenter();
-    if (!await openRegionFor({ lat: center.lat, lon: center.lng })) {
-      // No region opened for the current view: directions stay available,
-      // and the first stop the user picks chooses the region instead.
+      const manifest = await probe.json();
+      if (manifest.format === "rfroute-multi-v1") {
+        const base = new URL("route-graph/", document.baseURI).href;
+        routeCatalogIndexes = regionalGraphs({ indexes: Object.keys(manifest.profiles).map(profile => ({
+          profile, base, region: "local", bbox: [-90, -180, 90, 180]
+        })) });
+        if (!routeCatalogIndexes.length) throw new Error("Empty shared graph");
+        routeProfile = routeCatalogIndexes[0].profile;
+        if (routeCatalogIndexes.some(index => index.profile === "car")) routeProfile = "car";
+        routeAvailable = true;
+      } else {
+        const engine = await openRouteGraphUrl("route-graph/");
+        if (!Object.hasOwn(modes, engine.root.profile)) throw new Error("Unsupported local graph");
+        routeProfile = engine.root.profile;
+        activateRouteGraph(engine, "");
+      }
+    } else {
+      const response = await fetch(OSM_ROUTE_CATALOG_URL, { cache: "no-store" });
+      if (!response.ok) throw new Error("Route catalog unavailable");
+      routeCatalogIndexes = regionalGraphs(await response.json());
+      if (!routeCatalogIndexes.length) throw new Error("Empty route catalog");
+      if (!routeCatalogIndexes.some(index => index.profile === routeProfile)) {
+        routeProfile = routeCatalogIndexes[0].profile;
+      }
       routeAvailable = true;
-      routeCoverage = null;
-      modeDirectionsTab.title = "Turn-by-turn routing computed in this browser";
     }
+    renderTravelModes();
+    updateDirectionsHud();
   } catch {
     routeAvailable = false;
-    routeCatalogIndexes = null;
-    modeDirectionsTab.setAttribute("aria-disabled", "true");
+    trafficPanel.hidden = true;
     modeDirectionsTab.title = "No route graph published";
     if (directionsMode) enterDirectionsUnavailable();
   }
 }
+
+async function graphFor(points, token, { snap = true } = {}) {
+  await ensureRouting();
+  if (token !== routeToken || !routeAvailable) return null;
+  const snapPoints = engine => Promise.allSettled(points.map(point => engine.snap(point)));
+  if (!routeCatalogIndexes) {
+    if (!points.every(point => insideCoverage(point))) return null;
+    return snap ? snapPoints(routeEngine) : [];
+  }
+  const candidates = candidatesFor(routeCatalogIndexes, routeProfile, points);
+  let failed = null;
+  for (const index of candidates) {
+    if (pulseMesh && index !== activeIndex) continue;
+    let engine;
+    try {
+      engine = index === activeIndex ? routeEngine : await loadGraph(index);
+    } catch {
+      if (token !== routeToken) return null;
+      continue;
+    }
+    if (token !== routeToken) return null;
+    // Region rectangles can overlap far from a real border. Check the
+    // network before committing the graph, even for a single stop.
+    const matches = snap ? await snapPoints(engine) : [];
+    if (token !== routeToken || (pulseMesh && index !== activeIndex)) return null;
+    if (matches.some(result => result.status === "rejected")) {
+      failed ??= matches;
+      continue;
+    }
+    if (index !== activeIndex) {
+      activeIndex = index;
+      activateRouteGraph(engine, humanize(index.region));
+    }
+    return matches;
+  }
+  return failed;
+}
+
+async function openTrafficGraph() {
+  if (routeEngine || routeProfile !== "car") return;
+  const token = routeToken;
+  const points = stops.filter(stop => stop.place).map(stop => stop.place);
+  const matches = await graphFor(points.length ? points : [searchAnchor()], token, { snap: false });
+  if (!matches && token === routeToken) showToast("No driving graph available here.", "error");
+}
+
+trafficPanel.addEventListener("toggle", () => {
+  if (trafficPanel.open) openTrafficGraph();
+});
 
 function newStop() {
   return { text: "", place: null, snap: null, error: "", suggestToken: 0, resolveToken: 0 };
@@ -1851,7 +2066,7 @@ function resolvedStops() {
 }
 
 function directionsReady() {
-  return stops.length >= 2 && stops.every(stop => stop.place && !stop.error);
+  return stops.length >= 2 && stops.every(stop => stop.place && stop.snap && !stop.error);
 }
 
 /** The end mode the itinerary planner is asked for. */
@@ -1903,6 +2118,13 @@ function setDirectionsMode(on) {
   searchControls.hidden = on;
   directionsControls.hidden = !on;
   if (on) {
+    updateFilters({});
+    activeQueryOverride = null;
+    ++searchToken;
+    clearTimeout(moveTimer);
+    setResultsLoading(false);
+    areaToggle.checked = false;
+    anchoredQueryActive = false;
     setMapPickActive(false);
     cancelSuggestions();
     suggestionsSuppressed = false;
@@ -1916,9 +2138,10 @@ function setDirectionsMode(on) {
     searchPanel.classList.add("has-query");
     clearMarkers();
     if (routeAvailable === false) {
-      enterDirectionsUnavailable();
-      return;
+      routeDiscovery = null;
+      routeAvailable = null;
     }
+    ensureRouting();
     routeSetupHint.hidden = true;
     directionsForm.hidden = false;
     while (stops.length < 2) stops.push(newStop());
@@ -1935,23 +2158,17 @@ function setDirectionsMode(on) {
         ? routePlan.candidates[routePlan.active].distanceMeters
         : routePlan.trip.totalMeters;
       setStatus(`Route ready · ${formatDuration(seconds)} · ${formatDistance(meters)}`);
-      mapHudText.textContent = `${formatDuration(seconds)} drive · ${formatDistance(meters)}`;
+      mapHudText.textContent = `${formatDuration(seconds)} ${modes[routeProfile].trip} · ${formatDistance(meters)}`;
     } else {
       directionsEmptyState();
       setStatus("Plot a route", "ready");
-      const center = map.getCenter();
-      if (routeCoverage && !insideCoverage({ lat: center.lat, lon: center.lng }, 0.02)) {
-        safeFitBounds(
-          [[routeCoverage.minLon, routeCoverage.minLat], [routeCoverage.maxLon, routeCoverage.maxLat]],
-          { padding: resultFitPadding(), maxZoom: 12, duration: 900 }
-        );
-        mapHudText.textContent = "Directions cover the published route graph";
-      } else {
-        updateDirectionsHud();
-      }
+      if (stops.some(stop => stop.place)) refreshStops();
+      else updateDirectionsHud();
       stops[0]?.input?.focus();
     }
   } else {
+    ++searchToken;
+    setResultsLoading(false);
     cancelStopPick();
     clearRouteLayers();
     clearStopMarkers();
@@ -2040,7 +2257,7 @@ async function requestStopSuggest(index) {
     return;
   }
   try {
-    const anchor = coverageCenter() || searchAnchor();
+    const anchor = stops.find(other => other !== stop && other.place)?.place || searchAnchor();
     const response = await suggestOsmQuery(engine, {
       q,
       size: 6,
@@ -2063,66 +2280,72 @@ function setStopNote(stop, text, tone = "") {
   stop.row.dataset.state = tone === "error" ? "invalid" : "";
 }
 
-async function setStopPlace(index, place) {
+function setStopPlace(index, place) {
   const stop = stops[index];
   if (!stop) return;
-  const token = ++stop.resolveToken;
+  stop.resolveToken++;
+  stop.suggestToken++;
+  hideStopSuggest(stop);
   stop.place = place;
-  stop.snap = null;
-  stop.error = "";
-  if (!routeEngine || (routeCoverage && !insideCoverage(place))) {
-    // One regional graph routes within itself, so a stop outside the open
-    // region can only move the whole route: allowed while this is the sole
-    // anchor, refused once another stop is committed to the current region.
-    const anchored = stops.some(other => other !== stop && other.place && !other.error);
-    const switched = !anchored && await openRegionFor(place);
-    if (token !== stop.resolveToken) return;
-    if (!switched) {
-      stop.error = "coverage";
-      setStopNote(stop, "Outside the routable area", "error");
-      showToast(
-        anchored && routeRegionLabel
-          ? `This route is inside ${routeRegionLabel} — clear the stops to route somewhere else.`
-          : "No published route graph covers that point yet.",
-        "error"
-      );
-      updateStopMarkers();
-      maybeRoute();
-      return;
-    }
+  return refreshStops();
+}
+
+// Invalidate the previous route before doing any asynchronous discovery.
+// Re-snapping is cheap on the same graph (the engine caches it), and required
+// when a new mode or a wider region changes the available paths.
+async function refreshStops() {
+  const token = ++routeToken;
+  routePlan = null;
+  routeCard.dataset.state = "";
+  clearRouteLayers();
+  const placed = stops.filter(stop => stop.place);
+  for (const stop of placed) {
+    stop.snap = null;
+    stop.error = "";
+    setStopNote(stop, "");
   }
-  if (!routeEngine) {
-    setStopNote(stop, "Route graph still loading — try again in a moment", "error");
-    stop.error = "loading";
+  if (!directionsMode) return;
+  clearCorridorResults();
+  directionsEmptyState();
+  updateStopMarkers();
+  updateTripEndRow();
+  updateDirectionsHud();
+  if (!placed.length) {
+    setStatus("Plot a route", "ready");
     return;
   }
-  setStopNote(stop, "Snapping to the road network…");
-  updateStopMarkers();
-  try {
-    const snapped = await routeEngine.snap({ lat: place.lat, lon: place.lon });
-    if (token !== stop.resolveToken) return;
-    const match = snapped.matches[0];
-    stop.snap = {
-      lat: match.snappedLatE7 / 1e7,
-      lon: match.snappedLonE7 / 1e7,
-      meters: match.distMeters
-    };
-    setStopNote(stop, stop.snap.meters >= SNAP_NOTE_MIN_METERS
-      ? `Snapped ${formatDistance(stop.snap.meters)} to the nearest road`
-      : "");
-  } catch (error) {
-    if (token !== stop.resolveToken) return;
-    if (error?.code === "RANGEFIND_ROUTE_SNAP_TOO_FAR") {
-      stop.error = "snap";
-      setStopNote(stop, "No road within 250 m of this point", "error");
-      showToast("No road near that point — try closer to a street.", "error");
-    } else {
-      stop.error = "snap";
-      setStopNote(stop, error?.message || "Snap failed", "error");
-    }
+  setStatus("Finding nearby paths…", "loading");
+  mapHudText.textContent = "Finding nearby paths…";
+  const matches = await graphFor(placed.map(stop => stop.place), token);
+  if (token !== routeToken || !routeAvailable) return;
+  const mode = modes[routeProfile].name;
+  if (!matches) {
+    const message = pulseMesh
+      ? "Turn off live traffic to change regions."
+      : mode + " needs a single available region covering all stops. Try another mode or move a stop.";
+    for (const stop of placed) stop.error = "coverage";
+    setStatus(message, "error");
+    mapHudText.textContent = mode + " unavailable";
+    showEmpty(mode + " unavailable", message);
+    return;
   }
-  updateStopMarkers();
+  for (const [index, result] of matches.entries()) {
+    const stop = placed[index];
+    const match = result.value?.matches?.[0];
+    if (!match) {
+      stop.error = "snap";
+      const message = result.reason?.code === "RANGEFIND_ROUTE_SNAP_TOO_FAR"
+        ? "No " + mode.toLowerCase() + " route within 250 m"
+        : "Could not load the " + mode.toLowerCase() + " network";
+      setStopNote(stop, message, "error");
+      continue;
+    }
+    stop.snap = { lat: match.snappedLatE7 / 1e7, lon: match.snappedLonE7 / 1e7, meters: match.distMeters };
+    setStopNote(stop, stop.snap.meters >= SNAP_NOTE_MIN_METERS
+      ? "Snapped " + formatDistance(stop.snap.meters) + " to the nearest path" : "");
+  }
   maybeRoute();
+  if (placed.some(stop => stop.error)) setStatus("Move the highlighted stop or change travel mode.", "error");
 }
 
 async function resolveStopText(index, text, shards = []) {
@@ -2130,24 +2353,28 @@ async function resolveStopText(index, text, shards = []) {
   if (!stop || !engine) return;
   const q = String(text || "").trim();
   stop.text = q;
+  const coords = q.split(",").map(value => value.trim());
+  if (coords.length === 2 && coords.every(value => /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value))) {
+    const [lat, lon] = coords.map(Number);
+    if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) return setStopPlace(index, { lat, lon, label: q });
+  }
   stop.place = null;
   stop.snap = null;
   stop.error = "";
   const token = ++stop.resolveToken;
+  refreshStops();
   if (!q) {
     setStopNote(stop, "");
-    updateStopMarkers();
-    maybeRoute();
     return;
   }
   setStopNote(stop, "Locating…");
   try {
-    const anchor = coverageCenter() || searchAnchor();
+    const anchor = stops.find(other => other !== stop && other.place)?.place || searchAnchor();
     const params = { q, size: 1 };
     if (shards?.length) params.shards = [...shards];
     else if (anchor) params.near = { lat: anchor.lat, lon: anchor.lon };
     const response = await searchOsmQuery(engine, params);
-    if (token !== stop.resolveToken) return;
+    if (token !== stop.resolveToken || stops[index] !== stop) return;
     const hit = (response.results || []).find(item => Number.isFinite(item.lat) && Number.isFinite(item.lon));
     if (!hit) {
       stop.error = "match";
@@ -2160,7 +2387,7 @@ async function resolveStopText(index, text, shards = []) {
     stop.input.value = label;
     setStopPlace(index, { lat: hit.lat, lon: hit.lon, label });
   } catch (error) {
-    if (token !== stop.resolveToken) return;
+    if (token !== stop.resolveToken || stops[index] !== stop) return;
     stop.error = "match";
     setStopNote(stop, error?.message || "Lookup failed", "error");
     maybeRoute();
@@ -2229,8 +2456,7 @@ function renderStops() {
       remove.addEventListener("click", () => {
         stops.splice(index, 1);
         renderStops();
-        updateStopMarkers();
-        maybeRoute();
+        refreshStops();
       });
       tools.append(remove);
     }
@@ -2256,9 +2482,24 @@ function renderStops() {
     let debounce = null;
     input.addEventListener("input", () => {
       clearTimeout(debounce);
-      debounce = setTimeout(() => requestStopSuggest(index), SUGGEST_DEBOUNCE_MS);
+      stop.resolveToken++;
+      stop.text = input.value;
+      setStopNote(stop, "");
+      if (stop.place) {
+        stop.place = null;
+        stop.snap = null;
+        stop.error = "";
+        refreshStops();
+      }
+      debounce = setTimeout(() => {
+        if (stops[index] === stop && !stop.place && document.activeElement === input) requestStopSuggest(index);
+      }, SUGGEST_DEBOUNCE_MS);
     });
     input.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === "Escape") {
+        clearTimeout(debounce);
+        stop.suggestToken++;
+      }
       const items = stop.suggestItems || [];
       if (event.key === "ArrowDown" && items.length) {
         event.preventDefault();
@@ -2662,6 +2903,7 @@ function fitRoutePlan() {
 // --- Route computation -----------------------------------------------------
 
 function departureParams() {
+  if (routeProfile !== "car") return {};
   const live = pulseMesh?.provider() ?? null;
   // Every route call in this file spreads departureParams(), so attaching
   // the live provider here reaches point-to-point routes, alternatives,
@@ -2886,7 +3128,7 @@ function meshRequested() {
 }
 
 async function togglePulseMesh(on) {
-  if (!routeEngine) return null;
+  if (!routeEngine || routeProfile !== "car") return null;
   if (!on) {
     if (meshTimer) { clearInterval(meshTimer); meshTimer = null; }
     if (pulseMesh) await pulseMesh.stop();
@@ -3182,7 +3424,9 @@ function meshStatChip(label, value) {
 
 function renderMeshCard() {
   if (!meshCard) return;
-  meshCard.hidden = !routeEngine;
+  meshCard.hidden = !routeEngine || routeProfile !== "car";
+  trafficPanel.hidden = routeProfile !== "car";
+
   const running = Boolean(pulseMesh);
   meshToggle.textContent = running ? "Turn off" : "Turn on live traffic";
   meshToggle.classList.toggle("active", running);
@@ -3347,7 +3591,7 @@ async function reportMeshIncident(entry) {
   }
   showToast(
     result.reason === "no-position"
-      ? "Reports come from where you are: start the demo drive, or share your location, first."
+      ? "Reports come from where you are: start the route preview, or share your location, first."
       : `Report declined by the protocol (${result.reason})`,
     "error"
   );
@@ -3412,7 +3656,7 @@ async function shareThisDrive() {
   input.addEventListener("focus", () => input.select());
   const note = document.createElement("small");
   note.textContent = meshShareFine
-    ? "45 bytes in the fragment — the page host never sees it. Expires in 3 hours. Start the demo drive to publish."
+    ? "45 bytes in the fragment — the page host never sees it. Expires in 3 hours. Start the route preview to publish."
     : "Stops only: this link carries no position at all. Expires in 3 hours.";
   meshShareOut.append(input, note);
   input.select();
@@ -5385,6 +5629,8 @@ if (typeof window !== "undefined") {
 }
 
 function clearCorridorResults() {
+  ++searchToken;
+  setResultsLoading(false);
   clearMarkers();
   resultList.hidden = true;
   resultList.replaceChildren();
@@ -5454,7 +5700,7 @@ async function computeRoute() {
       ? routePlan.candidates[routePlan.active].distanceMeters
       : routePlan.trip.totalMeters;
     setStatus(`Route ready · ${formatDuration(seconds)} · ${formatDistance(meters)} · ${formatNumber(ms)} ms`);
-    mapHudText.textContent = `${formatDuration(seconds)} drive · ${formatDistance(meters)}`;
+    mapHudText.textContent = `${formatDuration(seconds)} ${modes[routeProfile].trip} · ${formatDistance(meters)}`;
   } catch (error) {
     if (token !== routeToken) return;
     routePlan = null;
@@ -5463,9 +5709,9 @@ async function computeRoute() {
     routeReceipt.dataset.state = "error";
     routeReceiptSummary.textContent = "Trace interrupted";
     const friendly = error?.code === "RANGEFIND_ROUTE_SNAP_TOO_FAR"
-      ? "No road near one of your points."
+      ? "No suitable path near one of your points."
       : error?.code === "RANGEFIND_ROUTE_NO_PATH"
-        ? "No drivable path connects those points."
+        ? "No path connects those points in this travel mode."
         : error?.code === "RANGEFIND_ROUTE_BAD_POINT"
           ? "Those coordinates are outside the valid range."
           : error?.message || "Routing failed";
@@ -5487,7 +5733,7 @@ function promoteCandidate(index) {
   fitRoutePlan();
   const active = routePlan.candidates[index];
   setStatus(`Alternative selected · ${formatDuration(active.seconds)} · ${formatDistance(active.distanceMeters)}`);
-  mapHudText.textContent = `${formatDuration(active.seconds)} drive · ${formatDistance(active.distanceMeters)}`;
+  mapHudText.textContent = `${formatDuration(active.seconds)} ${modes[routeProfile].trip} · ${formatDistance(active.distanceMeters)}`;
 }
 
 // --- Route summary card ----------------------------------------------------
@@ -5612,6 +5858,7 @@ function renderRouteCard() {
   }
   renderSteps();
   routeStepsWrap.open = true;
+  if (routeProfile === "car") routeBucketEl.textContent = "Driving · " + routeBucketEl.textContent;
   routeNavActions.hidden = !routeEngine;
   // A new route is a new corridor: the mesh re-scopes to it, and the card
   // says what the live metric did to the answer.
@@ -5690,7 +5937,7 @@ function runCorridorSearch(query, label, chip) {
 // --- Live navigation -------------------------------------------------------
 //
 // Turn-by-turn over the same static substrate: the position stream (real
-// geolocation or a simulated demo drive replaying the route at the road
+// geolocation or a simulated route preview replaying the route at the road
 // speeds the metric itself modeled) is matched against the active route with
 // rangefind's own corridor math (prepareRoute / matchPointToRoute), and going
 // off route triggers a client-side reroute whose coarse polyline renders
@@ -6202,7 +6449,7 @@ function navArrive() {
   navOffRouteButton.hidden = true;
   updateNavStepsHighlight(nav.model.steps.length);
   navSpeak("You have arrived at your destination");
-  showToast("You have arrived — nicely driven.", "info");
+  showToast("You have arrived.", "info");
 }
 
 function installNavRoute(route, { keepVoice = false, liveSeconds = null } = {}) {
@@ -6388,7 +6635,7 @@ function navSimTick() {
   sim.lastTick = now;
   const dt = elapsed * nav.speed;
   if (sim.veer) {
-    sim.veer.dist += 11 * dt;
+    sim.veer.dist += modes[routeProfile].speed * dt;
     const pos = offsetPointMeters(sim.veer.lat, sim.veer.lon, sim.veer.bearing, sim.veer.dist);
     navHandleFix(pos.lat, pos.lon, sim.veer.bearing);
     return;
@@ -6396,7 +6643,9 @@ function navSimTick() {
   const model = nav.model;
   const boundary = navNextBoundary(model, sim.progress);
   const step = model.steps[boundary - 1];
-  const speed = step && step.seconds > 0 ? Math.max(3.5, (step.meters * model.scale) / step.seconds) : 12;
+  const speed = step && step.seconds > 0
+    ? Math.max(routeProfile === "car" ? 3.5 : 0.5, (step.meters * model.scale) / step.seconds)
+    : modes[routeProfile].speed;
   sim.progress = Math.min(model.total, sim.progress + speed * dt);
   const point = pointAtProgress(model.prepared, sim.progress);
   // GPS-like jitter: a small smoothed random walk, in meters.
@@ -6469,7 +6718,7 @@ function startNavigation(source) {
   navRecenterButton.hidden = true;
   navMuteButton.setAttribute("aria-pressed", "false");
   navMuteButton.textContent = "Voice on";
-  navSourceTag.textContent = source === "sim" ? "demo drive" : "live gps";
+  navSourceTag.textContent = source === "sim" ? "route preview" : "live gps";
   navSetSpeed(4);
   drawNavRoute(route.geometry);
   renderNavSteps();
@@ -6498,7 +6747,7 @@ function startNavigation(source) {
   if (source === "sim") {
     nav.sim = { progress: 0, veer: null, jitterX: 0, jitterY: 0 };
     nav.simTimer = setInterval(navSimTick, NAV_SIM_TICK_MS);
-    navSpeak("Starting demo drive");
+    navSpeak("Starting route preview");
   } else {
     navDistanceEl.textContent = "—";
     navInstructionEl.textContent = "Waiting for a GPS fix…";
@@ -6508,7 +6757,7 @@ function startNavigation(source) {
         if (!nav || nav.source !== "gps") return;
         if (routeCoverage && !insideCoverage({ lat: latitude, lon: longitude }, 0.05)) {
           showToast(
-            `Your GPS fix is outside the ${routeRegionLabel || "open"} route graph — switching to the demo drive.`,
+            `Your GPS fix is outside the ${routeRegionLabel || "open"} route graph — switching to the route preview.`,
             "error",
             5200
           );
@@ -6520,8 +6769,8 @@ function startNavigation(source) {
       error => {
         if (!nav || nav.source !== "gps") return;
         showToast(error?.code === 1
-          ? "Location permission denied — try the demo drive instead."
-          : "No GPS fix available — try the demo drive instead.", "error", 5200);
+          ? "Location permission denied — try the route preview instead."
+          : "No GPS fix available — try the route preview instead.", "error", 5200);
         endNavigation();
       },
       { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 }
@@ -6541,7 +6790,7 @@ function switchNavToSim() {
   nav.simTimer = setInterval(navSimTick, NAV_SIM_TICK_MS);
   navSpeedGroup.hidden = false;
   navOffRouteButton.hidden = false;
-  navSourceTag.textContent = "demo drive";
+  navSourceTag.textContent = "route preview";
 }
 
 // Suggest dropdowns must not linger under the hidden panel.
@@ -6582,7 +6831,7 @@ function endNavigation() {
 navDemoButton.addEventListener("click", () => startNavigation("sim"));
 navGpsButton.addEventListener("click", () => {
   if (!navigator.geolocation) {
-    showToast("Geolocation is unavailable in this browser — try the demo drive.", "error");
+    showToast("Geolocation is unavailable in this browser — try the route preview.", "error");
     return;
   }
   startNavigation("gps");
@@ -6632,7 +6881,7 @@ addStopButton.addEventListener("click", () => {
   if (stops.length >= MAX_STOPS) return;
   stops.push(newStop());
   renderStops();
-  updateStopMarkers();
+  refreshStops();
   stops[stops.length - 1].input.focus();
 });
 
@@ -6641,8 +6890,7 @@ swapStopsButton.addEventListener("click", () => {
   stops.reverse();
   for (const stop of stops) stop.resolveToken++;
   renderStops();
-  updateStopMarkers();
-  maybeRoute();
+  refreshStops();
 });
 
 clearStopsButton.addEventListener("click", () => {
@@ -6659,6 +6907,30 @@ clearStopsButton.addEventListener("click", () => {
   updateDirectionsHud();
   stops[0].input.focus();
 });
+
+for (const button of travelModes.querySelectorAll("[data-profile]")) {
+  button.addEventListener("click", () => {
+    if (nav || (routeProfile === button.dataset.profile && routePlan)) return;
+    if (pulseMesh) {
+      showToast("Turn off live traffic before changing travel mode.");
+      return;
+    }
+    if (routeProfile === button.dataset.profile) {
+      refreshStops();
+      return;
+    }
+    routeProfile = button.dataset.profile;
+    activeIndex = null;
+    routeEngine = null;
+    routeCoverage = null;
+    routeRegionLabel = "";
+    modeDirectionsTab.title = "Turn-by-turn routing computed in this browser";
+    routeBucketNames = [];
+    renderTravelModes();
+    renderMeshCard();
+    refreshStops();
+  });
+}
 
 for (const option of departureRow.querySelectorAll("[data-departure]")) {
   option.addEventListener("click", () => {
@@ -6695,7 +6967,7 @@ for (const chip of routeCard.querySelectorAll("[data-corridor]")) {
 }
 
 map.on("click", event => {
-  if (!directionsMode || !routeAvailable) return;
+  if (!directionsMode || routeAvailable === false) return;
   // Alternative polylines own their own click (promotion).
   if (map.getLayer("route-alt")) {
     if (map.queryRenderedFeatures(event.point, { layers: ["route-alt"] }).length) return;
@@ -6857,7 +7129,7 @@ syncSheetMode();
 async function boot() {
   loadIndexStatus();
   await loadRangefindWasm();
-  initRouteGraph();
+  if (location.hash.length > 40) openTrafficGraph();
   engine = await createSearch({
     baseUrl: OSM_INDEX_BASE_URL,
     preview: true,
@@ -6871,7 +7143,9 @@ async function boot() {
   regionMetric.textContent = formatNumber(shardCount);
   indexMeta.textContent = `${builtAt ? `Manifest ${builtAt}. ` : ""}Queries run entirely in this browser over immutable HTTP byte ranges.`;
 
-  await runSearch();
+  if (selectedPlace || directionsMode) return;
+  if (pinFromUrl && !queryInput.value) showPin(pinFromUrl);
+  else await runSearch();
 }
 
 boot().catch(error => {

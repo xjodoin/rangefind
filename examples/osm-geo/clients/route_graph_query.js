@@ -300,8 +300,14 @@ export async function openRouteGraph(options) {
   const inflate = options.inflate || defaultInflate;
   const verify = options.verifyChecksums !== false && typeof crypto !== "undefined" && crypto.subtle;
 
-  const manifest = JSON.parse(new TextDecoder().decode(await io.readFile("manifest.json")));
+  const directory = JSON.parse(new TextDecoder().decode(await io.readFile("manifest.json")));
+  const shared = directory.format === "rfroute-multi-v1";
+  const manifest = shared ? directory.profiles?.[options.profile] : directory;
+  if (shared && (!["car", "bike", "foot"].includes(options.profile) || manifest?.profile !== options.profile)) {
+    throw new Error("Shared graph requires an available routing profile");
+  }
   const root = decodeRouteRoot(await inflate(await io.readFile(manifest.root)));
+  if (options.profile != null && root.profile !== options.profile) throw new Error("Wrong routing profile");
   const levelCount = root.levelFanouts.length;
   const cumFanout = [1];
   for (const fanout of root.levelFanouts) cumFanout.push(cumFanout[cumFanout.length - 1] * fanout);
@@ -439,7 +445,14 @@ export async function openRouteGraph(options) {
     let promise = geometryCache.get(leaf);
     if (!promise) {
       const entry = root.leaves[leaf];
-      promise = fetchObject(entry.shardIndex, entry.geometryPointer, "unpack").then(bytes => decodeRouteGeometry(bytes));
+      if (entry.pointer.checksum.value === entry.geometryPointer.checksum.value) {
+        promise = loadCell(leaf, "unpack").then(cell => {
+          if (!cell.geometry) throw new Error("Missing embedded geometry");
+          return cell.geometry;
+        });
+      } else {
+        promise = fetchObject(entry.shardIndex, entry.geometryPointer, "unpack").then(bytes => decodeRouteGeometry(bytes, root.profile));
+      }
       geometryCache.set(leaf, promise);
       promise.catch(() => geometryCache.delete(leaf));
     }
@@ -643,6 +656,7 @@ export async function openRouteGraph(options) {
   function loadNames() {
     if (!namesPromise) {
       namesPromise = io.readFile(root.namesFile).then(async bytes => JSON.parse(new TextDecoder().decode(await inflate(bytes))));
+      namesPromise.catch(() => { namesPromise = null; });
     }
     return namesPromise;
   }
@@ -1012,6 +1026,7 @@ export async function openRouteGraph(options) {
             ratio: projected.totalMeters > 0 ? projected.alongMeters / projected.totalMeters : 0,
             snappedLatE7: projected.latE7,
             snappedLonE7: projected.lonE7,
+            shapeSegment: projected.segment,
             bearingDeg: segmentBearing(points, projected.segment, cosLat)
           });
         }
@@ -1051,7 +1066,7 @@ export async function openRouteGraph(options) {
     return { contextLeaves, contextCells };
   }
 
-  async function fetchContexts(contexts, bucket) {
+  async function fetchContexts(contexts, bucket, longTrip = false) {
     const cellPromises = [...contexts.contextLeaves].sort((a, b) => a - b).map(leaf => [leaf, loadCell(leaf)]);
     const overlayPromises = [];
     for (let level = 1; level <= levelCount; level++) {
@@ -1060,11 +1075,25 @@ export async function openRouteGraph(options) {
       }
     }
     if (!root.topOverlay.cells) overlayPromises.push([`top`, loadOverlay(bucket, levelCount + 1, 0)]);
-    const topSlicePromises = root.topOverlay.cells
-      ? [...new Set([...contexts.contextLeaves].map(leaf => cellAtLevel(leaf, levelCount)))]
-        .sort((a, b) => a - b)
-        .map(cell => loadTopSlice(bucket, cell))
-      : [];
+    const topSlicePromises = [];
+    const slices = root.topOverlay.cells;
+    if (slices) {
+      const needed = new Set([...contexts.contextLeaves].map(leaf => cellAtLevel(leaf, levelCount)));
+      for (const cell of [...needed].sort((a, b) => a - b)) {
+        topSlicePromises.push(loadTopSlice(bucket, cell));
+      }
+      // Sharing can split sparse walking overlays into many small rows.
+      // Overlap modest top layers with the first fetch wave. Only expand
+      // the read budget for long trips that cross multiple top cells.
+      if (shared && slices.length <= 8) {
+        const budget = longTrip && needed.size > 1 ? 1024 * 1024 : 64 * 1024;
+        const remaining = slices.map((_, i) => i).filter(i => !needed.has(i));
+        const bytes = remaining.reduce((sum, i) => sum + slices[i].pointers[bucket].length, 0);
+        if (bytes <= budget) {
+          for (const i of remaining) loadTopSlice(bucket, i).catch(() => {});
+        }
+      }
+    }
     const cells = new Map();
     for (const [leaf, promise] of cellPromises) cells.set(leaf, await promise);
     const overlays = new Map();
@@ -1643,6 +1672,29 @@ export async function openRouteGraph(options) {
     return { kind: "overlay", level: childLevel, cell: cellAtLevel(leafOfNode(fromNode), childLevel) };
   }
 
+  // A shortcut is unpacked against immutable per-bucket weights. Reuse
+  // only those intermediate edge IDs, never snaps, traffic or directions.
+  // Keep the cache local to this graph and bound both keys and path length.
+  const expansions = new Map();
+  let expansionSize = 0;
+  function expandShortcut(bucket, item, compute) {
+    const { step, fromNode, toNode } = item;
+    const key = [bucket, step.level, fromNode, toNode, step.weight].join("/");
+    const cached = expansions.get(key);
+    if (cached) return cached;
+    const path = compute();
+    if (path.length && path.length <= 4096) {
+      while (expansions.size >= 1024 || expansionSize + path.length > 16384) {
+        const first = expansions.keys().next().value;
+        expansionSize -= expansions.get(first).length;
+        expansions.delete(first);
+      }
+      expansions.set(key, path);
+      expansionSize += path.length;
+    }
+    return path;
+  }
+
   async function unpackChain(items, bucket, factors) {
     const root = { children: items.map(item => ({ ...item, resolved: null, children: null })) };
     let frontier = root.children;
@@ -1653,6 +1705,12 @@ export async function openRouteGraph(options) {
         const key = need.kind === "cell" ? `c${need.leaf}` : `o${need.level}:${need.cell}`;
         if (!loads.has(key)) {
           loads.set(key, need.kind === "cell" ? loadCell(need.leaf, "unpack") : loadOverlay(bucket, need.level, need.cell));
+        }
+        // A resolved cell is going to supply the shape of this leg. Put
+        // that range in the same fetch wave as its topology, allowing both
+        // reads to proceed while other shortcuts are still being expanded.
+        if (need.kind === "cell" && !geometryCache.has(need.leaf)) {
+          loadCellGeometry(need.leaf).catch(() => {});
         }
         item.needKey = key;
       }
@@ -1688,12 +1746,12 @@ export async function openRouteGraph(options) {
           item.resolved = [{ leaf: cell.cellId, edge: found, cell }];
         } else if (step.level - 1 === 0) {
           const cell = object;
-          const path = dijkstraWithinCell(cell, fromNode, toNode, step.weight, factors);
+          const path = expandShortcut(bucket, item, () => dijkstraWithinCell(cell, fromNode, toNode, step.weight, factors));
           item.resolved = path.map(edge => ({ leaf: cell.cellId, edge, cell }));
         } else {
           const childLevel = step.level - 1;
           const childCell = cellAtLevel(leafOfNode(fromNode), childLevel);
-          const steps = dijkstraWithinOverlay(object, fromNode, toNode, step.weight, childLevel, childCell);
+          const steps = expandShortcut(bucket, item, () => dijkstraWithinOverlay(object, fromNode, toNode, step.weight, childLevel, childCell));
           item.children = steps.map(sub => ({ ...sub, resolved: null, children: null }));
           next.push(...item.children);
         }
@@ -1871,7 +1929,23 @@ export async function openRouteGraph(options) {
   }
 
   async function finishRoute(response, chain, sameEdgeUsed, bucket, factors, wantNames, departure = null) {
-    const rawEdges = sameEdgeUsed ? [] : await unpackChain(chain.items, bucket, factors);
+    const interior = sameEdgeUsed ? [] : await unpackChain(chain.items, bucket, factors);
+    // The solver may choose either side of an exact intersection as its
+    // seed. Include the travelled part once, whichever seed won the tie.
+    // Snap already fetched the cells and geometry for these endpoints.
+    const start = chain.startMatch;
+    const end = chain.endMatch;
+    const partial = async (match, from, to) => ({
+      cell: await loadCell(match.leaf), leaf: match.leaf, edge: match.edgeIndex,
+      from, to, fraction: (to?.ratio ?? 1) - (from?.ratio ?? 0)
+    });
+    const rawEdges = interior.slice();
+    if (sameEdgeUsed) {
+      if (end.ratio > start.ratio) rawEdges.push(await partial(start, start, end));
+    } else {
+      if (start && start.ratio < 1) rawEdges.unshift(await partial(start, start, null));
+      if (end && end.ratio > 0) rawEdges.push(await partial(end, null, end));
+    }
     // Geometry blocks for exactly the leaves the route passes through, in
     // one parallel wave alongside the names sidecar.
     const geometryLeaves = [...new Set(rawEdges.map(raw => raw.leaf))];
@@ -2062,8 +2136,12 @@ export async function openRouteGraph(options) {
       previousStart = startNode;
       previousCell = cell;
       previousEdge = edge;
-      for (let i = 0; i < points.length; i += 2) pushPoint(points[i], points[i + 1]);
-      if (cell.junctions[edge]) {
+      const firstVertex = raw.from ? raw.from.shapeSegment + 1 : 0;
+      const afterVertex = raw.to ? raw.to.shapeSegment + 1 : points.length / 2;
+      for (let i = firstVertex * 2; i < afterVertex * 2; i += 2) pushPoint(points[i], points[i + 1]);
+      if (raw.to) pushPoint(raw.to.snappedLatE7, raw.to.snappedLonE7);
+      const packedIndex = Math.min(cell.junctions[edge] >>> 3, points.length / 2 - 1);
+      if (cell.junctions[edge] && packedIndex >= firstVertex && packedIndex < afterVertex) {
         // Packed as kind + polylinePointIndex * 8 (signals often sit on
         // interior way nodes, not the junction node itself).
         const packed = cell.junctions[edge];
@@ -2080,7 +2158,8 @@ export async function openRouteGraph(options) {
         const previous = junctions[junctions.length - 1];
         const lat = points[pointIndex * 2] / 1e7;
         const lon = points[pointIndex * 2 + 1] / 1e7;
-        const atMeters = Math.round((distanceMeters + (cell.distsDm[edge] / 10) * along) * 10) / 10;
+        const travelled = Math.min(raw.fraction ?? 1, Math.max(0, along - (raw.from?.ratio ?? 0)));
+        const atMeters = Math.round((distanceMeters + (cell.distsDm[edge] / 10) * travelled) * 10) / 10;
         const duplicate = mergesWithPreviousJunction(
           previous,
           kind,
@@ -2090,8 +2169,8 @@ export async function openRouteGraph(options) {
         );
         if (!duplicate) junctions.push({ kind, lat, lon, atMeters });
       }
-      const meters = cell.distsDm[edge] / 10;
-      let seconds = cellEdgeWeight(cell, edge, factors) / 10;
+      const meters = cell.distsDm[edge] / 10 * (raw.fraction ?? 1);
+      let seconds = cellEdgeWeight(cell, edge, factors) / 10 * (raw.fraction ?? 1);
       distanceMeters += meters;
       // Posted limit in km/h, 0 when the way carried no maxspeed tag. This is
       // the sign, not the modelled speed: `seconds` also absorbs surface
@@ -2129,13 +2208,12 @@ export async function openRouteGraph(options) {
       // it is never the road before or after it. Two ways round that: arcs
       // always join each other, and never join anything else.
       const last = steps[steps.length - 1];
-      const continues = last && (
-        roundabout ? last.roundabout : (!last.roundabout && last.name === name)
-      // A fork keeps the road's name — that is precisely what makes it
-      // invisible — so folding on the name alone swallowed the one junction
-      // where the driver had to choose. A step boundary is where an
-      // instruction can be attached, and a fork needs one.
-      ) && !forkArms;
+      // Merge an arrival sliver, but retain a meaningful turn onto an
+      // unnamed road of a different class.
+      const continues = last && (raw.to
+        ? meters < ARRIVAL_STEP_METERS || (name ? name === last.name : cell.classes[edge] === last.roadClass)
+        // Even a fork that retains the same name needs its own instruction.
+        : !forkArms && (roundabout ? last.roundabout : !last.roundabout && last.name === name));
       if (roundabout) {
         // Every arc ends at an arm of the circle. The ones that lead out are
         // the exits a driver counts, so counting them as they go past is what
@@ -2206,73 +2284,7 @@ export async function openRouteGraph(options) {
       }
       if (!roundabout) roundaboutExits = 0;
     }
-    if (chain.endMatch) {
-      // Where this last leg begins, captured before the destination point is
-      // appended: `at` indexes the point a step *starts* at, and a client
-      // reads the turn onto the step from the bearings either side of it. An
-      // `at` pointing at the final point has nothing after it to turn into,
-      // so the turn measured zero and the last instruction of the drive —
-      // "turn left into Rue Armstrong" — was drawn as a straight-on arrival.
-      const tailAt = Math.max(0, geometry.length - 1);
-      pushPoint(chain.endMatch.snappedLatE7, chain.endMatch.snappedLonE7);
-      // The last thing a driver does is turn into the street the address is
-      // on and drive part of it. That leg is the seed the search finished on
-      // rather than an edge it traversed, so it reached the geometry and
-      // never the step list — and the arrival was announced on whichever
-      // road the driver had turned *off*. Routing to a door on Rue Armstrong
-      // ended "arrive on Rue Frenette", 73 m short, with those 73 m missing
-      // from the distance as well. The time was always right: the seed is in
-      // the recompute below.
-      const tail = chain.endMatch;
-      const tailMeters = (tail.distDm / 10) * tail.ratio;
-      const tailName = names ? names[tail.nameId] || "" : "";
-      const previous = steps[steps.length - 1];
-      if (tailMeters > 0) {
-        distanceMeters += tailMeters;
-        const tailSeconds =
-          bucketWeight(tail.weight, tail.classCode, factors) * tail.ratio / 10;
-        // A sliver, or the same road carrying on: extend rather than invent
-        // an instruction out of the last few metres of a street the driver
-        // is already on.
-        //
-        // "The same road" is settled by the name where there is one and by
-        // the class where there is not, because a leg with no name is still a
-        // road the driver has to turn onto. Requiring a name dropped the one
-        // case where the last movement of a drive is the one that most needs
-        // saying: a door on Boulevard Cartier sits on the far carriageway of
-        // a divided boulevard, and the way across the median is 12.9 m of
-        // unnamed `highway=service`. It reached the distance and the drawn
-        // line and produced no step at all — so the client announced the
-        // arrival on the carriageway the driver was still travelling along,
-        // and left them to discover a turn across oncoming traffic by
-        // looking at the map.
-        const differentRoad = tailName
-          ? tailName !== previous?.name
-          : tail.classCode !== previous?.roadClass;
-        if (!previous || (differentRoad && tailMeters >= ARRIVAL_STEP_METERS)) {
-          steps.push({
-            name: tailName,
-            meters: tailMeters,
-            seconds: tailSeconds,
-            at: tailAt,
-            roadClass: tail.classCode,
-            forkArms: 0,
-            endOfRoad: false,
-            lanes: [],
-            laneAccess: [],
-            laneDestinations: [],
-            laneReach: 0,
-            sign: null,
-            roundabout: false,
-            roundaboutExit: 0,
-            limitMeters: new Map()
-          });
-        } else {
-          previous.meters += tailMeters;
-          previous.seconds += tailSeconds;
-        }
-      }
-    }
+    if (end) pushPoint(end.snappedLatE7, end.snappedLonE7);
     // Where the posted limit changes along the route, as a step function over
     // distance travelled.
     //
@@ -2383,7 +2395,7 @@ export async function openRouteGraph(options) {
     if (!sameEdgeUsed && chain.startMatch && chain.endMatch) {
       const seedF = Math.round(bucketWeight(chain.startMatch.weight, chain.startMatch.classCode, factors) * (1 - chain.startMatch.ratio));
       const seedB = Math.round(bucketWeight(chain.endMatch.weight, chain.endMatch.classCode, factors) * chain.endMatch.ratio);
-      const edgeDs = rawEdges.reduce((sum, raw) => sum + cellEdgeWeight(raw.cell, raw.edge, factors), 0);
+      const edgeDs = interior.reduce((sum, raw) => sum + cellEdgeWeight(raw.cell, raw.edge, factors), 0);
       response.seconds = (seedF + edgeDs + seedB) / 10;
     }
     // Last, because the recompute above replaces the total outright. Time
@@ -2498,7 +2510,11 @@ export async function openRouteGraph(options) {
           ...candidateLeavesFor(Math.round(toLat * 1e7), Math.round(toLon * 1e7))
         ]);
         const contexts = buildContexts([...leaves]);
-        const promise = fetchContexts(contexts, bucket);
+        // Names are independent of the path. Avoid an extra round trip
+        // after the final geometry wave on directions queries.
+        if (wantGeometry && params.names !== false) loadNames().catch(() => {});
+        const longTrip = shared && haversineMetersE7(fromLat * 1e7, fromLon * 1e7, toLat * 1e7, toLon * 1e7) >= 20000;
+        const promise = fetchContexts(contexts, bucket, longTrip);
         promise.catch(() => {});
         speculative = { leaves, contexts, promise };
       }

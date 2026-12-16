@@ -133,6 +133,12 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
             "accepts reservation",
             "accept reservations",
             "accept reservation",
+            "avec réservations",
+            "avec réservation",
+            "avec reservations",
+            "avec reservation",
+            "sur réservation",
+            "sur reservation",
         ]],
     },
     ConstraintDefinition {
@@ -549,6 +555,15 @@ pub fn annotate_constraint_result(result: &Value, evaluation: Option<&Constraint
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn french_booking_queries_use_the_reservation_facet() {
+        for query in ["restaurant avec réservation", "restaurant sur reservation", "restaurant avec réservations"] {
+            let parsed = parse_osm_constraints(query, &Value::Null);
+            assert_eq!(parsed.query, "restaurant");
+            assert_eq!(parsed.constraints.to_json(), json!({"reservation":true}));
+        }
+    }
 
     #[test]
     fn parses_like_the_js_test() {

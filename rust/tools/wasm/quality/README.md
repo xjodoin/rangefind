@@ -26,3 +26,24 @@ For the December 15 snapshot, the unchanged historical assertions scored
 66/66 with these corrections and the two additional cases. The snapshot
 includes repaired UK objects and the candidate root uses verified geographic
 bounds for 13 shards. Live results depend on publication of that root.
+
+## Compare place filters
+
+`places.json` contains 100 queries including French and English searches,
+service combinations, route corridors, viewports, text and distance sorting,
+pagination, autocomplete and reverse lookups. Use a pinned index and matching
+hints. Search snapshots with the optional files under the Quebec geo manifest
+exercise the optimized path. Other regions or older snapshots serve as controls.
+
+```sh
+PAIRS=4 node rust/tools/wasm/quality/compare-places.mjs "$INDEX" "$HINTS" service-wifi mixed-drive sdk-text-wc-wifi
+```
+
+Omit the IDs to run all cases. Each pair uses the same WASM binary and
+alternates which path runs first. Each path opens a fresh engine, then runs
+the query twice. JSON lines report query time after opening, requests,
+response Content-Length totals, unknown lengths, failures and requested file
+groups. Empty groups on a cold query mean no file was requested. A warm
+query can reuse a cached file. The runner compares the full response except
+diagnostic stats and exits on differences or failed reads. Use the separate
+quality suite above to check relevance independently of equivalence.

@@ -108,7 +108,7 @@ impl<'a> Reader<'a> {
         ])
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Ptr {
     pub shard: usize,
     pub pack: usize,
@@ -321,21 +321,44 @@ pub(super) struct Cell {
     pub edges: Vec<Edge>,
 }
 impl Cell {
-    pub fn read(data: &[u8], id: usize, root: &Root) -> Result<Self> {
-        let (mut r, _) = Reader::open(data, b"RFRC", &[14])?;
+    pub fn read(data: &[u8], id: usize, root: &Root) -> Result<(Self, Option<Geometry>)> {
+        let (mut r, version) = Reader::open(data, b"RFRC", &[14, 15])?;
         let leaf = &root.leaves[id];
         let (cell, first, count) = (r.size()?, r.num()?, r.num()?);
         if cell != id || first != leaf.first || count != leaf.count {
             return Err("Invalid route cell".into());
         }
-        let _ = (r.delta()?, r.delta()?);
+        let compact = version == 15;
+        if compact != (leaf.cell == leaf.geom) {
+            return Err("Invalid route geometry pointer".into());
+        }
+        let (lat, lon) = (r.delta()?, r.delta()?);
         let widths = r.take(2)?;
-        let width = usize::from(widths[0]) + usize::from(widths[1]);
-        r.take(
-            width
-                .checked_mul(count as usize)
-                .ok_or("Invalid cell size")?,
-        )?;
+        let mut column = |width: u8, base: i64| -> Result<Vec<i64>> {
+            if !matches!(width, 1 | 2 | 4) {
+                return Err("Invalid coordinate width".into());
+            }
+            let w = usize::from(width);
+            let raw = r.take(w.checked_mul(count as usize).ok_or("Invalid cell size")?)?;
+            if !compact {
+                return Ok(vec![]);
+            }
+            Ok(raw
+                .chunks_exact(w)
+                .map(|bytes| {
+                    let mut v = [0; 4];
+                    v[..w].copy_from_slice(bytes);
+                    base + i64::from(u32::from_le_bytes(v))
+                })
+                .collect())
+        };
+        let lats = column(widths[0], lat)?;
+        let lons = column(widths[1], lon)?;
+        let coord = |id: u32| {
+            let slot = (id - first) as usize;
+            Point(lats[slot] as f64, lons[slot] as f64)
+        };
+        let mut endpoints = Vec::new();
         let n = r.count()?;
         if count as usize > r.0.len() || n > 500_000 {
             return Err("Invalid route cell counts".into());
@@ -372,10 +395,29 @@ impl Cell {
                 for _ in 0..e.lanes.len() {
                     e.access.push(r.num()?)
                 }
-                if to < first || to >= first + count {
-                    let _ = (r.delta()?, r.delta()?);
-                }
-                e.geom = r.num()?;
+                let external = if to < first || to >= first + count {
+                    Some((r.delta()?, r.delta()?))
+                } else {
+                    None
+                };
+                let code = r.num()?;
+                e.geom = if compact {
+                    let index = endpoints
+                        .len()
+                        .checked_sub((code >> 1) as usize)
+                        .ok_or("Invalid shape reference")?;
+                    if code < 2 {
+                        let a = coord(from);
+                        let b = match external {
+                            Some((dy, dx)) => Point(a.0 + dy as f64, a.1 + dx as f64),
+                            None => coord(to),
+                        };
+                        endpoints.push(if code == 0 { (a, b) } else { (b, a) });
+                    }
+                    2 * index as u32 + (code & 1)
+                } else {
+                    code
+                };
                 edges.push(e);
             }
             offsets.push(edges.len());
@@ -383,12 +425,39 @@ impl Cell {
         if n != edges.len() {
             return Err("Incomplete route cell".into());
         }
+        let geometry = if compact {
+            let mut lines = Vec::with_capacity(endpoints.len());
+            for (mut last, end) in endpoints {
+                let n = r.count()?;
+                if n > r.0.len() / 2 {
+                    return Err("Truncated shape".into());
+                }
+                let mut line = Vec::with_capacity(n + 2);
+                line.push(last);
+                for _ in 0..n {
+                    last.0 += r.delta()? as f64;
+                    last.1 += r.delta()? as f64;
+                    line.push(last);
+                }
+                line.push(end);
+                if line.iter().any(|p| p.0.abs() > 9e8 || p.1.abs() > 18e8) {
+                    return Err("Invalid shape coordinate".into());
+                }
+                lines.push(line);
+            }
+            Some(Geometry(lines))
+        } else {
+            None
+        };
         r.end()?;
-        Ok(Self {
-            first,
-            offsets,
-            edges,
-        })
+        Ok((
+            Self {
+                first,
+                offsets,
+                edges,
+            },
+            geometry,
+        ))
     }
     pub fn row(&self, node: u32) -> std::ops::Range<usize> {
         let i = node.wrapping_sub(self.first) as usize;
@@ -402,11 +471,32 @@ impl Cell {
 
 pub(super) struct Geometry(Vec<Vec<Point>>);
 impl Geometry {
-    pub fn read(data: &[u8], id: usize) -> Result<Self> {
-        let (mut r, _) = Reader::open(data, b"RFRP", &[1])?;
+    pub fn read(data: &[u8], id: usize, profile: &str) -> Result<Self> {
+        let (mut r, version) = Reader::open(data, b"RFRP", &[1, 2])?;
         if r.size()? != id {
             return Err("Invalid geometry id".into());
         }
+        if version == 1 {
+            return Ok(Self(Self::lines(r)?));
+        }
+        let bit = match profile {
+            "car" => 1,
+            "bike" => 2,
+            "foot" => 4,
+            _ => return Err("Unknown geometry profile".into()),
+        };
+        let mut lines = Vec::new();
+        for mask in 1..=7 {
+            let size = r.size()?;
+            let stream = r.take(size)?;
+            if size != 0 && (mask & bit) != 0 {
+                lines.extend(Self::lines(Reader(stream))?);
+            }
+        }
+        r.end()?;
+        Ok(Self(lines))
+    }
+    fn lines(mut r: Reader<'_>) -> Result<Vec<Vec<Point>>> {
         let mut origin = Point(0., 0.);
         let lines = r.list(|r| {
             let mut last = origin;
@@ -422,7 +512,7 @@ impl Geometry {
             Ok(points)
         })?;
         r.end()?;
-        Ok(Self(lines))
+        Ok(lines)
     }
     pub fn points(&self, reference: u32) -> Result<&[Point]> {
         self.0
@@ -453,10 +543,10 @@ pub(super) struct Overlay {
 }
 impl Overlay {
     pub fn read(data: &[u8], sliced: bool, max: u32) -> Result<Self> {
-        let (mut r, _) = if sliced {
-            Reader::open(data, b"RFTS", &[1])?
+        let (mut r, version) = if sliced {
+            Reader::open(data, b"RFTS", &[1, 2])?
         } else {
-            Reader::open(data, b"RFRO", &[3])?
+            Reader::open(data, b"RFRO", &[3, 4])?
         };
         let _ = (r.num()?, r.num()?);
         let n = r.count()?;
@@ -476,30 +566,56 @@ impl Overlay {
             }
         }
         let count = r.count()?;
-        let mut offsets = vec![0];
-        let mut edges = Vec::new();
+        let compact = version == if sliced { 2 } else { 4 };
+        let mut predictor = if compact { vec![0u32; 4096] } else { vec![] };
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0);
+        let mut edges = Vec::with_capacity(count);
         for i in 0..n {
             if sliced {
                 next(&mut r, &mut nodes)?;
             }
+            let source = if sliced { nodes[i] } else { i as u32 };
+            let mut target = source;
+            let mut delta = 0i64;
             for _ in 0..r.count()? {
+                target = r.add(if compact { target } else { source })?;
                 let to = if sliced {
-                    r.add(nodes[i])?
+                    target
                 } else {
-                    *nodes
-                        .get(r.add(i as u32)? as usize)
-                        .ok_or("Invalid overlay index")?
+                    *nodes.get(target as usize).ok_or("Invalid overlay index")?
                 };
                 if to >= max || edges.len() >= count {
                     return Err("Invalid overlay row".into());
                 }
-                let packed = r.num()?;
+                let (cost, clique, limit, flags) = if compact {
+                    let prior = &mut predictor[target as usize & 4095];
+                    delta = delta
+                        .checked_add(r.delta()?)
+                        .ok_or("Invalid shortcut delta")?;
+                    *prior = u32::try_from(
+                        i64::from(*prior)
+                            .checked_add(delta)
+                            .ok_or("Invalid shortcut cost")?,
+                    )
+                    .map_err(|_| "Invalid shortcut cost")?;
+                    let tag = r.num()?;
+                    (
+                        *prior,
+                        tag & 1 != 0,
+                        if tag & 2 != 0 { r.num()? } else { 0 },
+                        tag >> 2,
+                    )
+                } else {
+                    let packed = r.num()?;
+                    (packed >> 1, packed & 1 != 0, r.num()?, r.num()?)
+                };
                 edges.push(ArcEdge {
                     to,
-                    cost: packed >> 1,
-                    clique: packed & 1 != 0,
-                    limit: r.num()?,
-                    flags: r.num()?,
+                    cost,
+                    clique,
+                    limit,
+                    flags,
                 });
             }
             offsets.push(edges.len());

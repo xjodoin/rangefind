@@ -7,7 +7,7 @@ No WebView, local HTTP server, JavaScript engine, or platform channel is require
 
 ## Use the prebuilt SDK
 
-Download [rangefind-1.1.0-mobile.tar.gz](https://github.com/xjodoin/rangefind/releases/download/v1.1.0/rangefind-1.1.0-mobile.tar.gz)
+Download [rangefind-1.2.0-mobile.tar.gz](https://github.com/xjodoin/rangefind/releases/download/v1.2.0/rangefind-1.2.0-mobile.tar.gz)
 and verify it against SHA256SUMS in the release. Extract with `tar -xzf` to preserve
 the iOS framework link. Keep the mobile directory together and use the paths
 below relative to the extracted root. The archive includes both platforms.

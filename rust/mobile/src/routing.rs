@@ -81,8 +81,13 @@ impl Routing {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "No route index configured".to_owned());
-                match base.and_then(Graph::open) {
+                match base.and_then(|base| Graph::open(base, args["routeProfile"].as_str())) {
                     Ok(graph) => {
+                        // Segment numbers depend on this shared layout. Do not
+                        // carry mesh observations between modes or graph versions.
+                        if graph.shared {
+                            self.epoch = graph.root.hash.clone();
+                        }
                         let response = graph.info();
                         self.graph = Some(graph);
                         Ok(response)
@@ -95,9 +100,11 @@ impl Routing {
                     }
                 }
             }
-            "regionFiles" => {
-                Ok(Graph::open(args["baseUrl"].as_str().ok_or("Missing baseUrl")?)?.files())
-            }
+            "regionFiles" => Ok(Graph::open(
+                args["baseUrl"].as_str().ok_or("Missing baseUrl")?,
+                args["routeProfile"].as_str(),
+            )?
+            .files()),
             "locate" => {
                 let (lat, lon) = self.locate(
                     args["leafCell"].as_u64().ok_or("Missing leafCell")?,
@@ -126,6 +133,7 @@ impl Routing {
 
 #[derive(Default)]
 struct Cache {
+    expansions: search::Expansions,
     pending: HashMap<[u8; 32], Vec<u8>>,
     cells: HashMap<usize, Rc<Cell>>,
     geometry: HashMap<usize, Rc<Geometry>>,
@@ -140,16 +148,33 @@ struct Graph {
     source: Source,
     root: Root,
     manifest: Value,
+    shared: bool,
     cache: RefCell<Cache>,
 }
 impl Graph {
-    fn open(base: &str) -> Result<Self> {
+    fn open(base: &str, profile: Option<&str>) -> Result<Self> {
         let source = Source::new(base)?;
         let manifest: Value = serde_json::from_slice(&source.read("manifest.json", None)?)
             .map_err(|e| e.to_string())?;
+        let shared = manifest["format"] == "rfroute-multi-v1";
+        let manifest = if shared {
+            let mode = profile.ok_or("Shared graph requires routeProfile")?;
+            if !matches!(mode, "car" | "bike" | "foot")
+                || manifest["profiles"][mode]["profile"] != mode
+            {
+                return Err("Unavailable routing profile".into());
+            }
+            manifest["profiles"][mode].clone()
+        } else {
+            manifest
+        };
         let path = manifest["root"].as_str().ok_or("Missing route root")?;
         let root = Root::read(&inflate(&source.read(path, None)?, None)?)?;
+        if profile.is_some_and(|p| p != root.profile) {
+            return Err("Wrong routing profile".into());
+        }
         Ok(Self {
+            shared,
             remote: base.starts_with("http://") || base.starts_with("https://"),
             source,
             manifest,
@@ -200,13 +225,16 @@ impl Graph {
                 .collect();
             nearby.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             let mut retained = Cache {
+                // IDs remain valid across a decoded-cell eviction. Expansion
+                // entries are bounded separately and never retain cell Rc's.
+                expansions: std::mem::take(&mut cache.expansions),
                 names: cache.names.take(),
                 ..Cache::default()
             };
             for (id, _) in nearby {
                 let leaf = &self.root.leaves[id];
                 let size = leaf.cell.raw as usize
-                    + if cache.geometry.contains_key(&id) {
+                    + if leaf.cell != leaf.geom && cache.geometry.contains_key(&id) {
                         leaf.geom.raw as usize
                     } else {
                         0
@@ -272,8 +300,13 @@ impl Graph {
             return Ok(c.clone());
         }
         let p = self.root.leaves.get(id).ok_or("Unknown route cell")?.cell;
-        let result = Rc::new(Cell::read(&self.read(p)?, id, &self.root)?);
-        self.cache.borrow_mut().cells.insert(id, result.clone());
+        let (cell, geometry) = Cell::read(&self.read(p)?, id, &self.root)?;
+        let result = Rc::new(cell);
+        let mut cache = self.cache.borrow_mut();
+        if let Some(lines) = geometry {
+            cache.geometry.insert(id, Rc::new(lines));
+        }
+        cache.cells.insert(id, result.clone());
         Ok(result)
     }
     fn geometry(&self, id: usize) -> Result<Rc<Geometry>> {
@@ -286,7 +319,17 @@ impl Graph {
             .get(id)
             .ok_or("Unknown geometry cell")?
             .geom;
-        let result = Rc::new(Geometry::read(&self.read(p)?, id)?);
+        if self.root.leaves[id].cell == p {
+            self.cell(id)?;
+            return self
+                .cache
+                .borrow()
+                .geometry
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "Missing compact geometry".into());
+        }
+        let result = Rc::new(Geometry::read(&self.read(p)?, id, &self.root.profile)?);
         self.cache.borrow_mut().geometry.insert(id, result.clone());
         Ok(result)
     }
