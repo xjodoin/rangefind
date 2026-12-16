@@ -13,8 +13,8 @@ layout: base.njk
   <main id="main" class="docs-main" data-rangefind-body>
     <h1>{{ title }}</h1>
     {% if lede %}<p class="docs-lede">{{ lede }}</p>{% endif %}
-    {% if page.url in ["/docs/routing/", "/docs/plugins/", "/docs/pulsemesh/", "/docs/pulsemesh-threads/", "/docs/cli-mcp/", "/docs/benchmarks/", "/docs/incremental-updates/", "/docs/sharded-indexes/", "/docs/geo-search/", "/docs/multilingual/"] %}
-      <p><strong>0.x reference.</strong> These examples describe the earlier tooling and separate clients. For the Rust release, see <a href="{{ '/docs/' | url }}">Getting started</a> and the <a href="https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md">1.0 migration guide</a>.</p>
+    {% if compatibility %}
+      <p><strong>{{ compatibility }}</strong>{% if "0.x" in compatibility %} · Check the version before using older tools or separate clients. See <a href="/docs/">Getting started</a> and the <a href="https://github.com/xjodoin/rangefind/blob/main/MIGRATION.md">migration guide</a>.{% endif %}</p>
     {% endif %}
     {{ content | safe }}
   </main>

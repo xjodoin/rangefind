@@ -436,7 +436,7 @@ main .button--ghost:hover { border-color: var(--link); color: var(--link); }
 @media (max-width: 900px) {
   .hero__inner { grid-template-columns: 1fr; }
   .docs { grid-template-columns: 1fr; }
-  .docs-nav { border-right: 0; border-bottom: 1px solid var(--rule); padding-bottom: 1.2rem; }
+  .docs-nav { order: 2; border-right: 0; border-top: 1px solid var(--rule); padding-bottom: 1.2rem; }
   .docs-nav a[aria-current="page"]::before { left: -10px; }
 }
 @media (max-width: 720px) {
@@ -444,3 +444,13 @@ main .button--ghost:hover { border-color: var(--link); color: var(--link); }
   .site-nav { order: 3; width: 100%; gap: 0.55rem 0.9rem; flex-wrap: wrap; }
   .site-header__search { width: 100%; margin-left: 0; order: 2; }
 }
+
+.live-example {
+  padding: clamp(1rem, 3vw, 2rem);
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  margin-block: 2rem;
+}
+.live-example button { cursor: pointer; white-space: normal; }
+.live-example button:disabled { cursor: wait; opacity: .65; }
+.live-example pre { white-space: pre-wrap; overflow-wrap: anywhere; }

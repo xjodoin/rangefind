@@ -95,3 +95,95 @@ const mapStructuredData = structuredData(map).flatMap(value => value["@graph"] |
 assert.ok(mapStructuredData.some(value => value["@type"] === "WebApplication"));
 
 console.log("[seo] landing page, public index copy, map metadata, structured data, robots, and sitemap passed");
+
+// Check production output including the two demos assembled separately by Pages.
+const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/gu)].map(m => new URL(m[1]));
+const pages = new Map();
+const titles = new Set();
+const descriptions = new Set();
+const summary = read(resolve(siteRoot, "llms.txt"));
+const full = read(resolve(siteRoot, "llms-full.txt"));
+assert.doesNotMatch(full, /npx rangefind (?:build|search|suggest|count|info)\b/u);
+assert.doesNotMatch(sitemap, /demo-events|<lastmod>/u);
+assert.match(landing, /const maps = await createRangefindMapsAdapter\(engine\)/u);
+assert.doesNotMatch(landing, /google_maps_adapter\.js|href="autocomplete\.md"/u);
+for (const url of urls) {
+  const path = url.pathname;
+  assert.equal(url.origin, "https://rangefind.dev");
+  assert.ok(!pages.has(path), "duplicate sitemap entry " + path);
+  const html = path === "/map/" ? map : path === "/basic/" ?
+    read("examples/basic/public/index.html") : read(resolve(siteRoot, path.slice(1), "index.html"));
+  pages.set(path, html);
+  assert.equal(canonical(html), url.href);
+  assertSingleH1(html, path);
+  const description = meta(html, "name", "description");
+  assert.ok(description && !descriptions.has(description), path);
+  assert.ok(!titles.has(title(html)), path);
+  titles.add(title(html));
+  descriptions.add(description);
+  if (path !== "/basic/") {
+    structuredData(html);
+    assert.doesNotMatch(meta(html, "name", "robots"), /noindex/iu);
+  }
+  if (path.startsWith("/docs/")) {
+    const version = html.match(/<strong>(1\.x[^<]*)<\/strong>/u)?.[1];
+    assert.ok(version && full.includes(version + " · " + url.href), path);
+    assert.ok(summary.includes("(" + url.href + "): " + version), path);
+  }
+}
+for (const [path, html] of pages) {
+  for (const [, href] of html.matchAll(/<a\s[^>]*?href="([^"]+)"/gu)) {
+    const link = new URL(href, "https://rangefind.dev" + path);
+    if (link.origin !== "https://rangefind.dev") continue;
+    const target = pages.get(link.pathname);
+    assert.ok(target, path + " links to missing page " + href);
+    if (link.hash) assert.ok(target.includes('id="' + decodeURIComponent(link.hash.slice(1)) + '"'), path + " missing anchor " + href);
+  }
+}
+for (const path of ["/google-geocoding-api-alternative/", "/google-distance-matrix-api-alternative/"]) {
+  assert.ok(pages.has(path) && home.includes(path) && landing.includes(path));
+  assert.ok(summary.includes(path) && full.includes(path));
+  assert.match(pages.get(path), /data-example="/u);
+}
+assert.ok(mapStructuredData.every(node => node.about?.["@type"] !== "Dataset" || node.about.description?.length >= 50));
+console.log("[seo] checked", pages.size, "canonical pages, internal links and versioned agent guides");
+
+// Execute the exact functions used in the docs with deterministic local inputs.
+// The optional bench/site/check-examples.mjs also tests the public data service.
+const { pathToFileURL } = await import("node:url");
+for (const name of ["geocode", "matrix"]) {
+  const file = resolve(siteRoot, "assets", name + ".js");
+  const source = read(file);
+  const published = source.replace('import("/map/', 'import("https://rangefind.dev/map/');
+  assert.ok(full.includes(published));
+  const { example } = await import(pathToFileURL(file));
+  if (name === "matrix") {
+    const seconds = await example({
+      openRouteGraphUrl: async url => {
+        assert.equal(url, "https://osm.rangefind.dev/routes/car/monaco/");
+        return { matrix: async ({ points }) => {
+          assert.equal(points.length, 3);
+          return { seconds: [[0, 1, 2], [2, 0, 3], [3, 2, 0]] };
+        } };
+      }
+    });
+    assert.equal(seconds[1][2], 3);
+  } else {
+    let closed = 0;
+    const location = { latitude: 42, longitude: -73 };
+    const maps = {
+      geocode: async () => ({ status: "OK", results: [{ location }] }),
+      reverseGeocode: async request => {
+        assert.deepEqual(request.location, location);
+        return { results: [{ formattedAddress: "Test address" }] };
+      }
+    };
+    const client = { createSearch: async () => ({ osm: { maps }, close() { closed++; } }) };
+    assert.deepEqual((await example(client)).nearby, ["Test address"]);
+    maps.geocode = async () => ({ status: "ZERO_RESULTS", results: [] });
+    assert.equal((await example(client)).matches, 0);
+    maps.geocode = async () => { throw Error("offline"); };
+    await assert.rejects(example(client), /offline/);
+    assert.equal(closed, 3);
+  }
+}

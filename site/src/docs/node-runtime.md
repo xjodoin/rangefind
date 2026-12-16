@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: Node runtime
 lede: Use the Rust WebAssembly engine with local files or a remote index.
 description: Open Rangefind indexes from Node with createNodeSearch.

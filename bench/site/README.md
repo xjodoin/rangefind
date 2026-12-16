@@ -1,0 +1,53 @@
+# Search visibility checks
+
+Run from a full checkout with the Rust and Wasm toolchains in the main README.
+The comparison uses a fixed Git revision of the corpus. Fetch that revision
+first if using a shallow checkout. Browser tests require Chrome or a Playwright
+Chromium install. Omit CHROME_CHANNEL for the latter.
+
+From the repository root, build the same inputs as the Pages workflow.
+
+```sh
+npm ci
+npm run build
+npm run build:example
+npm run build:osm-demo
+GA_MEASUREMENT_ID=G-TEST PATH_PREFIX=/ npm run build --workspace rangefind-site
+npm run check:seo
+npm ci --prefix bench/site
+CHROME_CHANNEL=chrome TEST_ATLAS=1 OSM_STATUS_HTML=../osm-rangefind-index/public/index.html node bench/site/check-examples.mjs
+```
+
+The browser check routes the production domain to local files and intercepts
+the Analytics loader. It queries the live public OSM service. Omit OSM_STATUS_HTML
+to skip the companion site, or TEST_ATLAS to skip the full map and MapLibre.
+The metadata and snippet checks in check:seo work without an OSM connection.
+
+To regenerate the comparison, run the following after building the package.
+This replaces results.json. Inspect the per-query results before updating the
+table in site/src/docs/benchmarks.md.
+
+```sh
+cd bench/site
+CHROME_CHANNEL=chrome npm run bench
+```
+
+## Release verification
+
+Deploy the Rangefind site before publishing the OSM status page so the new
+links resolve. Check the published timestamps and counts against the committed
+manifest. Test the dataset on the OSM URL and the application on /map/ in
+Google's Rich Results Test. After deployment, validate the resolved Dataset
+issue and inspect /docs/multilingual/ and both new guides in Search Console.
+
+In GA4 compare demo_open, demo_success, github_click and npm_click by landing
+page. A demo_open is an attempt. demo_success is emitted once per document
+after a successful search or example. The isolated demo frames can have
+separate attribution, so these counts cannot establish a user-level funnel.
+Check DebugView on the deployment before designating demo_success a key event.
+
+At 28 and 56 days compare Web impressions, positions and clicks by query group
+(geocoding, matrix, travel time), Google AI feature impressions and clicks,
+and engaged ChatGPT sessions separately. Keep raw counts. Repeat a fresh
+agent test for installation, both geocoding directions, a three-stop matrix
+and MCP setup. Record the page cited, version and whether each example runs.

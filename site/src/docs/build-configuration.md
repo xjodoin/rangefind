@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: Build configuration
 lede: Build a small static site index from JSONL.
 description: Options for the native Rust Rangefind builder.

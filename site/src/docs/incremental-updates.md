@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Incremental updates
 lede: Publish what changed — a few kilobytes of delta — and keep every CDN cache entry you already earned.
 description: Generational index updates with rangefind build --update — frozen corpus statistics, tombstones, compaction, and CDN-friendly publishing.
 order: 6
 ---
+
+The Rust 1.x site builder requires a new empty output directory. The incremental writer below belongs to 0.x.
 
 Rebuilding a large index for every content change wastes build time and,
 worse, invalidates every cached pack on your CDN. Generational updates fix
@@ -11,10 +14,10 @@ both:
 
 ```bash
 # once: full build
-npx rangefind build --config rangefind.config.json
+npx rangefind@0.6.2 build --config rangefind.config.json
 
 # each update: feed ONLY the new + changed documents
-npx rangefind build --config rangefind.config.json --update
+npx rangefind@0.6.2 build --config rangefind.config.json --update
 ```
 
 `--update` writes a small, complete **delta generation** next to the base
@@ -42,7 +45,7 @@ Each generation adds a small per-query fan-out. When they pile up (the
 builder warns at 8 generations or 25% tombstones):
 
 ```bash
-npx rangefind build --config rangefind.config.json --compact
+npx rangefind@0.6.2 build --config rangefind.config.json --compact
 ```
 
 folds everything back into a single fresh index with up-to-date statistics.

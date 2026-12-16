@@ -6,4 +6,22 @@ eleventyExcludeFromCollections: true
 
 > Static search without a server: BM25F relevance, typo correction, facets, autocomplete, geo, and vectors from plain files read with HTTP range requests. This file concatenates every documentation page as raw Markdown. Canonical pages live at {{ site.origin }}/docs/.
 
+Current setup at https://rangefind.dev/docs/ · npm 1.x provides Wasm bindings. Use rangefind-build and rangefind-rs for native commands. Do not use 0.x commands with npm 1.x.
+
+## Geocoding · 1.x
+https://rangefind.dev/google-geocoding-api-alternative/
+
+```js
+{{ snippets.geocode | safe }}
+```
+
+## Travel time matrix · standalone routing client
+https://rangefind.dev/google-distance-matrix-api-alternative/
+
+```js
+{{ snippets.matrix | safe }}
+```
+
+Data © OpenStreetMap contributors. Service discovery https://osm.rangefind.dev/.well-known/rangefind.json
+
 {{ llmsFullDocs | safe }}

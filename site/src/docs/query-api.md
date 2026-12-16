@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: Query API
 lede: One search() call covers text, filters, facets, sorting, pagination, geo, vectors, and hybrid — with TypeScript types included.
 description: The rangefind runtime API — createSearch, search parameters and responses, suggest, count, filters, facets, sorting, geo queries, vector and hybrid search, and typo correction.
@@ -68,7 +69,7 @@ The response:
 
 ## suggest(params)
 
-Search-as-you-type over the [suggest configuration](../build-configuration/#autocomplete):
+Search-as-you-type over the [suggest configuration](../build-configuration/#fields-and-storage):
 
 ```js
 const { suggestions } = await rf.suggest({ q: "harb", size: 8 });
@@ -95,7 +96,7 @@ await rf.search({ q: "harbor", sort: "-year" });
 ```
 
 `sort` takes the name of a [number or boolean
-field](../build-configuration/#facets-numbers-booleans), prefixed with `-`
+field](../build-configuration/#fields-and-storage), prefixed with `-`
 for descending; sorting reads that field's doc values. For nearest-first
 geo ordering use `geo: { sort: "distance" }` instead — see [geo
 queries](#geo-queries).

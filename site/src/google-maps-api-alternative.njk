@@ -31,11 +31,12 @@ import { createRangefindMapsAdapter } from "rangefind/osm";
 const engine = await createSearch({
   baseUrl: "https://osm.rangefind.dev/"
 });
-const maps = createRangefindMapsAdapter(engine);
+const maps = await createRangefindMapsAdapter(engine);
 const { places } = await maps.textSearch({
   textQuery: "coffee near Laval",
   maxResultCount: 10
-});</code></pre>
+});
+engine.close();</code></pre>
       <p class="hero__demo-caption">
         Queries read only the required byte ranges from static files. Your
         users' searches stay in their browser and repeat queries can come
@@ -55,6 +56,8 @@ const { places } = await maps.textSearch({
   <section class="section public-index">
     <span class="eyebrow">PLANET-SCALE OSM INDEX · READY TO QUERY</span>
     <h2>Use the free public OpenStreetMap index now</h2>
+    <p>Try <a href="/google-geocoding-api-alternative/">forward and reverse geocoding</a> or
+    <a href="/google-distance-matrix-api-alternative/">a three-stop travel time matrix</a> in your browser.</p>
     <p>
       You do not have to build a planet index to try Rangefind or ship an
       integration. <a href="https://osm.rangefind.dev/">osm.rangefind.dev</a>

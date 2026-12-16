@@ -40,6 +40,8 @@ export default {
       section: "Integrations",
       items: [
         { title: "Plugins", url: "/docs/plugins/" },
+        { title: "Geocoding", url: "/google-geocoding-api-alternative/" },
+        { title: "Travel time matrices", url: "/google-distance-matrix-api-alternative/" },
         { title: "Google Maps migration", url: "/google-maps-api-alternative/" }
       ]
     },

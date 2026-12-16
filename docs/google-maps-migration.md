@@ -44,7 +44,7 @@ and the [Route Optimization API](https://developers.google.com/maps/documentatio
 | Search along a route | `searchAlongRouteOsm()` | Exact route corridor, progress, direction, viewport bias, and rejoin point. The route can now be one Rangefind computed. |
 | Place/building/park geometry | Result `geometry` | Compact simplified line/polygon rendering for selected results. |
 | Maps JavaScript rendering | MapLibre, Leaflet, OpenLayers, or your renderer | Rangefind supplies search and routing data, not a basemap renderer. |
-| Routes API — Compute Routes | `route()` from `rangefind/route` | Car, bike, and foot routes with exact turn restrictions, sign-accurate steps, speed limits, and alternatives. No tolls, no proprietary road data. |
+| Routes API — Compute Routes | `route()` from the standalone routing client | Car, bike, and foot routes with exact turn restrictions, sign-accurate steps, speed limits, and alternatives. No tolls, no proprietary road data. |
 | Routes API — Compute Route Matrix | `matrix()` | All-pairs travel times from one shared-context search, not k² requests. |
 | Route Optimization API | `itinerary()` | Single-vehicle stop ordering, exact to 10 interior stops. No capacities, time windows, shifts, or multi-vehicle assignment. |
 | Roads API — snap to roads | `snap()` / `locate()` | Map-matching to a physical segment id, and its exact inverse. |
@@ -192,7 +192,7 @@ const response = await searchOsmQuery(engine, {
 ## Adapter API
 
 The runnable adapter lives at
-[`src/integrations/osm/google_maps_adapter.js`](../src/integrations/osm/google_maps_adapter.js)
+[the Rust implementation](https://github.com/xjodoin/rangefind/blob/main/rust/rangefind/src/osm/google_maps_adapter.rs) with [public types](https://github.com/xjodoin/rangefind/blob/main/types/osm.d.ts)
 and is exported from `rangefind/osm`. The
 [`examples/osm-geo/google-maps-adapter.js`](../examples/osm-geo/google-maps-adapter.js)
 entry point is a copy-friendly re-export that always tracks the tested package
@@ -260,7 +260,7 @@ two small range reads (~0.5 KB) with no search. `suggestOsmQuery({ hydrate:
 true })` — or `hydrateOsmSuggestions(engine, [prediction])` for one row —
 resolves predictions into places *before* selection, which is how you build
 previews (map pins, distances) without a per-prediction details call. See the
-[autocomplete guide](autocomplete.md).
+[suggestion configuration](https://rangefind.dev/docs/build-configuration/#fields-and-storage).
 
 ```js
 const response = await maps.autocomplete({
@@ -497,7 +497,7 @@ opened separately and queried natively — there is no Google-shaped adapter for
 it, because a `Route` response and a `Place` response have nothing in common:
 
 ```js
-import { openRouteGraphUrl } from "rangefind/route";
+import { openRouteGraphUrl } from "https://rangefind.dev/map/route.browser.js";
 
 const roads = await openRouteGraphUrl("https://example.com/route-graph/car/");
 
@@ -636,17 +636,9 @@ capsule.
 
 ## Production index requirements
 
-For the complete replacement surface, build with the current OSM schema:
-
-```js
-import { buildOsmIndex } from "rangefind/osm/node";
-
-await buildOsmIndex({
-  root: "work/osm",
-  region: "quebec",
-  workerCount: 4
-});
-```
+Use the [public OSM index](https://osm.rangefind.dev/) with the 1.x client.
+The npm package does not include the regional OSM builder. For self-hosting,
+follow the [native index pipeline](https://github.com/xjodoin/osm-rangefind-index).
 
 Schema v3 enables compact details, typed constraints, `opening_hours`, geo
 capsules, category cells, wildcard occupancy for brand/text routes, and useful

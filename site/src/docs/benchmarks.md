@@ -1,9 +1,32 @@
 ---
-title: Benchmarks
-lede: Every number here comes from a committed script you can rerun — with relevance checked against Lucene and Tantivy oracles.
-description: Measured rangefind performance — build times, index sizes, and query latency/transfer on French and English Wikipedia and OpenStreetMap corpora, plus sharding overhead and quality methodology.
+compatibility: 1.x and 0.x reference
+title: Static search benchmarks for Rangefind, Pagefind and Orama
+lede: Compare first-query transfer and repeat searches on the same 17 documentation pages.
+description: Compare Rangefind, Pagefind and Orama on 17 title queries. See browser startup costs, repeat timings, transferred bytes, raw results and historical large-index tests.
 order: 13
 ---
+
+## Rangefind 1.4.0 browser comparison
+
+We queried each page by its title in a fresh Chrome 159 context on an Apple M4 Pro, then immediately repeated it. These are medians over 17 queries served on localhost on December 16, 2026. Cold time includes loading the runtime and getting up to five results. Transfer includes runtime and data response bodies without HTTP compression.
+
+| Engine | Target in top 5 | Cold | Repeat | Cold bytes |
+| --- | --- | --- | --- | --- |
+| Rangefind 1.4.0 | 17/17 | 34 ms | 0.2 ms | 5,181,947 |
+| Pagefind 1.6.0 | 17/17 | 79.8 ms | 0.9 ms | 90,156 |
+| Orama 3.1.18 | 17/17 | 15.4 ms | <0.1 ms | 804,686 |
+
+Pagefind transferred the least data. Orama had the shortest first query. Rangefind loads its Wasm runtime even on this tiny corpus. These title lookups say little about open-ended relevance or large indexes. Browser timer resolution limits repeat measurements.
+
+See the [per-query results](https://github.com/xjodoin/rangefind/blob/main/bench/site/results.json) and [comparison script](https://github.com/xjodoin/rangefind/blob/main/bench/site/compare.mjs). From the repository root with Chrome installed, run the following.
+
+```sh
+npm ci && npm run build
+cd bench/site && npm ci
+CHROME_CHANNEL=chrome npm run bench
+```
+
+## Historical 0.x measurements
 
 All figures below were measured on a 14-core laptop with the benchmark
 scripts committed in the repository (`scripts/*_bench*.mjs`,
@@ -111,7 +134,7 @@ analysis are all covered by the 220+ test suite that runs on every commit.
 ## Reproduce it
 
 ```bash
-git clone https://github.com/xjodoin/rangefind && cd rangefind && npm install
+git clone --branch v0.6.2 https://github.com/xjodoin/rangefind && cd rangefind && npm install
 npm run bench:frwiki        # French Wikipedia end-to-end
 npm run bench:osm-geo       # Luxembourg geo suite (small, fast)
 npm run bench:osm-shards    # Québec sharded-vs-monolithic comparison

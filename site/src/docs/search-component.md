@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: Search component
 lede: An accessible, dependency-free web component — the search box at the top of this page is one.
 description: The <rangefind-search> web component — every attribute, keyboard behavior, theming through CSS custom properties, and class hooks for Tailwind or custom CSS.

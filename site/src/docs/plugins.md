@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Plugins
 lede: First-class integrations for Eleventy, Astro, Docusaurus, MkDocs, and Hugo — each one runs the real crawler over your real build output.
 description: Official rangefind integrations — eleventy-plugin-rangefind, rangefind-astro, docusaurus-plugin-rangefind, mkdocs-rangefind on PyPI, and Hugo layouts — plus the plain CLI for everything else.
 order: 10
 ---
+
+The Eleventy, Astro, Docusaurus, MkDocs and Hugo integrations below use the 0.x workflow. With 1.x export JSONL after rendering, then use [the native builder](/docs/build-configuration/).
 
 Every plugin does the same three things at the end of your normal build:
 crawl the generated HTML into a static index, copy the
@@ -112,7 +115,7 @@ Hugo has no plugin system, so the integration is copy-in `layouts/` partials
 plus one post-build command:
 
 ```bash
-hugo && npx rangefind build ./public
+hugo && npx rangefind@0.6.2 build ./public
 ```
 
 See `integrations/hugo/` in the repository for the partials and a verify
@@ -123,7 +126,7 @@ script.
 If your tool produces HTML, the plain CLI is the integration:
 
 ```bash
-npx rangefind build ./out --enrich ./enrich.mjs   # --enrich is optional
+npx rangefind@0.6.2 build ./out --enrich ./enrich.mjs   # --enrich is optional
 ```
 
 Add [`data-rangefind-*` attributes](../) to your templates for body scoping,

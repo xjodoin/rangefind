@@ -1,16 +1,24 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Rangefind example</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Run a static site search over five local documents with Rangefind and WebAssembly. Inspect the query code and build your own JSONL index.">
+<link rel="canonical" href="https://rangefind.dev/basic/">
+<title>Static site search demo · Rangefind</title>
 <style>
   body { font: 16px/1.5 system-ui, sans-serif; margin: 2rem; max-width: 760px; }
   input, button { font: inherit; padding: .5rem .65rem; }
-  input { width: min(480px, 75vw); }
+  input { width: min(480px, 100%); box-sizing: border-box; }
+  pre { white-space: pre-wrap; }
   article { border-top: 1px solid #ddd; padding: 1rem 0; }
   small { color: #666; }
 </style>
-<h1>Rangefind example</h1>
+<h1>Search a static site with Rangefind</h1>
+<p>Try “static search” or “range”. This browser searches five documents from static files using WebAssembly.</p>
+<p><a href="/docs/">Build your own index</a> · <a href="/docs/query-api/">Query options</a></p>
+<pre>await engine.search({ q: "range", size: 5 })</pre>
+<script type="module" src="/assets/demo-events.js"></script>
 <form id="form">
-  <input id="q" value="range static search" autofocus>
+  <input aria-label="Search documents" id="q" value="range static search" autofocus>
   <button>Search</button>
 </form>
 <div id="out"></div>
@@ -22,8 +30,9 @@
   const input = document.querySelector("#q");
   const out = document.querySelector("#out");
 
-  async function run() {
+  async function run(submitted = false) {
     const result = await engine.search({ q: input.value, size: 5 });
+    if (submitted && result.results.length) document.dispatchEvent(new Event("demo-success"));
     out.innerHTML = `<p>${result.total} results</p>` + result.results.map(item => `
       <article>
         <h2>${item.title}</h2>
@@ -35,7 +44,7 @@
 
   form.addEventListener("submit", event => {
     event.preventDefault();
-    run();
+    run(true);
   });
   run();
 </script>

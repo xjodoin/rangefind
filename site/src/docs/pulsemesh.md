@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: PulseMesh live traffic
 lede: Peer-to-peer live traffic for the route graph — no traffic server, no accounts, and no trajectory anyone could reconstruct, including us.
 description: PulseMesh, rangefind's peer-to-peer live traffic channel — anonymous corroborated speed observations, weighted-median aggregation, admission bonds, the reticent contributor profile, incident reports gated on physical corroboration, and the provider adapter into route().
 order: 15
 ---
+
+For 1.x use the [separate map clients](https://github.com/xjodoin/rangefind/tree/main/examples/osm-geo/clients). The npm search package has no PulseMesh export.
 
 The [routing lane](../routing/) takes live traffic through a generic
 provider contract. PulseMesh is the peer-to-peer implementation of that

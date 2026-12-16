@@ -1,9 +1,31 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Multilingual analysis
 lede: One index, twenty-plus languages, and byte-identical analysis everywhere — Node and every browser.
 description: Rangefind's multilingual analysis profile — per-document language detection, light stemmers and stopwords, script-aware folding, deterministic CJK bigrams, and cross-language query expansion.
 order: 5
 ---
+
+## Test UTF-8 names in 1.x
+
+Using the [current browser or Node bindings](/docs/), query the public index with its published spellings.
+
+```js
+import { createSearch } from "rangefind";
+const engine = await createSearch({ baseUrl: "https://osm.rangefind.dev/" });
+try {
+  for (const q of ["Montréal", "東京"]) {
+    const { results } = await engine.osm.search({ q, size: 3 });
+    console.log(q, results.length);
+  }
+} finally {
+  engine.close();
+}
+```
+
+Display © OpenStreetMap contributors with results. Test each spelling your users rely on. A match does not establish translation support.
+
+## Historical builder settings
 
 Turn on the multilingual profile in the build config:
 

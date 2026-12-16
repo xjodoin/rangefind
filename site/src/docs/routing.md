@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Routing & itineraries
 lede: Driving routes, travel-time matrices, and optimized multi-stop itineraries — computed in the browser from static files, with no routing server.
 description: Rangefind's route graph — CRP/MLD routing over range-addressed static objects, exact multi-stop itinerary ordering, turn restrictions and turn costs, sign-accurate steps, speed limits, time-of-day buckets, live traffic, and cross-region federation.
 order: 14
 ---
+
+For the current standalone client, [run a travel time matrix](/google-distance-matrix-api-alternative/). The 1.x search package has no routing export.
 
 The route-graph lane computes routes, travel-time matrices, and multi-stop
 itineraries from the same substrate as every other lane: content-addressed

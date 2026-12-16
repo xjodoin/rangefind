@@ -9,6 +9,8 @@ on:
       - "ui/**"
       - "scripts/**"
       - "site/**"
+      - "docs/google-maps-migration.md"
+      - "bench/site/results.json"
       - "examples/basic/**"
       - "examples/osm-geo/**"
       - "package.json"

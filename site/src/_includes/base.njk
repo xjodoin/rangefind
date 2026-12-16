@@ -36,8 +36,12 @@
     window.dataLayer = window.dataLayer || [];
     function gtag(){dataLayer.push(arguments);}
     gtag("js", new Date());
-    gtag("config", "{{ site.analyticsId }}");
+    gtag("config", "{{ site.analyticsId }}", {
+      page_location: location.origin + location.pathname,
+      page_referrer: document.referrer ? new URL(document.referrer).origin : ""
+    });
   </script>
+  <script defer src="{{ '/assets/adoption.js' | url }}"></script>
   {% endif %}
 </head>
 <body>

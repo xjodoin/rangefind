@@ -1231,6 +1231,7 @@ async function runSearch({ fit = false } = {}) {
   try {
     const response = await searchOsmQuery(engine, params);
     if (token !== searchToken) return;
+    if (response.results?.length && q) document.dispatchEvent(new Event("demo-success"));
     const plannerLane = response.stats?.plannerLane;
     const resolvedLocation = RESOLVED_LOCATION_LANES.has(plannerLane);
     if (resolvedLocation) areaToggle.checked = false;

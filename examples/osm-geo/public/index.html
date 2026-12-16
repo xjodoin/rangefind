@@ -38,7 +38,7 @@
       "license": "https://opensource.org/license/mit/",
       "codeRepository": "https://github.com/xjodoin/rangefind",
       "isPartOf": { "@type": "WebSite", "name": "Rangefind", "url": "https://rangefind.dev/" },
-      "about": { "@type": "Dataset", "name": "OpenStreetMap", "license": "https://www.openstreetmap.org/copyright" }
+      "about": { "@type": "Thing", "name": "OpenStreetMap", "url": "https://osm.rangefind.dev/" }
     }
   </script>
   <link rel="preconnect" href="https://tile.openstreetmap.org">
@@ -550,6 +550,8 @@
       </section>
 
       <footer class="panel-footer">
+        <p>Data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.
+          See <a href="https://osm.rangefind.dev/">published coverage</a>. Usage metrics count demo views and successful searches without sending addresses or coordinates to Analytics.</p>
         <p>OpenStreetMap data and <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">GeoNames</a> locality hints (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>).</p>
         <nav aria-label="Demo resources">
           <a href="https://osm.rangefind.dev/" target="_blank" rel="noreferrer">Index status</a>
@@ -574,6 +576,7 @@
     <div id="savedList"></div>
   </dialog>
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script type="module" src="/assets/demo-events.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

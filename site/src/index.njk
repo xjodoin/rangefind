@@ -1,12 +1,13 @@
 ---
 layout: base.njk
+seoTitle: Rangefind — Static search for websites and OpenStreetMap
 description: "Rangefind is a static search engine: BM25F relevance, typo correction, facets, autocomplete, geo, and vectors served straight from plain files with HTTP range requests. No search server, no SaaS, no per-query bill."
 ---
 <div class="hero">
   <div class="hero__inner">
     <div>
       <span class="eyebrow">GET terms/packs/0007.bin.gz · Range: bytes=52880–118512 → 206</span>
-      <h1>Search, without the server.</h1>
+      <h1>Static search for websites and OpenStreetMap</h1>
       <p class="hero__lede">
         Rangefind packs your content into a <strong>static index</strong> —
         plain files on any host or CDN — and the browser reads
@@ -136,6 +137,8 @@ await rf.search({ q: "byte ranges" });</code></pre>
   <section class="section">
     <span class="eyebrow">GOOGLE PLACES → RANGEFIND + OPENSTREETMAP</span>
     <h2>Looking for a free Google Maps API alternative?</h2>
+    <p><a href="/google-geocoding-api-alternative/">Geocode an address</a> or
+      <a href="/google-distance-matrix-api-alternative/">calculate a travel time matrix</a> using live examples.</p>
     <p>
       Rangefind replaces the OSM-backed portion of many Google Maps
       integrations: place autocomplete, text and nearby search, forward and
@@ -205,7 +208,7 @@ await rf.search({ q: "byte ranges" });</code></pre>
   <div class="band">
     <div class="band__inner">
       <span class="eyebrow">debug/build-telemetry.json</span>
-      <h2>Measured, not promised</h2>
+      <h2>Historical benchmarks · Rangefind 0.x</h2>
       <div class="band__cols">
         <div>
           <table class="bench-table">
@@ -229,9 +232,8 @@ await rf.search({ q: "byte ranges" });</code></pre>
             Geographic sharding splits a corpus into independently built and
             updated region indexes that merge into one engine at query time —
             with rankings proven identical to a single monolithic build.
-            All of OpenStreetMap fits in ~310 shards, updates nightly as
-            kilobyte-sized deltas, and serves from object storage for the
-            price of a coffee.
+            See the <a href="https://osm.rangefind.dev/">current shard count,
+            published document total and source date</a> for the public index.
           </p>
           <p>
             <a href="{{ '/docs/sharded-indexes/' | url }}">How sharding works →</a><br>

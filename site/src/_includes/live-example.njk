@@ -1,0 +1,11 @@
+<section class="live-example" aria-label="Interactive example">
+  <span class="eyebrow">Rangefind 1.x · Live OpenStreetMap data</span>
+  <p><button type="button" class="button button--marker" data-example="{{ example }}">{{ action }}</button></p>
+  <pre id="sample-result" aria-live="polite">Results appear here after you run the example.</pre>
+  <small>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> ·
+    <a href="https://osm.rangefind.dev/">Index status</a> · <a href="{{ '/map/' | url }}">Explore the map</a></small>
+</section>
+<h2>Run it in a browser</h2>
+<p>Use this in a JavaScript module on your own site. The example loads the public demo client. For production, host a version you have tested.</p>
+<pre><code>{{ snippets[example] | escape }}</code></pre>
+<script type="module" src="{{ '/assets/run-example.js' | url }}"></script>

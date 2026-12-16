@@ -23,7 +23,7 @@ export default function (eleventyConfig) {
   eleventyConfig.on("eleventy.after", async ({ directories, results }) => {
     const docs = [];
     for (const page of results) {
-      if (!page.outputPath?.endsWith(".html") || page.url === "/404.html") continue;
+      if (!page.outputPath?.endsWith(".html") || ["/404.html", "/demo-events.html"].includes(page.url)) continue;
       const { skip, title, body } = extractHtml(readFileSync(page.outputPath, "utf8"));
       if (!skip && title) docs.push({ id: page.url, url: prefix + page.url.slice(1), title, body });
     }
@@ -98,8 +98,16 @@ export default function (eleventyConfig) {
       .replace(/\]\(pulsemesh\.md\)/gu, "](/docs/pulsemesh/)")
       .replace(/\]\(pulsemesh-threads\.md\)/gu, "](/docs/pulsemesh-threads/)")
       .replace(/\]\(osm-maps-benchmark\.md\)/gu, `](${repoBlob}docs/osm-maps-benchmark.md)`);
-    return md.render(source);
+    const overview = source.replace(/## Use case 2:[\s\S]*?(?=## Use case 4:)/u,
+      "## Use cases 2 and 3 — forward and reverse geocoding\n\n[Run the address lookup and reverse example](/google-geocoding-api-alternative/).\n\n")
+      .replace("## Use case 8: order a multi-stop round", "## Use case 8: order a multi-stop round\n\n[Try the travel time matrix](/google-distance-matrix-api-alternative/).");
+    return md.render(overview);
   });
+
+  eleventyConfig.addGlobalData("snippets", () => Object.fromEntries(["matrix", "geocode"].map(name => {
+    const source = readFileSync(resolve(siteDir, "src/assets", name + ".js"), "utf8");
+    return [name, source.replace('import("/map/', 'import("https://rangefind.dev/map/') + "console.log(await example());"];
+  })));
 
   // llms-full.txt: every docs page as raw Markdown (front matter stripped,
   // title/lede promoted to a heading), in nav order.
@@ -114,7 +122,11 @@ export default function (eleventyConfig) {
       const title = front.match(/^title:\s*(.*)$/mu)?.[1] || file;
       const lede = front.match(/^lede:\s*(.*)$/mu)?.[1] || "";
       const order = Number(front.match(/^order:\s*(\d+)$/mu)?.[1] || 999);
-      pages.push({ order, text: `## ${title}\n\n${lede ? `> ${lede}\n\n` : ""}${match[2].trim()}` });
+      const version = front.match(/^compatibility: (.+)$/mu)?.[1];
+      if (!version) throw new Error("Missing compatibility in " + file);
+      const slug = file === "index.md" ? "" : file.replace(/\.md$/u, "/");
+      const canonical = "https://rangefind.dev/docs/" + slug;
+      pages.push({ order, text: `## ${title}\n\n${version} · ${canonical}\n\n${lede ? `> ${lede}\n\n` : ""}${match[2].trim()}` });
     }
     return pages.sort((a, b) => a.order - b.order).map(page => page.text).join("\n\n---\n\n");
   });

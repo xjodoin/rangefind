@@ -4,15 +4,22 @@ eleventyExcludeFromCollections: true
 ---
 # Rangefind
 
-> Rangefind is a static search engine: it packs a corpus into an index of plain immutable files, and the browser (or Node, or an MCP agent) answers queries by reading only the byte ranges it needs over HTTP. Full-text BM25F relevance, typo correction, facets, autocomplete, geo search, and vector/hybrid semantic search — with no search server, no SaaS, and no per-query cost.
+> Rangefind is a static search engine: it packs a corpus into an index of plain immutable files, and the browser or Node answers queries by reading only the byte ranges it needs over HTTP. Full-text BM25F relevance, typo correction, facets, autocomplete, geo search, and vector/hybrid semantic search — with no search server, no SaaS, and no per-query cost.
 
-Rangefind 1.0 uses Rust for indexing and searching. Install the native JSONL builder from the [repository](https://github.com/xjodoin/rangefind). Install browser and Node bindings with `npm install rangefind@1`. Keep the WebAssembly file beside its loader. Routing and PulseMesh are separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md).
+Rangefind 1.x uses Rust for indexing and searching. Install the native JSONL builder from the [repository](https://github.com/xjodoin/rangefind). Install browser and Node bindings with `npm install rangefind@1`. Keep the WebAssembly file beside its loader. Routing and PulseMesh are separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md).
 
 ## Documentation
 
-{% for group in site.docsNav %}{% for item in group.items %}{% for doc in collections.docs %}{% if doc.url == item.url %}- [{{ item.title | safe }}]({{ site.origin }}{{ item.url | url }}): {{ doc.data.description | safe }}
+{% for group in site.docsNav %}{% for item in group.items %}{% for doc in collections.docs %}{% if doc.url == item.url %}- [{{ item.title | safe }}]({{ site.origin }}{{ item.url | url }}): {{ doc.data.compatibility }} · {{ doc.data.description | safe }}
 {% endif %}{% endfor %}{% endfor %}{% endfor %}
 ## Reference
+
+- [Forward and reverse geocoding](https://rangefind.dev/google-geocoding-api-alternative/): Rangefind 1.x browser example.
+- [Travel time matrix](https://rangefind.dev/google-distance-matrix-api-alternative/): Standalone map client, separate from npm search.
+- [OSM service discovery](https://osm.rangefind.dev/.well-known/rangefind.json): Resolve endpoints relative to this document.
+
+The npm 1.x package has no CLI. Use rangefind-build and rangefind-rs from Rust. The separate rangefind-mcp 0.3.2 depends on rangefind ^0.3.0. Use the 1.x client for public OSM. MCP 0.3.2 read metadata but failed a Montréal search.
+
 
 - [Free Google Maps API alternative]({{ site.origin }}{{ '/google-maps-api-alternative/' | url }}): Replace Google Places search, autocomplete, nearby search, place details, and forward/reverse geocoding with Rangefind and OpenStreetMap.
 - [Free public OSM index](https://osm.rangefind.dev/): Ready-generated planet-scale index for browser or Node clients; no account or API key required, with live coverage and freshness status.

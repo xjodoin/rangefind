@@ -1,10 +1,13 @@
 ---
+compatibility: 1.x
 title: Getting started
 lede: Build a static index with Rust and query it from a browser or Node.
 description: Install the native Rangefind builder and WebAssembly bindings.
 order: 1
 permalink: /docs/
 ---
+
+See [multilingual search](/docs/multilingual/) for a UTF-8 test and [geocoding](/google-geocoding-api-alternative/) for addresses.
 
 ## Build and search without Node
 

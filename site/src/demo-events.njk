@@ -1,0 +1,26 @@
+---
+permalink: /demo-events.html
+eleventyExcludeFromCollections: true
+---
+<!doctype html>
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Rangefind demo usage</title>
+{% if site.analyticsId %}
+<script>
+  const demo = location.hash === "#map" ? "map" : "basic";
+  window.dataLayer = [];
+  function gtag() { dataLayer.push(arguments); }
+  gtag("js", new Date());
+  gtag("config", "{{ site.analyticsId }}", {
+    page_location: "https://rangefind.dev/" + demo + "/",
+    page_referrer: "", allow_google_signals: false, client_storage: "none"
+  });
+  window.addEventListener("message", event => {
+    if (event.origin === "https://rangefind.dev" && event.source === parent && event.data === "demo_success") {
+      gtag("event", "demo_success", { demo });
+    }
+  });
+</script>
+<script async src="https://www.googletagmanager.com/gtag/js?id={{ site.analyticsId }}"></script>
+{% endif %}

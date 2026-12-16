@@ -48,7 +48,7 @@ export default {
           ]
         });
       }
-    } else if (data.page.url.startsWith("/docs/") || data.page.url === "/changelog/") {
+    } else if (data.example || data.page.url.startsWith("/docs/") || data.page.url === "/changelog/") {
       graph.push({
         "@type": "TechArticle",
         headline: data.title || "Rangefind documentation",

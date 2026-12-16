@@ -1,0 +1,24 @@
+---
+layout: docs.njk
+title: Google Distance Matrix API alternative
+seoTitle: Google Distance Matrix API alternative with OpenStreetMap
+description: Calculate a travel time matrix for three stops in Monaco using a static OpenStreetMap road graph. Try the browser example without a Google API key.
+permalink: /google-distance-matrix-api-alternative/
+example: matrix
+action: Calculate the three-stop matrix
+---
+<p class="docs-lede">Calculate driving times between three stops in Monaco using a static road graph. Each row starts at one stop. Each column ends at another. The values are seconds.</p>
+{% include "live-example.njk" %}
+<h2>Read the travel time matrix</h2>
+<p>In a sample run, stop A to B took 94.2 seconds and B to A took 179 seconds. One-way streets can change the return trip. The diagonal is zero. Graph updates may change the numbers.</p>
+<table><thead><tr><th>Task</th><th>Implementation</th></tr></thead><tbody>
+<tr><td>Origins and destinations</td><td>Pass one ordered list. Select the rows and columns you need from the all-pairs result.</td></tr>
+<tr><td>Travel time</td><td>Read <code>seconds[i][j]</code>. Divide by 60 for minutes.</td></tr>
+<tr><td>Distance in metres</td><td>The matrix returns durations only. Use an individual route for path length.</td></tr>
+<tr><td>Unreachable stops</td><td>The three-stop call can reject with <code>RANGEFIND_ROUTE_NO_PATH</code>. Catch the error and flag the trip for review. Never substitute zero.</td></tr>
+</tbody></table>
+<h2>Choose a graph and mode</h2>
+<p>Use the <a href="https://osm.rangefind.dev/routes/catalog.json">road graph catalog</a> to select a region covering every stop and a car, bike or foot profile. Resolve its base path against <code>https://osm.rangefind.dev/</code>. This example uses static weights without live traffic.</p>
+<p>Routing uses the standalone <a href="https://github.com/xjodoin/rangefind/tree/main/examples/osm-geo/clients">map client</a>. The npm search package does not export a router. Build the client with <code>npm run build:osm-demo</code> after the main build. Serve <code>route.browser.js</code> with your app.</p>
+<p>The public graph is best effort and free to query. For guaranteed availability, budget for storage, transfers and graph updates. Credit OpenStreetMap contributors when displaying results.</p>
+<p><a href="/google-geocoding-api-alternative/">Convert addresses to coordinates</a> · <a href="/google-maps-api-alternative/">Full Google Maps migration guide</a></p>

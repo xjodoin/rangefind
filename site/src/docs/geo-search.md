@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Geo search
 lede: Radius filters, viewport queries, and exact nearest-neighbor over millions of points — from a static file, in single-digit milliseconds.
 description: Rangefind geo search — static KD trees, near/box/distance-sort/boost queries, text-plus-geo, and the OpenStreetMap integration for building place and address search.
 order: 11
 ---
+
+For Rangefind 1.x, [run forward and reverse geocoding](/google-geocoding-api-alternative/) against the public index. The following builder configuration is historical.
 
 Declare a geo field and every document with coordinates joins a static KD
 tree:

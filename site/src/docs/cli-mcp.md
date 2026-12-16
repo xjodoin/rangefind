@@ -1,11 +1,14 @@
 ---
+compatibility: 1.x and 0.x reference
 title: CLI & MCP server
-lede: Query any index from a shell — or hand it to an agent as tools. Same engine, no server either way.
-description: The rangefind query CLI (search, suggest, count, info) and the rangefind-mcp Model Context Protocol server exposing any index as agent tools.
+lede: Use the native Rust CLI for current indexes. Connect compatible older indexes to agents over MCP.
+description: Run the native Rangefind CLI and check compatibility with the separate rangefind-mcp Model Context Protocol server before connecting an agent.
 order: 10
 ---
 
-Both work against **any** index — a local directory or an http(s) URL;
+For 1.x, use [the Rust CLI](/docs/) and `rangefind-rs search ./index '{"q":"static search"}'`. The npm package contains no CLI. The examples below target older clients. The separate `rangefind-mcp@0.3.2` depends on `rangefind ^0.3.0`. Check index compatibility with `rangefind_info` and a known query before use.
+
+The historical clients support several index layouts — a local directory or an http(s) URL;
 single, [generational](../incremental-updates/), or
 [sharded](../sharded-indexes/).
 
@@ -15,21 +18,21 @@ The `rangefind` binary queries indexes as well as building them:
 
 ```bash
 # text search with facets and filters
-npx rangefind search ./public/rangefind harbor lights --size 5 --facets topic
-npx rangefind search ./public/rangefind study --filter topic=glacier --filter year=2004..2006
+npx rangefind@0.6.2 search ./public/rangefind harbor lights --size 5 --facets topic
+npx rangefind@0.6.2 search ./public/rangefind study --filter topic=glacier --filter year=2004..2006
 
 # geo: nearest-first, radius, or viewport
-npx rangefind search https://cdn.example.com/rangefind/ --near 46.81,-71.21 --size 5
-npx rangefind search ./index café --near 46.81,-71.21,5000
-npx rangefind search ./index --box 46.7,-71.4,46.9,-71.0
+npx rangefind@0.6.2 search https://cdn.example.com/rangefind/ --near 46.81,-71.21 --size 5
+npx rangefind@0.6.2 search ./index café --near 46.81,-71.21,5000
+npx rangefind@0.6.2 search ./index --box 46.7,-71.4,46.9,-71.0
 
 # sharded indexes: scope to shard ids or group labels
-npx rangefind search ./planet montreal --shards canada
+npx rangefind@0.6.2 search ./planet montreal --shards canada
 
 # autocomplete, exact counts, metadata
-npx rangefind suggest ./public/rangefind harb
-npx rangefind count ./public/rangefind harbor
-npx rangefind info ./planet
+npx rangefind@0.6.2 suggest ./public/rangefind harb
+npx rangefind@0.6.2 count ./public/rangefind harbor
+npx rangefind@0.6.2 info ./planet
 ```
 
 `--json` on any command returns the raw engine response for scripts.
@@ -58,7 +61,7 @@ rangefind-mcp --index docs=./public/rangefind --index osm=https://cdn.example.co
 Claude Code:
 
 ```bash
-claude mcp add rangefind -- npx rangefind-mcp --index docs=./public/rangefind
+claude mcp add rangefind -- npx rangefind-mcp@0.3.2 --index docs=./public/rangefind
 ```
 
 The tools — all read-only, all returning structured content:
@@ -71,7 +74,10 @@ The tools — all read-only, all returning structured content:
 | `rangefind_info` | totals, provenance, features, shard tree — agents call this first |
 | `rangefind_list_indexes` | configured index names |
 
-An agent pointed at a sharded planet index can call `rangefind_info` to
-discover the shard groups, then run `rangefind_search` scoped to
-`["canada"]` with a `near` query — the whole flow costs a handful of range
-requests against static files, with no API keys and no per-query billing.
+## Compatibility check
+
+On 16 December 2026, MCP 0.3.2 found the geocoding page in a locally built
+1.4.0 documentation index. On the public OSM index, metadata succeeded but
+a Montréal search failed while reading a document page. For that index use
+[the tested 1.x client](/docs/multilingual/) instead. Metadata alone is
+insufficient to verify a client.

@@ -1,0 +1,683 @@
+{
+  "revision": "ee36558f7095776dee9d10b3005234331d7c5665",
+  "cpu": "Apple M4 Pro",
+  "browser": "159.0.8154.59",
+  "results": {
+    "Rangefind": {
+      "top5": 17,
+      "coldMs": 34,
+      "warmMs": 0.2,
+      "bytes": 5181947,
+      "results": [
+        {
+          "q": "Benchmarks",
+          "id": "1",
+          "hits": [
+            "1",
+            "13"
+          ],
+          "coldMs": 46.1,
+          "warmMs": 0.5,
+          "bytes": 5180923
+        },
+        {
+          "q": "Build configuration",
+          "id": "2",
+          "hits": [
+            "2",
+            "14",
+            "8",
+            "1"
+          ],
+          "coldMs": 34.3,
+          "warmMs": 0.2,
+          "bytes": 5181947
+        },
+        {
+          "q": "CLI   MCP server",
+          "id": "3",
+          "hits": [
+            "3"
+          ],
+          "coldMs": 34,
+          "warmMs": 0.2,
+          "bytes": 5204146
+        },
+        {
+          "q": "Geo search",
+          "id": "4",
+          "hits": [
+            "4",
+            "14",
+            "1",
+            "3",
+            "6"
+          ],
+          "coldMs": 39.1,
+          "warmMs": 0.2,
+          "bytes": 5205822
+        },
+        {
+          "q": "Hosting the index",
+          "id": "5",
+          "hits": [
+            "5",
+            "8",
+            "17",
+            "13",
+            "11"
+          ],
+          "coldMs": 34.4,
+          "warmMs": 0.2,
+          "bytes": 5205810
+        },
+        {
+          "q": "How it works",
+          "id": "6",
+          "hits": [
+            "6",
+            "11",
+            "1",
+            "12"
+          ],
+          "coldMs": 33.8,
+          "warmMs": 0.2,
+          "bytes": 5205455
+        },
+        {
+          "q": "Incremental updates",
+          "id": "7",
+          "hits": [
+            "7",
+            "17",
+            "9",
+            "5",
+            "6"
+          ],
+          "coldMs": 33.7,
+          "warmMs": 0.2,
+          "bytes": 5180419
+        },
+        {
+          "q": "Getting started",
+          "id": "8",
+          "hits": [
+            "8",
+            "5",
+            "15"
+          ],
+          "coldMs": 33.6,
+          "warmMs": 0.2,
+          "bytes": 5205520
+        },
+        {
+          "q": "Multilingual analysis",
+          "id": "9",
+          "hits": [
+            "9",
+            "1"
+          ],
+          "coldMs": 34.5,
+          "warmMs": 0.3,
+          "bytes": 5205060
+        },
+        {
+          "q": "Node runtime",
+          "id": "10",
+          "hits": [
+            "10",
+            "14",
+            "5",
+            "9",
+            "1"
+          ],
+          "coldMs": 33.3,
+          "warmMs": 0.2,
+          "bytes": 5180460
+        },
+        {
+          "q": "Plugins",
+          "id": "11",
+          "hits": [
+            "11",
+            "16"
+          ],
+          "coldMs": 36.4,
+          "warmMs": 0.2,
+          "bytes": 5179324
+        },
+        {
+          "q": "PulseMesh threads",
+          "id": "12",
+          "hits": [
+            "12",
+            "13"
+          ],
+          "coldMs": 33.9,
+          "warmMs": 0.3,
+          "bytes": 5179037
+        },
+        {
+          "q": "PulseMesh live traffic",
+          "id": "13",
+          "hits": [
+            "13",
+            "12",
+            "15"
+          ],
+          "coldMs": 34.6,
+          "warmMs": 0.3,
+          "bytes": 5179608
+        },
+        {
+          "q": "Query API",
+          "id": "14",
+          "hits": [
+            "14",
+            "16",
+            "11",
+            "4",
+            "3"
+          ],
+          "coldMs": 34,
+          "warmMs": 0.2,
+          "bytes": 5205716
+        },
+        {
+          "q": "Routing   itineraries",
+          "id": "15",
+          "hits": [
+            "15",
+            "4",
+            "12"
+          ],
+          "coldMs": 34.7,
+          "warmMs": 0.3,
+          "bytes": 5180298
+        },
+        {
+          "q": "Search component",
+          "id": "16",
+          "hits": [
+            "16",
+            "11",
+            "2"
+          ],
+          "coldMs": 33.1,
+          "warmMs": 0.2,
+          "bytes": 5206321
+        },
+        {
+          "q": "Sharded indexes",
+          "id": "17",
+          "hits": [
+            "17",
+            "3",
+            "14",
+            "7",
+            "6"
+          ],
+          "coldMs": 33.5,
+          "warmMs": 0.2,
+          "bytes": 5180851
+        }
+      ]
+    },
+    "Pagefind": {
+      "top5": 17,
+      "coldMs": 79.8,
+      "warmMs": 0.9,
+      "bytes": 90156,
+      "results": [
+        {
+          "q": "Benchmarks",
+          "id": "1",
+          "hits": [
+            "1",
+            "13"
+          ],
+          "coldMs": 83.1,
+          "warmMs": 0.7,
+          "bytes": 90156
+        },
+        {
+          "q": "Build configuration",
+          "id": "2",
+          "hits": [
+            "2",
+            "14",
+            "8",
+            "3",
+            "1"
+          ],
+          "coldMs": 79.6,
+          "warmMs": 0.9,
+          "bytes": 90156
+        },
+        {
+          "q": "CLI   MCP server",
+          "id": "3",
+          "hits": [
+            "3"
+          ],
+          "coldMs": 77.5,
+          "warmMs": 0.5,
+          "bytes": 90156
+        },
+        {
+          "q": "Geo search",
+          "id": "4",
+          "hits": [
+            "4",
+            "14",
+            "1",
+            "17",
+            "6"
+          ],
+          "coldMs": 80.1,
+          "warmMs": 1.2,
+          "bytes": 90156
+        },
+        {
+          "q": "Hosting the index",
+          "id": "5",
+          "hits": [
+            "5",
+            "8",
+            "17",
+            "13",
+            "11"
+          ],
+          "coldMs": 81.2,
+          "warmMs": 1.4,
+          "bytes": 90156
+        },
+        {
+          "q": "How it works",
+          "id": "6",
+          "hits": [
+            "6",
+            "1",
+            "11",
+            "12"
+          ],
+          "coldMs": 80.6,
+          "warmMs": 0.9,
+          "bytes": 90156
+        },
+        {
+          "q": "Incremental updates",
+          "id": "7",
+          "hits": [
+            "7",
+            "9",
+            "5",
+            "17",
+            "6"
+          ],
+          "coldMs": 81.4,
+          "warmMs": 0.8,
+          "bytes": 90156
+        },
+        {
+          "q": "Getting started",
+          "id": "8",
+          "hits": [
+            "8",
+            "5",
+            "15"
+          ],
+          "coldMs": 78.8,
+          "warmMs": 0.5,
+          "bytes": 90156
+        },
+        {
+          "q": "Multilingual analysis",
+          "id": "9",
+          "hits": [
+            "9",
+            "1"
+          ],
+          "coldMs": 79,
+          "warmMs": 0.5,
+          "bytes": 90156
+        },
+        {
+          "q": "Node runtime",
+          "id": "10",
+          "hits": [
+            "10",
+            "14",
+            "5",
+            "9",
+            "1"
+          ],
+          "coldMs": 78.4,
+          "warmMs": 0.7,
+          "bytes": 90156
+        },
+        {
+          "q": "Plugins",
+          "id": "11",
+          "hits": [
+            "11",
+            "16"
+          ],
+          "coldMs": 79.8,
+          "warmMs": 0.5,
+          "bytes": 90156
+        },
+        {
+          "q": "PulseMesh threads",
+          "id": "12",
+          "hits": [
+            "12",
+            "13"
+          ],
+          "coldMs": 78.3,
+          "warmMs": 1,
+          "bytes": 90156
+        },
+        {
+          "q": "PulseMesh live traffic",
+          "id": "13",
+          "hits": [
+            "13",
+            "12",
+            "15"
+          ],
+          "coldMs": 82.6,
+          "warmMs": 1.1,
+          "bytes": 90156
+        },
+        {
+          "q": "Query API",
+          "id": "14",
+          "hits": [
+            "14",
+            "16",
+            "11",
+            "4",
+            "3"
+          ],
+          "coldMs": 81.7,
+          "warmMs": 1,
+          "bytes": 90156
+        },
+        {
+          "q": "Routing   itineraries",
+          "id": "15",
+          "hits": [
+            "15",
+            "4",
+            "12"
+          ],
+          "coldMs": 80.3,
+          "warmMs": 1.2,
+          "bytes": 90156
+        },
+        {
+          "q": "Search component",
+          "id": "16",
+          "hits": [
+            "16",
+            "11",
+            "2"
+          ],
+          "coldMs": 79.7,
+          "warmMs": 0.8,
+          "bytes": 90156
+        },
+        {
+          "q": "Sharded indexes",
+          "id": "17",
+          "hits": [
+            "17",
+            "3",
+            "14",
+            "1",
+            "6"
+          ],
+          "coldMs": 79.7,
+          "warmMs": 1.1,
+          "bytes": 90156
+        }
+      ]
+    },
+    "Orama": {
+      "top5": 17,
+      "coldMs": 15.4,
+      "warmMs": 0,
+      "bytes": 804686,
+      "results": [
+        {
+          "q": "Benchmarks",
+          "id": "1",
+          "hits": [
+            "1",
+            "13"
+          ],
+          "coldMs": 17.2,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Build configuration",
+          "id": "2",
+          "hits": [
+            "2",
+            "17",
+            "8",
+            "1",
+            "3"
+          ],
+          "coldMs": 15.3,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "CLI   MCP server",
+          "id": "3",
+          "hits": [
+            "3",
+            "5",
+            "15",
+            "13",
+            "11"
+          ],
+          "coldMs": 15.4,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Geo search",
+          "id": "4",
+          "hits": [
+            "4",
+            "16",
+            "2",
+            "17",
+            "15"
+          ],
+          "coldMs": 15.1,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "Hosting the index",
+          "id": "5",
+          "hits": [
+            "11",
+            "5",
+            "17",
+            "7",
+            "2"
+          ],
+          "coldMs": 14.8,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "How it works",
+          "id": "6",
+          "hits": [
+            "6",
+            "15",
+            "1",
+            "4",
+            "12"
+          ],
+          "coldMs": 15.6,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Incremental updates",
+          "id": "7",
+          "hits": [
+            "7",
+            "9",
+            "3",
+            "5",
+            "2"
+          ],
+          "coldMs": 15.6,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "Getting started",
+          "id": "8",
+          "hits": [
+            "8"
+          ],
+          "coldMs": 15.2,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Multilingual analysis",
+          "id": "9",
+          "hits": [
+            "9",
+            "1",
+            "7",
+            "2",
+            "6"
+          ],
+          "coldMs": 15.6,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "Node runtime",
+          "id": "10",
+          "hits": [
+            "10",
+            "9",
+            "15",
+            "5",
+            "14"
+          ],
+          "coldMs": 16.6,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Plugins",
+          "id": "11",
+          "hits": [
+            "11",
+            "16"
+          ],
+          "coldMs": 15.4,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "PulseMesh threads",
+          "id": "12",
+          "hits": [
+            "12",
+            "13",
+            "6",
+            "15"
+          ],
+          "coldMs": 15.9,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "PulseMesh live traffic",
+          "id": "13",
+          "hits": [
+            "13",
+            "12",
+            "15",
+            "5",
+            "16"
+          ],
+          "coldMs": 15.3,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Query API",
+          "id": "14",
+          "hits": [
+            "14",
+            "16",
+            "5",
+            "3",
+            "11"
+          ],
+          "coldMs": 15,
+          "warmMs": 0.1,
+          "bytes": 804686
+        },
+        {
+          "q": "Routing   itineraries",
+          "id": "15",
+          "hits": [
+            "15",
+            "4",
+            "17",
+            "1",
+            "12"
+          ],
+          "coldMs": 15.9,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Search component",
+          "id": "16",
+          "hits": [
+            "16",
+            "4",
+            "2",
+            "9",
+            "11"
+          ],
+          "coldMs": 14.6,
+          "warmMs": 0,
+          "bytes": 804686
+        },
+        {
+          "q": "Sharded indexes",
+          "id": "17",
+          "hits": [
+            "17",
+            "9",
+            "3",
+            "7",
+            "4"
+          ],
+          "coldMs": 14.5,
+          "warmMs": 0.1,
+          "bytes": 804686
+        }
+      ]
+    }
+  }
+}

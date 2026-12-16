@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: How it works
 lede: A search engine is mostly reads. Rangefind moves all the writing to build time, so query time is just a few small, cacheable range requests.
 description: The architecture of a rangefind index — packed immutable files, range directories, impact-ordered postings, and a browser runtime that reads only the bytes a query touches.

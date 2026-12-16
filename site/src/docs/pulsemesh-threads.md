@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: PulseMesh threads
 lede: Authenticated tracking of one moving thing for a bounded audience — a school bus, a courier — where the whole capability is a 45-byte link and the arrival time is computed on your own device.
 description: PulseMesh threads, rangefind's second channel — one Ed25519 capability per run, end-to-end sealed position updates, host-free catch-up, granularity as a safety control, and locally computed live-traffic ETAs no server ever learns.
 order: 16
 ---
+
+The examples below use the 0.x API. For the current map, see the [separate PulseMesh clients](https://github.com/xjodoin/rangefind/tree/main/examples/osm-geo/clients/pulsemesh).
 
 The [traffic channel](../pulsemesh/) answers *"how fast is this road"*
 from many anonymous corroborated observations. Threads answer the

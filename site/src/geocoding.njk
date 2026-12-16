@@ -1,0 +1,21 @@
+---
+layout: docs.njk
+title: Google Geocoding API alternative with OpenStreetMap
+description: Convert an address to coordinates and back in your browser with Rangefind and OpenStreetMap. Try forward and reverse geocoding without an API key.
+permalink: /google-geocoding-api-alternative/
+example: geocode
+action: Geocode a Québec address
+---
+<p class="docs-lede">Turn a street address into coordinates, then use those coordinates to find nearby addresses. Rangefind runs both searches in your browser. The public index needs no API key and charges no per-request fee.</p>
+<p>Try 214 Rue Libersan in Sainte-Thérèse. The first lookup returns a candidate location. The second asks for up to three addresses within 3 km of that point.</p>
+{% include "live-example.njk" %}
+<h2>Moving from Google’s Geocoding API</h2>
+<p>With <code>npm install rangefind@1</code>, import <code>createSearch</code> from <code>rangefind</code> and deploy the matching Wasm file. See <a href="/docs/">installation</a>.</p>
+<table><thead><tr><th>Google input</th><th>Rangefind call</th><th>Read from each result</th></tr></thead><tbody>
+<tr><td>address</td><td><code>maps.geocode({ address })</code></td><td>location.latitude and location.longitude</td></tr>
+<tr><td>latlng</td><td><code>maps.reverseGeocode({ location })</code></td><td>formattedAddress</td></tr></tbody></table>
+<h2>What if the address is missing?</h2>
+<p>Check the status and result count before using the first match. Ask for a municipality or postal code and offer a map pin when the address is absent. A reverse lookup may return a nearby road instead of the original building. An interpolated point estimates a number along a street. Confirm the pin for deliveries.</p>
+<h2>Coverage and cost</h2>
+<p>Coverage depends on the source data. Compare known addresses in each service region before switching. The public service is best effort with no SLA. Self-hosting adds storage, bandwidth and update costs. Keep attribution visible wherever you display results.</p>
+<p><a href="/google-maps-api-alternative/">Migrate Places and autocomplete</a> · <a href="/google-distance-matrix-api-alternative/">Compute travel times between locations</a></p>

@@ -1,4 +1,5 @@
 ---
+compatibility: 1.x
 title: Hosting the index
 lede: If your host can serve a file and honor a Range header, it can serve rangefind. Here's how to do it well — and what it costs.
 description: Static hosting requirements for rangefind indexes, cache-control guidance, CDN behavior, and cost comparisons for large indexes on object storage.

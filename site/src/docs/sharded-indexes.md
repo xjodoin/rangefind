@@ -1,9 +1,12 @@
 ---
+compatibility: 1.x and 0.x reference
 title: Sharded indexes
 lede: Split a planet-sized corpus into regional indexes that build, update, and cache independently — and still behave as one engine with identical rankings.
 description: Geographic index sharding in rangefind — the frozen scoring-stats artifact, query-time federation with bbox routing, multi-level shard scoping, incremental per-shard deltas, and the planet OSM workflow.
 order: 12
 ---
+
+Rangefind 1.x reads compatible sharded indexes. Try the [public index example](/docs/) or check [published coverage](https://osm.rangefind.dev/). The native site builder does not create geographic shards.
 
 One giant index has four walls: full rebuilds for every update, per-query
 costs that grow with corpus size, builder memory ceilings, and a single blast
