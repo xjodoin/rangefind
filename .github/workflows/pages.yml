@@ -10,6 +10,7 @@ on:
       - "scripts/**"
       - "site/**"
       - "docs/google-maps-migration.md"
+      - "docs/autocomplete.md"
       - "bench/site/results.json"
       - "examples/basic/**"
       - "examples/osm-geo/**"

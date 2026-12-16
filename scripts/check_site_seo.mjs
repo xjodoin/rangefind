@@ -187,3 +187,7 @@ for (const name of ["geocode", "matrix"]) {
     assert.equal(closed, 3);
   }
 }
+
+const legacyGuide = read(resolve(siteRoot, "google-maps-api-alternative/autocomplete.md"));
+assert.match(legacyGuide, /^# Autocomplete guide/u);
+assert.doesNotMatch(legacyGuide, /\]\((?!https?:|#)[^)]+\)/u);
