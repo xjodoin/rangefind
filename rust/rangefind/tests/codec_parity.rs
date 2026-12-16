@@ -796,6 +796,20 @@ fn error_messages_match_js() {
             "parseFacetDictionary" => parse_facet_dictionary(&bytes).err(),
             "decodeDocValueSortPage" => decode_doc_value_sort_page(&bytes, args["name"].as_str()).err(),
             "parseDocValueManifest" => parse_doc_value_manifest(&bytes).err(),
+            "parseFilterBitmap" if bytes.starts_with(b"RFBM\x02\0\0\0") => {
+                // The frozen v0 fixture changed only the dense version byte.
+                // In 1.3 this is a sparse gap with its mask missing. Also
+                // exercise the original unknown-version check with v3.
+                assert_eq!(str_of(&case["error"]), "Unsupported Rangefind filter bitmap version 2.");
+                let malformed = parse_filter_bitmap(Bytes::new(bytes.clone())).unwrap_err();
+                assert_eq!(malformed.message(), "Malformed sparse filter bitmap.");
+                let mut future = bytes;
+                future[4..8].copy_from_slice(&3u32.to_le_bytes());
+                let unsupported = parse_filter_bitmap(Bytes::new(future)).unwrap_err();
+                assert_eq!(unsupported.message(), "Unsupported Rangefind filter bitmap version 3.");
+                checked += 1;
+                continue;
+            }
             "parseFilterBitmap" => parse_filter_bitmap(Bytes::new(bytes.clone())).err(),
             "parseQueryBundle" => parse_query_bundle(&bytes, &PostingManifest::default()).err(),
             "parseSegmentTerms" => parse_segment_terms(&bytes).err(),
