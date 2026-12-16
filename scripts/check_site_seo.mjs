@@ -191,3 +191,8 @@ for (const name of ["geocode", "matrix"]) {
 const legacyGuide = read(resolve(siteRoot, "google-maps-api-alternative/autocomplete.md"));
 assert.match(legacyGuide, /^# Autocomplete guide/u);
 assert.doesNotMatch(legacyGuide, /\]\((?!https?:|#)[^)]+\)/u);
+
+const cliGuide = read(resolve(siteRoot, "docs/cli-mcp/index.html"));
+for (const pin of ["rangefind@0.6.2", "rangefind-mcp@0.3.2"]) {
+  assert.ok(cliGuide.includes(`<!--email_off-->${pin}<!--/email_off-->`));
+}

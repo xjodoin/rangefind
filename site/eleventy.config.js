@@ -17,6 +17,15 @@ const prefix = process.env.PATH_PREFIX || "/";
 export default function (eleventyConfig) {
   eleventyConfig.addPlugin(syntaxHighlight);
 
+  // Cloudflare otherwise rewrites pinned npm packages as protected email
+  // links, hiding the version from readers without JavaScript.
+  eleventyConfig.addTransform("preserve-package-versions", function (html) {
+    if (!this.page.outputPath?.endsWith(".html")) return html;
+    return html.replace(/<code\b[^>]*>[\s\S]*?<\/code>/gu, code =>
+      code.replace(/\brangefind(?:-mcp)?@\d+\.\d+\.\d+\b/gu, "<!--email_off-->$&<!--/email_off-->")
+    );
+  });
+
   eleventyConfig.addShortcode("rangefindSearch", args => renderSearchMarkup(args, {
     src: prefix + "rangefind/", assetsBase: prefix + "_rangefind"
   }));
