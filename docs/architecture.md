@@ -468,6 +468,15 @@ Query lanes:
   otherwise it falls back to per-document doc-value verification. Distance
   boost (`geo.boost`) applies Lucene's `weight * pivot / (pivot + distance)`
   shape to the returned page window.
+- **Nearby addresses** with a radius and ordinary relevance ranking can
+  filter geographic coordinates after the text search. For a query requiring
+  at least m hits among n indexed terms, every match must include a term from
+  the n – m + 1 rarest terms. When their combined frequency is at most 4,096
+  the engine checks the coordinates of text matches instead of materializing
+  the entire radius. The frequency bound chooses the plan and never truncates
+  candidates. If the search cannot prove an exact total, the engine checks
+  whether a geographic set is inexpensive enough and retries when available.
+  Set `geoAddressCandidates` to `false` for the general plan.
 - **Text plus distance sort** (`q` with `geo.sort: "distance"`): the runtime
   resolves the exact text match set from postings (same minShouldMatch rule
   as `count()`, bounded by `geoTextSortMaxDf`, default 200k postings). A

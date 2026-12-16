@@ -315,6 +315,35 @@ pub struct AuthorityLexiconSegmentEntry {
     pub entry: Pointer,
 }
 
+mod prefix;
+
+/// Searchable segment for legacy prefix buckets and compact page groups.
+#[derive(Debug)]
+pub struct SegmentLookup {
+    pub(crate) entries: Vec<AuthorityLexiconSegmentEntry>,
+    tree: Option<prefix::Transducer>,
+}
+impl SegmentLookup {
+    pub fn parse<S: AsRef<str>>(bytes: &[u8], packs: &[S]) -> Result<Self> {
+        if bytes.starts_with(b"RFLP\x02") {
+            let (tree, entries) = prefix::Transducer::read(bytes, packs)?;
+            return Ok(Self { entries, tree: Some(tree) });
+        }
+        Ok(Self { entries: parse_authority_lexicon_segment(bytes, packs)?.entries, tree: None })
+    }
+
+    pub fn matching<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a AuthorityLexiconSegmentEntry> {
+        let range = self.tree.as_ref().map_or(0..self.entries.len(), |tree| tree.pages(prefix));
+        self.entries[range].iter().filter(move |item| {
+            self.tree.is_some() || prefix.starts_with(item.shard.as_str()) || item.shard.starts_with(prefix)
+        })
+    }
+
+    pub fn tree_bytes(&self) -> usize {
+        self.tree.as_ref().map_or(0, prefix::Transducer::heap_bytes)
+    }
+}
+
 /// `parseAuthorityLexiconSegment` result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorityLexiconSegment {

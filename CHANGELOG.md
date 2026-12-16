@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 — 2026-12-16
+
+- Native and WebAssembly readers support street-based address pages, adaptive filter bitmaps, dictionary-compressed pages and compact autocomplete. Existing indexes remain readable. Upgrade readers before publishing these new formats.
+- Nearby address queries can narrow candidates before loading results. Typo correction reuses shared prefixes and bitmap lookups sort candidate IDs once per batch.
+- OSM search adds optional `placeRanking` for exact names, aliases, addresses and conservative duplicate removal. Use `preferWheelchairAccess` for a ranking preference. Explicit filters remain required. Optional `predictiveCache` can warm one neighboring shard manifest during a pan.
+- [Download the mobile SDK and desktop tools](https://github.com/xjodoin/rangefind/releases/tag/v1.3.0). Swift, Kotlin and Flutter share the native libraries. The npm package includes the WebAssembly reader.
+
 ## 1.2.0 — 2026-12-15
 
 - Search uses optional geographic indexes for accessibility, payment, services and amenities. Older indexes continue to use the existing filters. Improved matching for place names, addresses and combined filters.

@@ -642,6 +642,7 @@ loadFacetValues }`.
 | `docValueSortPageBatchSize` | `16` | 1–64 | Sorted-tree pages fetched per batch. |
 | `geoLeafPageBatchSize` | `16` | 1–64 | Geo leaf pages fetched per batch. |
 | `geoTextMaxCandidatePoints` | `100000` | ≥0 | Above this, text+geo verifies via doc-values instead of a tree doc-set. |
+| `geoAddressCandidates` | `true` | boolean | For selective nearby address queries, verify distances on matching document IDs. Set to `false` to compare the general geographic planner. |
 | `geoTextSortMaxDf` | `200000` | ≥0 | Posting budget for exact text distance sort. |
 | `geoTextNearestDocValues` | priced | — | Sparse text + distance sort orders matches from lat/lon doc values instead of traversing the geo tree. `false` disables, `true` skips the pricing gate. |
 | `docValuesBinaryManifest` | `true` | — | Prefer the binary doc-values manifest (`rfdvm-v1`, ~30x smaller and parsed in ms) when the index advertises one; `false` forces the JSON manifest. |
@@ -1163,10 +1164,21 @@ const addresses = await reverseGeocodeOsm(engine, {
 | `reverseGeocode` | `false` keeps coordinate input as a raw marker; an object overrides reverse options. |
 | `inputOffset` | Cursor position used by autocomplete. |
 | `constraints` | Explicit typed OSM constraint object. |
+| `placeRanking` | Opt in to first-page place ranking for `osm.search`. Explicit sorts, exact mode, route, highlight and vector searches skip it. |
+| `preferWheelchairAccess` | With `placeRanking`, favor known accessible results within a match tier. Use constraints when access is required. |
+| `predictiveCache` | Opt in to warming up to one neighboring shard manifest after successive map positions in search or suggestions. A wrong prediction may cost one unused fetch. |
 | `at`, `timeZone` | Clock and IANA timezone for deterministic open-now evaluation. |
 | `includeUnknownOpenNow` | Retain unsupported/missing schedules while marking them unknown. |
 | `route`, `corridorMeters`, `polylinePrecision` | Route geometry and corridor. |
 | `routePositionMeters`, `routeDirection`, `viewport` | Route-aware ranking context. |
+
+Place ranking considers primary names, locality aliases, address and unit
+matches, distance and prominence within the returned page. It can collapse
+cross-source POI duplicates with matching contact and location evidence.
+Deduplication marks totals approximate. Unconstrained searches can retry
+an unambiguous letter swap or a Cyrillic spelling with a matching Latin
+name. Corrected results carry `correctedQuery` and `approximate`. Set
+`typo: false` to skip those retries. Place ranking, accessibility preference and predictive caching default to off.
 
 `suggestOsmQuery` returns legacy `text`/`weight` fields plus structured
 `mainText`, `secondaryText`, `matchedRanges`, `types`, and `selection`.

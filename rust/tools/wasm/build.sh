@@ -7,6 +7,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 crate="$here/../../rangefind"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 cd "$crate"
+# The Zstandard decoder needs a clang with the wasm32 backend. Prefer
+# Homebrew LLVM on macOS where Apple clang lacks this target.
+if [[ "$(uname -s)" == Darwin ]]; then
+  for llvm in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+    if [[ -x "$llvm/clang" && -x "$llvm/llvm-ar" ]]; then
+      export CC_wasm32_unknown_unknown="${CC_wasm32_unknown_unknown:-$llvm/clang}"
+      export AR_wasm32_unknown_unknown="${AR_wasm32_unknown_unknown:-$llvm/llvm-ar}"
+      break
+    fi
+  done
+fi
 # --small: optimize for size (≈24% smaller gzip, ≈20% slower queries).
 args=()
 for arg in "$@"; do

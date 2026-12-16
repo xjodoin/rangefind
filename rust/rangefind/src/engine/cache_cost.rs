@@ -9,7 +9,7 @@
 use std::mem::size_of;
 
 use crate::authority::codec::{AuthorityEntry, AuthorityShard};
-use crate::authority::lexicon::{AuthorityLexiconSegment, AuthorityLexiconSegmentEntry, HotListDoc, HotListEntry};
+use crate::authority::lexicon::{SegmentLookup, AuthorityLexiconSegmentEntry, HotListDoc, HotListEntry};
 use crate::budget::{json_cost, CacheCost};
 use crate::codec::directory::DirectoryPage;
 use crate::codec::doc_value_tree::{DocValueSortDirectory, SortPage, SortPageMeta, SortRow};
@@ -264,11 +264,11 @@ impl CacheCost for AuthorityShard {
     }
 }
 
-impl CacheCost for AuthorityLexiconSegment {
+impl CacheCost for SegmentLookup {
     fn cache_cost(&self) -> usize {
         let entries: usize =
             self.entries.iter().map(|entry: &AuthorityLexiconSegmentEntry| entry.shard.len() + pointer_heap(&entry.entry)).sum();
-        size_of::<AuthorityLexiconSegment>() + vec_bytes(&self.entries) + entries + self.first.len() + self.last.len()
+        size_of::<SegmentLookup>() + vec_bytes(&self.entries) + entries + self.tree_bytes()
     }
 }
 

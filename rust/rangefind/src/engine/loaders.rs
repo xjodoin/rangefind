@@ -386,6 +386,35 @@ impl IndexEngine {
         }
     }
 
+    /// Resolve independent cold directory lookups together. The page cache
+    /// shares in-flight reads, and the ordered join preserves bucket order.
+    /// Keep the warmed path allocation-free apart from the buckets.
+    pub(super) async fn directory_buckets(
+        &self, keys: &[String], state: &DirectoryState, base_depth: usize, max_depth: usize,
+    ) -> Result<Vec<(String, Pointer, Vec<String>)>> {
+        let mut buckets: Vec<(String, Pointer, Vec<String>)> = Vec::new();
+        let mut add = |key: &String, resolved: Option<(String, Pointer)>| {
+            let Some((shard, entry)) = resolved else { return };
+            match buckets.iter_mut().find(|bucket| bucket.0 == shard) {
+                Some(bucket) => bucket.2.push(key.clone()),
+                None => buckets.push((shard, entry, vec![key.clone()])),
+            }
+        };
+        if keys.len() > 1 && state.pages.is_empty() {
+            for chunk in keys.chunks(6) {
+                let resolved = try_join_all(chunk.iter().map(|key| self.resolve_directory_shard(key, state, base_depth, max_depth))).await?;
+                for (key, hit) in chunk.iter().zip(resolved) {
+                    add(key, hit);
+                }
+            }
+        } else {
+            for key in keys {
+                add(key, self.resolve_directory_shard(key, state, base_depth, max_depth).await?);
+            }
+        }
+        Ok(buckets)
+    }
+
     /// `directoryEntriesForPrefix`.
     pub async fn directory_entries_for_prefix(
         &self,
@@ -466,17 +495,7 @@ impl IndexEngine {
 
     /// `termEntries`: resolve terms to posting entries, in term order.
     pub async fn term_entries(&self, terms: &[String]) -> Result<Vec<TermHit>> {
-        let mut buckets: Vec<(String, Pointer, Vec<String>)> = Vec::new();
-        for term in terms {
-            let resolved = self
-                .resolve_directory_shard(term, &self.term_directory, self.info.base_shard_depth, self.info.max_shard_depth)
-                .await?;
-            let Some((shard, entry)) = resolved else { continue };
-            match buckets.iter_mut().find(|bucket| bucket.0 == shard) {
-                Some(bucket) => bucket.2.push(term.clone()),
-                None => buckets.push((shard, entry, vec![term.clone()])),
-            }
-        }
+        let buckets = self.directory_buckets(terms, &self.term_directory, self.info.base_shard_depth, self.info.max_shard_depth).await?;
         let requests: Vec<(String, Pointer)> = buckets.iter().map(|(shard, entry, _)| (shard.clone(), entry.clone())).collect();
         let loaded = self.load_shards(&requests).await?;
         let mut out = Vec::new();
@@ -654,6 +673,7 @@ impl IndexEngine {
         if indexes.is_empty() || candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let candidates = &postings::BatchTargets::new(candidates);
         if !hit.entry.external {
             return indexes
                 .into_iter()

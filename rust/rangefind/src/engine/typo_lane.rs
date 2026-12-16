@@ -4,6 +4,8 @@
 //! `typoCandidatesForToken`, `rankTypoCorrectionPlans`,
 //! `rawSurfaceFallbackTerms`) from `src/runtime.js`.
 
+mod traversal;
+
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -450,6 +452,10 @@ impl IndexEngine {
         let token_len = len16(token) as i64;
         let scoring_len = len16(scoring);
         let scoring_first = scoring.encode_utf16().next();
+        // Reuse shared prefix work across the packed term keys. Each path
+        // is bounded by the same 32 UTF-16 units as is_typo_correction_token.
+        let mut surface_path = traversal::Traversal::new(scoring, max_edits);
+        let mut token_path = (token != scoring).then(|| traversal::Traversal::new(token, max_edits));
         let mut candidates: Vec<TypoCandidate> = Vec::new();
         let mut positions: HashMap<String, usize> = HashMap::new();
         for (shard, _) in &by_shard {
@@ -457,16 +463,22 @@ impl IndexEngine {
             let Some((_, data)) = loaded.iter().find(|(name, _)| name == shard) else { continue };
             for (candidate_term, entry) in &data.terms {
                 debug.scanned += 1;
-                if candidate_term == token || !is_typo_correction_token(candidate_term) {
+                if candidate_term == token || (len16(candidate_term) as i64 - token_len).abs() > max_edits as i64 + 4 {
                     continue;
                 }
-                if (len16(candidate_term) as i64 - token_len).abs() > max_edits as i64 + 4 {
+                if !surface_path.possible(candidate_term) && !token_path.as_mut().is_some_and(|path| path.possible(candidate_term)) {
                     continue;
                 }
-                let overlap = ngram_overlap(scoring, candidate_term).max(ngram_overlap(token, candidate_term));
-                let threshold = if scoring_len <= 5 { 0.2 } else { 0.25 };
-                if overlap < threshold && scoring_first != candidate_term.encode_utf16().next() {
+                if !is_typo_correction_token(candidate_term) {
                     continue;
+                }
+                if scoring_first != candidate_term.encode_utf16().next() {
+                    let threshold = if scoring_len <= 5 { 0.2 } else { 0.25 };
+                    if ngram_overlap(scoring, candidate_term) < threshold
+                        && (token == scoring || ngram_overlap(token, candidate_term) < threshold)
+                    {
+                        continue;
+                    }
                 }
                 let best = best_main_index_typo_distance(scoring, candidate_term, max_edits);
                 let mut distance = best.distance;

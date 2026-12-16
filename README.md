@@ -2,7 +2,7 @@
 
 Rangefind searches static indexes using HTTP byte ranges or local files. The same Rust engine runs natively and in WebAssembly. It supports BM25F text search, facets, autocomplete, vector search, and geographic queries on compatible indexes. See the [map](https://rangefind.dev/map/) and [migration guide](./MIGRATION.md).
 
-See [Native Rangefind](https://github.com/xjodoin/rangefind/blob/v1.2.0/mobile/README.md) for Swift, Kotlin and Flutter integration, shared binary builds and mobile tests.
+See [Native Rangefind](https://github.com/xjodoin/rangefind/blob/v1.3.0/mobile/README.md) for Swift, Kotlin and Flutter integration, shared binary builds and mobile tests.
 
 ## Build and search without Node
 
@@ -41,6 +41,8 @@ Show [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) wi
 The npm package includes the compiled Rust module, host bindings, types and an optional search element. When deploying static assets, serve `rangefind_wasm.wasm` beside the module with MIME type `application/wasm`. Bundlers that move assets can pass `wasm: "/assets/rangefind_wasm.wasm"` to `createSearch`. Hosts must allow WebAssembly.
 
 ## Development
+
+Building the Wasm module from source requires Clang with the wasm32 backend and llvm-ar for Zstandard. On macOS install Homebrew LLVM. You can override tool paths with `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`.
 
 ```sh
 rustup target add wasm32-unknown-unknown

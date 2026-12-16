@@ -595,6 +595,41 @@ pub trait PostingTargets {
     fn has_doc(&self, doc: i64) -> bool;
     /// `[...targets].filter(Number.isFinite).sort((a, b) => a - b)`.
     fn sorted_docs(&self) -> Vec<i64>;
+    fn ordered_docs(&self) -> std::borrow::Cow<'_, [i64]> {
+        self.sorted_docs().into()
+    }
+}
+
+/// One immutable candidate set is shared by a whole batch of posting blocks.
+/// Only bitmaps need ordered IDs. Sort once on first use, and release the
+/// scratch array with this batch, independently of the engine cache.
+#[cfg(feature = "engine")]
+pub(crate) struct BatchTargets<'a> {
+    ids: &'a HashSet<i32>,
+    ordered: std::cell::OnceCell<Vec<i64>>,
+}
+
+#[cfg(feature = "engine")]
+impl<'a> BatchTargets<'a> {
+    pub(crate) fn new(ids: &'a HashSet<i32>) -> Self {
+        Self { ids, ordered: std::cell::OnceCell::new() }
+    }
+}
+
+#[cfg(feature = "engine")]
+impl PostingTargets for BatchTargets<'_> {
+    fn target_count(&self) -> usize {
+        self.ids.len()
+    }
+    fn has_doc(&self, doc: i64) -> bool {
+        self.ids.has_doc(doc)
+    }
+    fn sorted_docs(&self) -> Vec<i64> {
+        self.ordered_docs().into_owned()
+    }
+    fn ordered_docs(&self) -> std::borrow::Cow<'_, [i64]> {
+        self.ordered.get_or_init(|| self.ids.sorted_docs()).as_slice().into()
+    }
 }
 
 macro_rules! posting_targets_for_set {
@@ -807,7 +842,7 @@ fn lookup_impact_runs<T: PostingTargets + ?Sized>(bytes: &[u8], targets: &T) -> 
 }
 
 fn lookup_impact_bitset<T: PostingTargets + ?Sized>(bytes: &[u8], targets: &T) -> (Vec<i32>, usize) {
-    let target_docs = targets.sorted_docs();
+    let target_docs = targets.ordered_docs();
     let mut r = Reader::new(bytes);
     let mut rows = Vec::new();
     let mut scanned = 0;
@@ -820,10 +855,8 @@ fn lookup_impact_bitset<T: PostingTargets + ?Sized>(bytes: &[u8], targets: &T) -
         let start = r.pos;
         r.pos = r.pos.saturating_add(byte_length);
         let max_doc = min_doc + span - 1;
-        for &doc in &target_docs {
-            if doc < min_doc {
-                continue;
-            }
+        let first = target_docs.partition_point(|&doc| doc < min_doc);
+        for &doc in &target_docs[first..] {
             if doc > max_doc {
                 break;
             }
@@ -972,6 +1005,22 @@ pub fn decode_postings(segment: &PostingSegment, entry: &TermEntry) -> Result<Rc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "engine")]
+    #[test]
+    fn bitmap_batch_reuses_sorted_ids_and_preserves_scan_counts() {
+        let ids: HashSet<i32> = (-4..=1000).step_by(2).collect();
+        let targets = BatchTargets::new(&ids);
+        let _ = lookup_impact_runs(&[1, 3, 1, 1], &targets);
+        assert!(targets.ordered.get().is_none());
+        // Non-monotonic group starts, a gap, and a target on each boundary.
+        let groups = [2, 5, 100, 5, 1, 0b10001, 9, 0, 3, 1, 0b101];
+        let found = lookup_impact_bitset(&groups, &targets);
+        assert_eq!(found, (vec![100, 5, 104, 5, 0, 9, 2, 9], 5));
+        let addr = targets.ordered.get().unwrap().as_ptr();
+        assert_eq!(lookup_impact_bitset(&groups, &targets), found);
+        assert_eq!(targets.ordered_docs().as_ptr(), addr);
+    }
 
     #[test]
     fn packed_unsigned_round_trip() {

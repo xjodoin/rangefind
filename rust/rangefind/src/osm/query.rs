@@ -13,6 +13,8 @@ mod deps;
 mod host;
 mod js;
 mod locality;
+mod predict;
+mod quality;
 mod search;
 
 use std::rc::Rc;
@@ -51,7 +53,14 @@ pub fn build_category_lexicon(type_values: Option<&Value>) -> CategoryLexicon {
 }
 
 pub async fn search_osm_query_with(engine: &dyn OsmEngine, params: &Value) -> Result<Value> {
-    search::search_osm_query(&host::Ctx::new(engine), params).await
+    let ctx = host::Ctx::new(engine);
+    predict::warm(&ctx, params);
+    let result = search::search_osm_query(&ctx, params).await?;
+    if params["placeRanking"] == true {
+        Ok(quality::apply(&ctx, params, result).await)
+    } else {
+        Ok(result)
+    }
 }
 
 pub async fn search_along_route_osm_with(engine: &dyn OsmEngine, params: &Value) -> Result<Value> {
@@ -63,7 +72,9 @@ pub async fn reverse_geocode_osm_with(engine: &dyn OsmEngine, params: &Value) ->
 }
 
 pub async fn suggest_osm_query_with(engine: &dyn OsmEngine, params: &Value) -> Result<Value> {
-    search::suggest_osm_query(&host::Ctx::new(engine), params).await
+    let ctx = host::Ctx::new(engine);
+    predict::warm(&ctx, params);
+    search::suggest_osm_query(&ctx, params).await
 }
 
 pub async fn resolve_osm_suggestion_with(engine: &dyn OsmEngine, suggestion: &Value) -> Result<Value> {

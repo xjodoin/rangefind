@@ -2,6 +2,9 @@
 //! packs, or columnar doc pages, chosen per request (`loadDocs`,
 //! `docPagePlan`, `rowsToResults` in `src/runtime.js`).
 
+#[cfg(feature = "spatial-pages")]
+mod spatial;
+
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -14,6 +17,8 @@ use crate::util::json::{num, path, to_number, truthy};
 
 use super::index::IndexEngine;
 use super::io::inflate_object;
+#[cfg(feature = "zstd-pages")]
+mod zstd_pages;
 
 /// How a caller wants payloads loaded (`preferDocPages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +253,15 @@ impl IndexEngine {
         } else {
             (&self.doc_page_pointer_cache, &self.doc_page_cache, "docs/page-packs/")
         };
+        let encoding = meta_value.get("encoding").and_then(Value::as_str).unwrap_or("");
+        let address_v2 = !extra && encoding == doc_pages::DOC_PAGE_ADDRESS_ENCODING;
+        let street_v3 = !extra && encoding == doc_pages::DOC_PAGE_STREET_ENCODING;
+        if encoding != doc_pages::DOC_PAGE_ENCODING && !address_v2 && !street_v3 {
+            return Err(Error::new(format!(
+                "Unsupported Rangefind doc page encoding {}.",
+                if encoding.is_empty() { "unknown" } else { encoding }
+            )));
+        }
         let packs_path = meta_value.get("packs_path").and_then(Value::as_str).unwrap_or(default_path);
         let pointer_meta_value = meta_value.get("pointers").cloned().unwrap_or(Value::Null);
         let Some(file) = pointer_meta_value.get("file").and_then(Value::as_str).map(str::to_string) else {
@@ -257,6 +271,10 @@ impl IndexEngine {
         let pack_table = string_table(pointer_meta_value.get("pack_table"));
         let mut items = Vec::new();
         for page in &plan.pages {
+            #[cfg(feature = "spatial-pages")]
+            if pointer_meta_value["order"] == "hilbert-96-v2" {
+                break;
+            }
             // A decoded page may outlive its pointer under memory pressure.
             if cache.has(page) {
                 continue;
@@ -270,13 +288,6 @@ impl IndexEngine {
             doc_pages::decode_doc_page_pointer_record(&slice, 0, &pointer_meta, &pack_table)
         })
         .await?;
-        let encoding = meta_value.get("encoding").and_then(Value::as_str).unwrap_or("");
-        if encoding != doc_pages::DOC_PAGE_ENCODING {
-            return Err(Error::new(format!(
-                "Unsupported Rangefind doc page encoding {}.",
-                if encoding.is_empty() { "unknown" } else { encoding }
-            )));
-        }
         let fields: Vec<Value> = meta_value.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut page_items = Vec::new();
         for page in &plan.pages {
@@ -287,18 +298,25 @@ impl IndexEngine {
             page_items.push((*page, pointer));
         }
         let verify = self.verify_checksums;
+        #[cfg(feature = "zstd-pages")]
+        let decoder = zstd_pages::Decoder::default();
         if let Err(error) = self.load_batch(
             cache,
             page_items,
             &self.options.range_plans.doc_pages,
             |pack| self.url(&format!("{packs_path}{pack}")),
             |page, pointer, slice| {
+                #[cfg(feature = "zstd-pages")]
+                let inflated = decoder.inflate(meta_value, &slice, pointer, &format!("doc page {page}"), verify)?;
+                #[cfg(not(feature = "zstd-pages"))]
                 let inflated = inflate_object(&slice, pointer, &format!("doc page {page}"), verify)?;
                 let start = plan.layout.first(*page);
                 let rows = if extra {
                     doc_pages::decode_doc_page_columns(&inflated, &fields, start)?
+                } else if street_v3 {
+                    doc_pages::decode_street_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
                 } else {
-                    doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
+                    doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2)?
                 };
                 Ok(Rc::new(rows))
             },
@@ -330,7 +348,25 @@ impl IndexEngine {
     /// `loadDocs`.
     pub async fn load_docs(&self, indexes: &[i32], context: &mut ResultContext) -> Result<Vec<Value>> {
         let pages = self.manifest_at(&["docs", "pages"]);
-        let plan = self.doc_page_plan(indexes, context, &pages, false)?;
+        #[cfg(not(feature = "spatial-pages"))]
+        if pages["pointers"]["order"] == "hilbert-96-v2" {
+            return Err(Error::new("This index requires the spatial-pages feature."));
+        }
+        #[cfg(not(feature = "zstd-pages"))]
+        if pages["compression"] == "gzip-or-zstd-v2" {
+            return Err(Error::new("This index requires the zstd-pages feature."));
+        }
+        #[cfg(feature = "spatial-pages")]
+        let (pages, physical) = {
+            let mut pages = pages;
+            let physical = self.spatial_indexes(indexes, &mut pages).await?;
+            (pages, physical)
+        };
+        #[cfg(feature = "spatial-pages")]
+        let selected = physical.as_deref().unwrap_or(indexes);
+        #[cfg(not(feature = "spatial-pages"))]
+        let selected = indexes;
+        let plan = self.doc_page_plan(selected, context, &pages, false)?;
         context.lane = if plan.is_some() { "docPages" } else { "packedDocs" }.to_string();
         context.pages = plan.as_ref().map(|p| p.pages.len()).unwrap_or(0);
         context.rows = indexes.len();
@@ -338,7 +374,13 @@ impl IndexEngine {
         context.adaptive = plan.as_ref().map(|p| p.adaptive).unwrap_or(false);
         context.forced = plan.as_ref().map(|p| p.forced).unwrap_or(false);
         let Some(plan) = plan else { return self.load_packed_docs(indexes).await };
-        let mut docs = self.load_doc_pages(indexes, &plan, &pages, false).await?;
+        let mut docs = self.load_doc_pages(selected, &plan, &pages, false).await?;
+        #[cfg(feature = "spatial-pages")]
+        if physical.is_some() {
+            for (doc, id) in docs.iter_mut().zip(indexes) {
+                doc["index"] = num(f64::from(*id));
+            }
+        }
         let extras = self.manifest_at(&["docs", "extras"]);
         if extras.is_null() {
             return Ok(docs);

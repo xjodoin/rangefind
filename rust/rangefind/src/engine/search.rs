@@ -32,6 +32,29 @@ fn cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {
     a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
 }
 
+fn is_civic_query(q: &str) -> bool {
+    // The authority normalizer can omit non-Latin street names.
+    q.bytes().any(|b| b.is_ascii_digit()) && (
+        crate::authority::looks_like_address_query(q)
+        || q.split_once(char::is_whitespace).is_some_and(|(house, street)|
+            !house.is_empty() && house.bytes().all(|b| b.is_ascii_digit()) && street.chars().any(char::is_alphabetic))
+    )
+}
+
+// If n terms are present and at least m must match, every surviving
+// document hits at least one of the n-m+1 least frequent terms. This is
+// a cost bound only. Never truncate the posting lists to meet it.
+fn address_candidate_bound(frequencies: impl Iterator<Item = usize>, required: usize) -> Option<usize> {
+    const MAX_ADDRESS_CANDIDATES: usize = 4096;
+    let mut counts: Vec<_> = frequencies.collect();
+    if required < 2 || counts.len() < required || counts.contains(&0) {
+        return None;
+    }
+    counts.sort_unstable();
+    let bound = counts[..=counts.len() - required].iter().copied().fold(0usize, usize::saturating_add);
+    (bound <= MAX_ADDRESS_CANDIDATES).then_some(bound)
+}
+
 impl IndexEngine {
     /// `makeSortPlan`.
     pub fn make_sort_plan(&self, sort: &Value) -> Option<SortPlan> {
@@ -691,15 +714,30 @@ impl IndexEngine {
         if let Some(geo) = geo.as_ref().filter(|g| g.sort || g.route_sort) {
             return self.run_geo_text_sorted(page, size, &user_filters, geo, &base_terms).await;
         }
-        if let Some(geo) = geo.as_ref().filter(|g| g.filtered) {
-            let estimate = if !base_terms.is_empty() {
-                Some(self.term_entries(&base_terms).await?.iter().map(|h| h.entry.df as usize).sum::<usize>())
-            } else {
-                None
-            };
-            self.build_geo_doc_set_if_cheap(geo, estimate, &user_filters).await?;
-        }
         let exact = truthy(params.get("exact").unwrap_or(&NULL));
+        let mut address_probe = None;
+        if let Some(geo) = geo.as_ref().filter(|g| g.filtered) {
+            let entries = self.term_entries(&base_terms).await?;
+            let estimate = (!base_terms.is_empty()).then(|| entries.iter().map(|h| h.entry.df as usize).sum::<usize>());
+            // A nearby civic query may intersect a whole country but identify
+            // very few documents. Keep ordinary scoring and resolve distance
+            // on the matched IDs rather than hydrating every nearby leaf.
+            // Authority hits alone cannot prove a complete scoring pool.
+            let eligible = geo.near.is_some() && geo.route.is_none()
+                && !exact && sort.is_none() && !user_filters.has_filters()
+                && include_results && page == 1.0 && self.authority_state().address_enabled
+                && self.options.get("geoAddressCandidates") != &Value::Bool(false)
+                && self.manifest_at(&["features", "docValues"]) == true
+                && is_civic_query(&q);
+            let bound = eligible.then(|| {
+                address_candidate_bound(entries.iter().map(|hit| hit.entry.df.max(hit.entry.count) as usize), required_term_hits(&base_terms))
+            }).flatten();
+            if let Some(bound) = bound {
+                address_probe = Some((geo, estimate, bound));
+            } else {
+                self.build_geo_doc_set_if_cheap(geo, estimate, &user_filters).await?;
+            }
+        }
         if exact {
             self.ensure_full_manifest().await?;
         } else if sort.is_some() {
@@ -730,7 +768,21 @@ impl IndexEngine {
         } else {
             self.run_skipped_search(&request).await?
         };
-        let response = self.maybe_typo_fallback(&request, params, response, &plan).await?;
+        let mut response = self.maybe_typo_fallback(&request, params, response, &plan).await?;
+        if let Some((geo, estimate, bound)) = address_probe {
+            // Deferred filtering is interchangeable with inline filtering
+            // only for an exhausted result. Retry on incomplete proof or
+            // truncation using the ordinary plan and already cached postings.
+            if response["approximate"] != false || response["stats"]["totalExact"] != true {
+                self.build_geo_doc_set_if_cheap(geo, estimate, &user_filters).await?;
+                if geo.has_doc_set() {
+                    let retry = self.run_skipped_search(&request).await?;
+                    response = self.maybe_typo_fallback(&request, params, retry, &plan).await?;
+                }
+            } else if let Some(stats) = response["stats"].as_object_mut() {
+                stats.insert("geoAddressCandidates".into(), json!(bound));
+            }
+        }
         let mut response = self.maybe_authority_rerank(&request, params, response).await?;
         if truthy(params.get("highlight").unwrap_or(&NULL)) && include_results && response["results"].as_array().map(|r| !r.is_empty()).unwrap_or(false) {
             let corrected = response.get("correctedQuery").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1464,4 +1516,30 @@ fn sorted_text_candidate_blocks(entry: &crate::codec::postings::TermEntry, plan:
         consider(index, &mut out);
     }
     out
+}
+
+#[cfg(test)]
+mod address_planning_tests {
+    use super::{address_candidate_bound, is_civic_query};
+
+    #[test]
+    fn civic_queries_include_numeric_prefixes_on_non_latin_streets() {
+        assert!(is_civic_query("123 Rue Saint-Paul"));
+        assert!(is_civic_query("17 中央通り"));
+        assert!(!is_civic_query("Rue Saint-Paul"));
+        assert!(!is_civic_query("123"));
+    }
+
+    #[test]
+    fn frequency_bound_accounts_for_dropped_terms_and_alternate_phrases() {
+        let bound = |counts: &[usize], required| address_candidate_bound(counts.iter().copied(), required);
+        assert_eq!(bound(&[8000, 3, 14], 3), Some(3));
+        assert_eq!(bound(&[8000, 3, 14], 2), Some(17));
+        assert_eq!(bound(&[8000, 3, 14, 5], 3), Some(8));
+        assert_eq!(bound(&[8000, 3], 3), None);
+        assert_eq!(bound(&[8000, 3], 1), None);
+        assert_eq!(bound(&[8000, 0], 2), None);
+        assert_eq!(bound(&[8000, 5000], 2), None);
+        assert_eq!(bound(&[usize::MAX; 3], 2), None);
+    }
 }

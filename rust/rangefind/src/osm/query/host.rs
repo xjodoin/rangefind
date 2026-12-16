@@ -91,6 +91,7 @@ impl CacheCost for ExactAuthority {
 /// means the next query with that surface asks the engine again.
 #[derive(Default)]
 pub struct OsmCaches {
+    pub(super) pan: std::cell::Cell<Option<super::predict::Sample>>,
     pub(crate) category_lexicon: RefCell<Option<Promise<Rc<CategoryLexicon>>>>,
     pub(crate) authority_exact: PromiseCache<String, Option<ExactAuthority>>,
     pub(crate) authority_lookup: PromiseCache<String, Value>,

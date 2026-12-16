@@ -1,6 +1,6 @@
 [package]
 name = "rangefind"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 license = "MIT"
 description = "Rangefind query engine: range-packed static search for native and WebAssembly hosts."
@@ -10,6 +10,7 @@ repository = "https://github.com/xjodoin/rangefind"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+zstd = { version = "0.13", default-features = false, features = ["wasm"], optional = true }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sha2 = { version = "0.10", default-features = false }
@@ -20,7 +21,9 @@ unicode-script = "0.5"
 
 
 [features]
-default = ["engine", "osm"]
+spatial-pages = ["engine"]
+zstd-pages = ["dep:zstd"]
+default = ["engine", "osm", "zstd-pages", "spatial-pages"]
 # Module groups build independently so each can be developed and tested in
 # isolation; `engine` needs all of them.
 analysis = []
@@ -39,4 +42,12 @@ required-features = ["engine"]
 [[bin]]
 name = "locality-hints"
 path = "src/bin/locality-hints.rs"
+required-features = ["osm"]
+
+[[example]]
+name = "compare_formats"
+required-features = ["engine"]
+
+[[example]]
+name = "relevance"
 required-features = ["osm"]

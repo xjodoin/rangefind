@@ -152,6 +152,8 @@ pub struct IndexEngine {
     pub external_block_bytes: PromiseCache<(u64, usize), crate::util::bytes::Bytes>,
     pub doc_pointer_cache: PromiseCache<usize, Pointer>,
     pub packed_doc_cache: PromiseCache<usize, Value>,
+    #[cfg(feature = "spatial-pages")]
+    pub(super) spatial_windows: PromiseCache<usize, crate::util::bytes::Bytes>,
     pub doc_page_pointer_cache: PromiseCache<usize, Pointer>,
     pub extra_page_pointer_cache: PromiseCache<usize, Pointer>,
     pub doc_page_cache: PromiseCache<usize, Rc<Vec<Value>>>,
@@ -267,6 +269,8 @@ impl IndexEngine {
             external_block_bytes: PromiseCache::budgeted(&budget, "postingBlockBytes"),
             doc_pointer_cache: PromiseCache::budgeted(&budget, "docPointers"),
             packed_doc_cache: PromiseCache::budgeted(&budget, "docs"),
+            #[cfg(feature = "spatial-pages")]
+            spatial_windows: PromiseCache::budgeted(&budget, "docSpatialWindows"),
             doc_page_pointer_cache: PromiseCache::budgeted(&budget, "docPagePointers"),
             extra_page_pointer_cache: PromiseCache::budgeted(&budget, "extraPagePointers"),
             doc_page_cache: PromiseCache::budgeted(&budget, "docPages"),

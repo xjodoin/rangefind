@@ -19,8 +19,8 @@ use crate::authority::{
     address_range_contains, address_range_query_candidates, authority_address_range_key, authority_keys_for_query,
     authority_normalize_surface, compare_autocomplete, interpolate_address_range_point, looks_like_address_query,
     normalize_postal_code_prefix_spacing, parse_authority_hot_list, parse_authority_lexicon_root,
-    parse_authority_lexicon_segment, parse_authority_shard, parse_autocomplete_key, suggest_key, AuthorityEntry,
-    AuthorityKeyKind, AuthorityLexiconRoot, AuthorityLexiconSegment, AuthorityShard, AutocompleteOrder, HotListEntry,
+    lexicon::SegmentLookup, parse_authority_shard, parse_autocomplete_key, suggest_key, AuthorityEntry,
+    AuthorityKeyKind, AuthorityLexiconRoot, AuthorityShard, AutocompleteOrder, HotListEntry,
     ADDRESS_RANGE_BUCKET_SIZE, AUTHORITY_LEXICON_PAGED_FORMAT, AUTOCOMPLETE_PREFIX, AUTOCOMPLETE_SEPARATOR,
 };
 use crate::codec::directory::find_directory_page;
@@ -222,7 +222,7 @@ pub struct AuthorityState {
     /// Autocomplete candidates derived per shard (as large as the shard).
     pub candidates: PromiseCache<String, Rc<Vec<Rc<AutoCandidate>>>>,
     pub lexicon_root: PromiseSlot<Option<Rc<LexiconRoot>>>,
-    pub segments: PromiseCache<String, Rc<AuthorityLexiconSegment>>,
+    pub segments: PromiseCache<String, Rc<SegmentLookup>>,
     pub hot: PromiseCache<String, Rc<Vec<HotListEntry>>>,
 }
 
@@ -532,15 +532,7 @@ impl IndexEngine {
             return Ok(Vec::new());
         }
         let state = self.authority_state();
-        let mut buckets: Vec<(String, Pointer, Vec<String>)> = Vec::new();
-        for key in keys {
-            let resolved = self.resolve_directory_shard(key, &directory, state.base_depth, state.max_depth).await?;
-            let Some((shard, entry)) = resolved else { continue };
-            match buckets.iter_mut().find(|bucket| bucket.0 == shard) {
-                Some(bucket) => bucket.2.push(key.clone()),
-                None => buckets.push((shard, entry, vec![key.clone()])),
-            }
-        }
+        let buckets = self.directory_buckets(keys, &directory, state.base_depth, state.max_depth).await?;
         let requests: Vec<(String, Pointer)> = buckets.iter().map(|(shard, entry, _)| (shard.clone(), entry.clone())).collect();
         let loaded = self.load_authority_shards(&requests).await?;
         let mut out = Vec::new();
@@ -582,7 +574,7 @@ impl IndexEngine {
     }
 
     /// `loadAuthorityLexiconSegment(item)`.
-    async fn load_authority_lexicon_segment(&self, shard: &str, entry: &Pointer) -> Result<Rc<AuthorityLexiconSegment>> {
+    async fn load_authority_lexicon_segment(&self, shard: &str, entry: &Pointer) -> Result<Rc<SegmentLookup>> {
         let state = self.authority_state();
         let key = format!("{}:{}:{}", entry.pack, entry.offset, entry.length);
         let mut pack_dir = js_string_or_empty(state.autocomplete.get("segments").and_then(|s| s.get("pack_dir")));
@@ -601,7 +593,7 @@ impl IndexEngine {
             .get_or_load(key, async move {
                 let compressed = self.io.fetch_range(&url, entry.offset, entry.length).await?;
                 let inflated = inflate_object(&compressed, entry, &label, verify)?;
-                Ok(Rc::new(parse_authority_lexicon_segment(&inflated, &pack_table)?))
+                Ok(Rc::new(SegmentLookup::parse(&inflated, &pack_table)?))
             })
             .await
     }
@@ -648,10 +640,8 @@ impl IndexEngine {
         for chunk in pointers.chunks(32) {
             let segments = try_join_all(chunk.iter().map(|(shard, entry)| self.load_authority_lexicon_segment(shard, entry))).await?;
             for segment in segments {
-                for item in &segment.entries {
-                    if prefix.starts_with(item.shard.as_str()) || item.shard.starts_with(prefix) {
-                        entries.push(ShardSummary { shard: item.shard.clone(), max_rank: item.max_rank, entry: Some(item.entry.clone()) });
-                    }
+                for item in segment.matching(prefix) {
+                    entries.push(ShardSummary { shard: item.shard.clone(), max_rank: item.max_rank, entry: Some(item.entry.clone()) });
                 }
             }
         }
