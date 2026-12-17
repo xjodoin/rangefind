@@ -38,7 +38,7 @@ try {
 
 Show [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright) with OSM data. For your own site use a directory URL ending in `/` and call `engine.search({ q: "static search" })`. For a local directory use `createNodeSearch({ baseUrl: "./index" })` from `rangefind/node`.
 
-For [compact browser search](https://rangefind.dev/basic/), rebuild a plain text index using the [1.5.0 builder](https://github.com/xjodoin/rangefind/tree/v1.5.0/rust/builder) with default analysis and publish the entire output directory. On HTTPS or localhost, the named `createSearch({ baseUrl })` export can answer common text queries without downloading Wasm. Advanced queries and older indexes still use the full engine. Set `"browserText": false` in the builder config to omit the extra files.
+For [compact browser search](https://rangefind.dev/basic/), rebuild a text index using the [1.6.0 builder](https://github.com/xjodoin/rangefind/tree/v1.6.0/rust/builder) with default analysis and publish the entire output directory. On HTTPS or localhost, the named `createSearch({ baseUrl })` export can answer common text queries with numeric, boolean and facet filters without downloading Wasm. The Node reader supports the same compact indexes. Advanced queries and older indexes still use the full engine. Set `"browserText": false` in the builder config to omit the extra files.
 
 The npm package includes the compiled Rust module, host bindings, types and an optional search element. When deploying static assets, serve `rangefind_wasm.wasm` beside the module with MIME type `application/wasm`. Bundlers that move assets can pass `wasm: "/assets/rangefind_wasm.wasm"` to `createSearch`. Hosts must allow WebAssembly.
 

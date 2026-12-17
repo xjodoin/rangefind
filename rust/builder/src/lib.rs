@@ -281,15 +281,29 @@ pub fn build(input: &Path, output: &Path, c: &Config) -> Result<Value> {
         "features":{"objectPointers":true,"checksummedObjects":true,"denseDocPointers":true,"rangeDirectoryV2":true},
         "search":{"postingOrder":"doc-id"},"block_filters":[],"sorts":[],
         "initial_results":&docs[..docs.len().min(c.initial_result_limit)],
-        "docs":storage::documents(out,&docs,c.pack_bytes)?,
     });
-    if c.suggest {
-        suggest::index(&docs, c, out, &mut manifest)?;
-    }
-    drop(docs);
-    vectors::index(&rows, c, out, &mut manifest)?;
-    text::index(&rows, c, &analyzer, out, &mut manifest)?;
-    filters::index(&rows, c, out, &mut manifest)?;
+    // Document compression and title suggestions operate on the display
+    // rows independently of text analysis. All writers finish in staging
+    // before the manifest is published, including on a failed build.
+    std::thread::scope(|scope| -> Result<()> {
+        let documents = scope.spawn(|| storage::documents(out, &docs, c.pack_bytes));
+        let suggestions = scope.spawn(|| -> Result<Value> {
+            let mut meta = json!({});
+            if c.suggest {
+                suggest::index(&docs, c, out, &mut meta)?;
+            }
+            Ok(meta)
+        });
+        vectors::index(&rows, c, out, &mut manifest)?;
+        text::index(&rows, c, &analyzer, out, &mut manifest)?;
+        filters::index(&rows, c, out, &mut manifest)?;
+        manifest["docs"] = documents.join().expect("document writer panicked")?;
+        if c.suggest {
+            manifest["authority"] =
+                suggestions.join().expect("suggestion writer panicked")?["authority"].take();
+        }
+        Ok(())
+    })?;
     let bytes = serde_json::to_vec(&manifest)?;
     fs::write(out.join("manifest.json"), &bytes)?;
     fs::write(out.join("manifest.min.json"), bytes)?;

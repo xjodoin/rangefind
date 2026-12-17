@@ -217,6 +217,7 @@ for (const [name, stats] of Object.entries(benchmark.results)) {
   for (const output of [home, comparison, full]) {
     assert.ok(output.includes(stats.top5 + "/51") && output.includes(stats.coldMs + " ms"), name);
   }
-  assert.ok(full.includes(name + " " + benchmark.versions[name]));
+  const version = name === "Rangefind" ? benchmark.releaseCandidateFor ?? benchmark.versions[name] : benchmark.versions[name];
+  assert.ok(full.includes(name + " " + version));
   assert.ok(comparison.includes(stats.bytes.toLocaleString("en-US")));
 }

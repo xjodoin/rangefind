@@ -630,6 +630,11 @@ fn stable_top_k(
         stats.fail("candidate_count", ProofDetail::default());
         return None;
     }
+    // Membership alone cannot settle ties inside the page. Drain pending
+    // spelling bonuses (or use the conjunction tail) before proving order.
+    if cursors.iter().any(|c| c.block_index < c.hit.entry.blocks.len() && c.hit.term.contains('~')) {
+        return None;
+    }
     let top_docs: HashSet<i32> = top.iter().map(|(doc, _)| *doc).collect();
     let (boundary_doc, threshold) = *top.last()?;
     let has_doc_ranges = cursors.iter().any(|c| c.hit.entry.doc_ranges.as_ref().map(|r| r.ranges.len() >= 2).unwrap_or(false));

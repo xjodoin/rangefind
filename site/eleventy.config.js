@@ -121,8 +121,8 @@ export default function (eleventyConfig) {
   // Publish the same run in the homepage, comparison and agent guide.
   const report = JSON.parse(readFileSync(resolve(siteDir, "../bench/site/results.json"), "utf8"));
   const engines = Object.entries(report.results).map(([name, row]) => ({
-    name, version: report.versions[name], queries: row.results.length,
-    top1: row.top1, top5: row.top5, cold: row.coldMs, repeat: row.warmMs, p95: row.p95Ms,
+    name, version: name === "Rangefind" && report.releaseCandidateFor ? report.releaseCandidateFor : report.versions[name], queries: row.results.length,
+    top1: row.top1, top5: row.top5, cold: row.coldMs, repeat: row.warmMs === 0 ? "<0.1" : row.warmMs, p95: row.p95Ms,
     bytes: row.bytes.toLocaleString("en-US"),
   }));
   const benchmarkTable = [

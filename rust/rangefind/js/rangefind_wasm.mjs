@@ -653,7 +653,7 @@ function searchHandle(opened, call, close) {
 // Delegate other profiles, unknown words and advanced requests to Wasm.
 function compactReader(base, manifest, transport) {
   const parts = new Map(), docs = new Map();
-  const { hashes, stopwords } = manifest.browserText;
+  const { hashes, stopwords, version } = manifest.browserText;
   const hex = bytes => Array.from(bytes, x => x.toString(16).padStart(2, "0")).join("");
   function cached(cache, key, read) {
     if (!cache.has(key)) {
@@ -663,17 +663,18 @@ function compactReader(base, manifest, transport) {
     }
     return cache.get(key);
   }
-  async function unpack(bytes, digest) {
+  async function unpack(bytes, digest, binary = false) {
     const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
     if (hex(sum) !== digest) throw Error("Rangefind browser index checksum mismatch");
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-    return new Response(stream).json();
+    return binary ? new Response(stream).arrayBuffer() : new Response(stream).json();
   }
   function bucket(key) {
     let hash = 2166136261;
     for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
-    const digest = hashes[(hash >>> 0) % hashes.length];
-    return cached(parts, digest, async () => {
+    const keyHash = hashes[(hash >>> 0) % hashes.length];
+    return cached(parts, keyHash, async () => {
+      const digest = version === 1 ? keyHash : hex(Uint8Array.from(atob(keyHash), ch => ch.charCodeAt(0)));
       const [bytes] = await transport(base + "browser/" + digest + ".bin", []);
       return unpack(bytes, digest);
     });
@@ -692,15 +693,103 @@ function compactReader(base, manifest, transport) {
       return row;
     });
   }
-  return async function search(params) {
-    if (typeof params?.q !== "string" || Object.keys(params).some(k => !["q", "page", "size"].includes(k))) return;
-    const { page = 1, size = 10 } = params;
-    if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 100) return;
-    const normalized = params.q.normalize("NFKD").toLowerCase().replace(/[\u0300-\u036f]/g, "")
-      .replaceAll("œ", "oe").replaceAll("æ", "ae").replaceAll("ß", "ss");
-    if (/[^\x00-\x7F]/.test(normalized)) return;
-    const words = normalized.match(/[a-z0-9]+/g);
-    if (!words || words.length > 6) return;
+  // RFVB v2 columns are already independently compressed and checksummed.
+  // Keep each decoded view once, even across different filter selections.
+  const columns = new Map(), rankings = new Map();
+  function column(chunk, name, kind) {
+    const digest = chunk.checksum.value;
+    return cached(columns, digest, async () => {
+      const [bytes] = await transport(base + "doc-values/packs/" + chunk.pack, [[chunk.offset, chunk.length]]);
+      const view = new DataView(await unpack(bytes, digest, true));
+      let pos = 5;
+      function uint() {
+        let n = 0, scale = 1;
+        for (;;) {
+          const byte = view.getUint8(pos++);
+          n += (byte & 127) * scale;
+          if (byte < 128) return n;
+          scale *= 128;
+        }
+      }
+      const length = uint();
+      const field = decoder.decode(new Uint8Array(view.buffer, pos, length));
+      pos += length;
+      const tag = view.getUint8(pos + 1);
+      if (view.getUint32(0) !== 0x52465642 || view.getUint8(4) !== 2 || field !== name ||
+          view.getUint8(pos) !== kind || view.getUint8(pos + 2) !== chunk.width)
+        throw Error("Invalid Rangefind filter column");
+      pos += 3;
+      if (uint() || uint() !== +(kind === 1) || uint() !== chunk.start || uint() !== chunk.count)
+        throw Error("Invalid Rangefind filter range");
+      const min = view.getFloat64(pos, true), data = pos + 8;
+      if (kind === 1) {
+        const codes = data + 4 * (chunk.count + 1);
+        return (i, selected) => {
+          pos = codes + view.getUint32(data + 4 * i, true);
+          let code = 0;
+          for (let n = uint(); n; n--) if (selected.has(code += uint())) return true;
+          return false;
+        };
+      }
+      if (kind === 3) return (i, expected) => view.getUint8(data + i) === expected;
+      const number = tag === 4 || tag === 5 ? i => view.getFloat64(data + 8 * i, true) : i => {
+        const code = Number(view.getBigUint64(data + 8 * i, true));
+        return code ? min + (code - 1) : NaN;
+      };
+      return (i, range) => {
+        const value = number(i);
+        return value >= range.min && value <= range.max;
+      };
+    });
+  }
+  // Intersect only candidate rows, testing cheap ranges before facet lists.
+  // Skip entire chunks outside the requested interval before issuing I/O.
+  async function intersect(rows, filters) {
+    const dv = manifest.doc_values;
+    if (dv?.format !== "rfdocvalues-v2" || !filters || typeof filters !== "object" ||
+        Object.keys(filters).some(k => !["numbers", "booleans", "facets"].includes(k))) return;
+    for (const [group, kind] of [["numbers", 2], ["booleans", 3], ["facets", 1]]) {
+      for (const [name, value] of Object.entries(filters[group] ?? {})) {
+        const field = dv.fields[name];
+        if (field?.kind !== group.slice(0, -1)) return;
+        let test;
+        if (kind === 2) {
+          if (!value || typeof value !== "object" ||
+              Object.entries(value).some(([k, v]) => !["min", "max"].includes(k) || !Number.isFinite(v))) return;
+          if (!Object.keys(value).length) continue;
+          test = { min: value.min ?? -Infinity, max: value.max ?? Infinity };
+        } else if (kind === 3) {
+          if (typeof value !== "boolean") return;
+          test = value ? 2 : 1;
+        } else {
+          if (!Array.isArray(value) || value.some(v => typeof v !== "string")) return;
+          const wanted = new Set(value);
+          test = new Set();
+          manifest.facets[name].forEach(({ value, label }, i) => {
+            if (wanted.has(value) || wanted.has(label)) test.add(i);
+          });
+          if (!test.size) continue;
+        }
+        const size = dv.chunk_size;
+        const needed = new Set(rows.map(([id]) => Math.floor(id / size)));
+        const readers = [];
+        await Promise.all([...needed].map(async index => {
+          const chunk = field.chunks[index];
+          if (kind === 2 && (chunk.min == null || chunk.max < test.min || chunk.min > test.max)) return;
+          readers[index] = await column(chunk, name, kind);
+        }));
+        rows = rows.filter(([id]) => readers[Math.floor(id / size)]?.(id % size, test));
+      }
+    }
+    return rows;
+  }
+  async function rank(query) {
+    const surface = query.normalize("NFKD").toLowerCase().replaceAll("œ", "oe").replaceAll("æ", "ae")
+      .replaceAll("ß", "ss").replaceAll("ø", "o").replaceAll("đ", "d").replaceAll("ł", "l").replaceAll("ı", "i");
+    if (/[^\x00-\x7F\u0300-\u036f]/.test(surface)) return;
+    const tokens = surface.match(/[a-z0-9][a-z0-9\u0300-\u036f]*/g);
+    if (!tokens || tokens.length > 10) return;
+    const words = tokens.map(word => word.replace(/[\u0300-\u036f]/g, ""));
     const forms = await Promise.all(words.map(async word => (await bucket(word))["w" + word]));
     if (forms.some(pair => !pair)) return;
     const plans = [0, 1].map(i => [...new Set(forms.map(pair => pair[i]).filter(Boolean))]);
@@ -710,17 +799,27 @@ function compactReader(base, manifest, transport) {
     const terms = new Set();
     for (const plan of plans) {
       for (const n of [1, 2, 3]) {
-        for (let i = 0; i + n <= plan.length; i++) terms.add(plan.slice(i, i + n).join("_"));
+        for (let i = 0; i + n <= plan.length && terms.size < 30; i++) terms.add(plan.slice(i, i + n).join("_"));
       }
     }
-    const postings = new Map(await Promise.all([...terms].map(async term =>
-      [term, (await bucket(term))["p" + term] || []])));
+    // Rust caps optional expansions at 30. All base stems must fit.
+    if (plans.some(plan => plan.some(term => !terms.has(term)))) return;
+    if (manifest.search?.exactSpelling)
+      tokens.forEach((token, i) => terms.add(words[i] + "~" + token));
+    const postings = new Map(await Promise.all([...terms].map(async term => {
+      const key = version === 1 ? term : term.split("~", 1)[0].split("_").reduce((a, b) => a.length > b.length ? a : b);
+      const list = (await bucket(key))["p" + term] || [];
+      if (version === 1) return [term, list];
+      const pairs = [];
+      for (let i = 0, id = 0; i < list.length; i += 2) pairs.push([id += list[i], list[i + 1]]);
+      return [term, pairs];
+    })));
     // Evaluate each language independently. An English stem elsewhere in
     // the index must not prevent a complete French match.
     let matches;
     for (const plan of plans) {
       if (!plan.length) continue;
-      const minimum = plan.length <= 4 ? plan.length : plan.length - 1;
+      const minimum = plan.length <= 4 ? plan.length : plan.length - Math.floor(plan.length / 4);
       const counts = new Map();
       for (const term of plan) {
         for (const [id] of postings.get(term)) counts.set(id, (counts.get(id) || 0) + 1);
@@ -733,11 +832,33 @@ function compactReader(base, manifest, transport) {
     for (const list of postings.values()) {
       for (const [id, impact] of list) if (matches.has(id)) matches.set(id, matches.get(id) + impact);
     }
+    return [...matches].sort(([a, x], [b, y]) => y - x || a - b);
+  }
+  return async function search(params) {
+    if (typeof params?.q !== "string" || (params.typo !== undefined && params.typo !== false) ||
+        Object.keys(params).some(k => !["q", "page", "size", "filters", "typo"].includes(k))) return;
+    const { page = 1, size = 10 } = params;
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(size) || size < 1 || size > 100) return;
+    // A bounded pool of scored IDs can serve different filters and pages.
+    // Never cache caller-visible documents or filtered responses.
+    let ranked = rankings.get(params.q);
+    if (!ranked) {
+      ranked = await rank(params.q);
+      if (!ranked) return;
+      if (ranked.length <= 4096 && params.q.length <= 512) {
+        if (rankings.size >= 16) rankings.delete(rankings.keys().next().value);
+        rankings.set(params.q, ranked);
+      }
+    }
+    if (params.filters) {
+      ranked = await intersect(ranked, params.filters);
+      // Rust can retry a corrected spelling when filters remove every hit.
+      if (!ranked || (!ranked.length && page === 1 && params.typo !== false)) return;
+    }
     const start = (page - 1) * size;
-    const ranked = [...matches].sort(([a, x], [b, y]) => y - x || a - b);
     const results = await Promise.all(ranked.slice(start, start + size).map(async ([index, score]) =>
       ({ ...structuredClone(await documentAt(index)), score })));
-    return { total: matches.size, page, size, approximate: false, results,
+    return { total: ranked.length, page, size, approximate: false, results,
       stats: { exact: true, totalExact: true, topKProven: true, plannerLane: "browserText" } };
   };
 }
@@ -747,17 +868,22 @@ export async function createSearch(options = {}) {
   const base = absoluteBase(options.baseUrl);
   const open = () => createWasmSearch({ ...options, includeManifest: true });
   if (!globalThis.crypto?.subtle || !globalThis.DecompressionStream || !globalThis.structuredClone ||
-      !/^https?:\/\/.*\/$/.test(base) || Object.keys(options).some(k => k !== "baseUrl")) return open();
+      !/^(?:https?|file):\/\/.*\/$/.test(base) || Object.keys(options).some(k => k !== "baseUrl")) return open();
   const transport = fetchTransport();
   const response = await transport(base + "manifest.min.json", []);
-  if (!response) return createWasmSearch({ ...options, manifestName: "manifest.json", includeManifest: true });
+  if (!response) {
+    transport.close();
+    return createWasmSearch({ ...options, manifestName: "manifest.json", includeManifest: true });
+  }
   const manifest = JSON.parse(decoder.decode(response[0]));
   const sessionOptions = { ...options, manifest, includeManifest: true };
-  if (manifest?.browserText?.version !== 1 || "min_rangefind_version" in manifest ||
-      manifest.shards || manifest.generations || manifest.docs?.pointers?.recordBytes !== 48)
+  if (![1, 2].includes(manifest?.browserText?.version) || "min_rangefind_version" in manifest ||
+      manifest.shards || manifest.generations || manifest.docs?.pointers?.recordBytes !== 48) {
+    transport.close();
     return createWasmSearch(sessionOptions);
+  }
   const read = compactReader(base, structuredClone(manifest), transport);
-  const summary = { total: manifest.total, features: manifest.features, facets: [], kind: "single" };
+  const summary = { total: manifest.total, features: manifest.features, facets: Object.keys(manifest.facets ?? {}), kind: "single" };
   let fallback, closed = false;
   const call = async (method, params) => {
     if (closed) throw Error("Rangefind engine is closed.");

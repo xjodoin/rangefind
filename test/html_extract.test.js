@@ -187,3 +187,13 @@ test("ignores links marked with data-rangefind-ignore", () => {
   </main></body></html>`);
   assert.deepEqual(result.links, ["/kept/"]);
 });
+
+test("image captions and decoded filename words stay inside the search region", () => {
+  const page = extractHtml(`<body><img src="/outside.jpg">
+    <main><img src="https://cdn.example/private/Blue.path.path.caf%C3%A9.png?token=secret#fragment"
+               alt="Blue &amp; green" title="Trail map">
+      <img hidden src="/hidden.svg" alt="Invisible"><img data-rangefind-ignore title="Skip">
+      <div hidden><img alt="Secret"></div><img src="data:image/jpeg;base64,abcdef" alt="Inline">
+      <img src="bad%zz.jpg" alt="Usable"></main></body>`);
+  assert.equal(page.body, "Blue & green Trail map path café Inline Usable");
+});

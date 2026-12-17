@@ -84,19 +84,27 @@ Rust engine.
 With the default English/French analyzer the engine checks whether query
 terms occur together. When the first analysis finds no matching documents,
 it tries the other language before spelling correction. Rebuild an index to
-enable this behavior.
+enable this behavior. For up to 50,000 documents, the default analyzer
+also gives a one-point bonus for exact spelling when multiple forms of
+a folded ASCII word occur in the index. The bonus excludes stopwords,
+preserves folded matches and treats decomposed accents as equivalent.
 
-For plain text indexes with default analysis, the builder also writes
+For text indexes with default analysis, the builder also writes
 checksummed gzip buckets under `browser/`. Publish these files with the
 manifest and serve them as binary data without HTTP content encoding.
 They contain folded vocabulary from indexed fields and a second encoding
 of the scored postings, increasing build size. Set `"browserText": false`
-to omit them. The builder skips this optimization for vectors, filters,
+to omit them. The builder skips this optimization for vectors,
 custom analysis, or more than 50,000 documents, 250,000 terms or 2 million
 postings.
 
 Use the named `createSearch({ baseUrl })` export with a trailing slash over
-HTTPS or localhost. Plain searches with up to six recognized words that
-fold to ASCII can run without loading WebAssembly. Other operations, unknown
-words, and queries that need spelling correction still use the full engine.
-Keep the Wasm file available. Older indexes continue to use Wasm.
+HTTPS or localhost, or use `createNodeSearch({ source })` for local files.
+Queries of up to ten recognized words that fold to ASCII can run without
+loading WebAssembly. Version 2 buckets support text plus numeric min/max,
+boolean and facet filters. Values within a facet are ORed. Different fields
+are ANDed. Only relevant checksummed column ranges are fetched. The engine
+keeps a bounded cache of ranked document IDs and scores across filter and
+page changes. Keep Wasm available for advanced queries, spelling correction
+and unsupported indexes. The reader accepts version 1 buckets too. Rebuild
+and ship both the client and the index together to enable the new features.

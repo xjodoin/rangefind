@@ -2,7 +2,7 @@
 
 [package]
 name = "rangefind-build"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 license = "MIT"
 description = "Standalone JSONL writer for Rangefind static search indexes"
@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 flate2 = "1"
 rangefind = { path = "../rangefind", default-features = false, features = ["engine"] }
 serde = { version = "1", features = ["derive"] }

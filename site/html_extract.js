@@ -151,6 +151,23 @@ function* tokenize(html) {
   }
 }
 
+// Index descriptive text and only the filename of an ordinary image URL.
+// Drop directories, query strings, fragments, extensions and repeated words.
+function imageText({ src = "", alt = "", title = "" }) {
+  const labels = new Set([collapse(alt), collapse(title)].filter(Boolean));
+  try {
+    const url = new URL(src, "https://example.invalid/");
+    if (/^https?:$/.test(url.protocol)) {
+      const name = decodeURIComponent(url.pathname.split("/").pop()).replace(/\.[a-z0-9]+$/i, "");
+      const words = new Set([...labels].join(" ").toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu));
+      for (const word of name.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? []) {
+        if (!words.has(word)) labels.add(word);
+      }
+    }
+  } catch { /* A malformed URL does not invalidate the accessible text. */ }
+  return [...labels].join(" ");
+}
+
 function isIgnored(attrs) {
   return "data-rangefind-ignore" in attrs || "hidden" in attrs;
 }
@@ -225,6 +242,7 @@ export function extractHtml(html) {
       if (name === "meta" && attrs.name && attrs.name.toLowerCase() === "description" && attrs.content) {
         description = collapse(attrs.content);
       }
+      if (name === "img" && !selfExcluded && inBody()) bodyParts.push(imageText(attrs));
       if (name === "a" && attrs.href && !isIgnored(attrs) && inBody()) {
         const href = attrs.href.trim();
         if (href) links.push(href);

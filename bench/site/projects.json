@@ -1,0 +1,436 @@
+{
+  "releaseCandidateFor": "1.6.0",
+  "node": "v24.10.0",
+  "cpu": "Apple M4 Pro",
+  "browser": "159.0.8154.59",
+  "sources": [
+    "https://github.com/oramasearch/orama/tree/b030e1bd1d330327bad1483f2d9c88a9ea0d493c/benchmarks",
+    "https://github.com/Pagefind/pagefind/tree/189c45f2c8544937d685aad71b0a5f3020f34f97/pagefind/integration_tests"
+  ],
+  "gamesSHA256": "86102f88ff570a7cf90024f39316e8be51989603695d4b0769169140d5aee51a",
+  "rows": 1512,
+  "uniqueTitles": 1099,
+  "pagefind": [
+    {
+      "prefix": "background",
+      "q": "cat",
+      "expected": [
+        "cat",
+        "dog"
+      ],
+      "Pagefind": [
+        "cat",
+        "dog"
+      ],
+      "Rangefind": [
+        "cat",
+        "dog"
+      ]
+    },
+    {
+      "prefix": "background",
+      "q": "dog",
+      "expected": [
+        "dog",
+        "cat"
+      ],
+      "Pagefind": [
+        "dog",
+        "cat"
+      ],
+      "Rangefind": [
+        "dog",
+        "cat"
+      ]
+    },
+    {
+      "prefix": "exact-diacritic",
+      "q": "café",
+      "expected": [
+        "accented",
+        "unaccented"
+      ],
+      "Pagefind": [
+        "accented",
+        "unaccented"
+      ],
+      "Rangefind": [
+        "accented",
+        "unaccented"
+      ]
+    },
+    {
+      "prefix": "exact-diacritic",
+      "q": "cafe",
+      "expected": [
+        "unaccented",
+        "accented"
+      ],
+      "Pagefind": [
+        "unaccented",
+        "accented"
+      ],
+      "Rangefind": [
+        "unaccented",
+        "accented"
+      ]
+    },
+    {
+      "prefix": "dotted-meta",
+      "q": "path",
+      "expected": [
+        "handling",
+        "reference",
+        "photo"
+      ],
+      "Pagefind": [
+        "handling",
+        "reference",
+        "photo"
+      ],
+      "Rangefind": [
+        "handling",
+        "reference",
+        "photo"
+      ]
+    },
+    {
+      "prefix": "title-matches",
+      "q": "astronomy",
+      "expected": [
+        "title-match",
+        "body-only"
+      ],
+      "Pagefind": [
+        "title-match",
+        "body-only"
+      ],
+      "Rangefind": [
+        "title-match",
+        "body-only"
+      ]
+    }
+  ],
+  "reversedOrder": [
+    {
+      "prefix": "background",
+      "q": "cat",
+      "expected": [
+        "cat",
+        "dog"
+      ],
+      "Pagefind": [
+        "cat",
+        "dog"
+      ],
+      "Rangefind": [
+        "cat",
+        "dog"
+      ]
+    },
+    {
+      "prefix": "background",
+      "q": "dog",
+      "expected": [
+        "dog",
+        "cat"
+      ],
+      "Pagefind": [
+        "dog",
+        "cat"
+      ],
+      "Rangefind": [
+        "dog",
+        "cat"
+      ]
+    },
+    {
+      "prefix": "exact-diacritic",
+      "q": "café",
+      "expected": [
+        "accented",
+        "unaccented"
+      ],
+      "Pagefind": [
+        "accented",
+        "unaccented"
+      ],
+      "Rangefind": [
+        "accented",
+        "unaccented"
+      ]
+    },
+    {
+      "prefix": "exact-diacritic",
+      "q": "cafe",
+      "expected": [
+        "unaccented",
+        "accented"
+      ],
+      "Pagefind": [
+        "unaccented",
+        "accented"
+      ],
+      "Rangefind": [
+        "unaccented",
+        "accented"
+      ]
+    },
+    {
+      "prefix": "dotted-meta",
+      "q": "path",
+      "expected": [
+        "handling",
+        "reference",
+        "photo"
+      ],
+      "Pagefind": [
+        "handling",
+        "reference",
+        "photo"
+      ],
+      "Rangefind": [
+        "handling",
+        "reference",
+        "photo"
+      ]
+    },
+    {
+      "prefix": "title-matches",
+      "q": "astronomy",
+      "expected": [
+        "title-match",
+        "body-only"
+      ],
+      "Pagefind": [
+        "title-match",
+        "body-only"
+      ],
+      "Rangefind": [
+        "title-match",
+        "body-only"
+      ]
+    }
+  ],
+  "imageControl": {
+    "prefix": "dotted-meta",
+    "q": "path",
+    "Pagefind": [
+      "handling",
+      "reference"
+    ],
+    "Rangefind": [
+      "handling",
+      "reference"
+    ]
+  },
+  "games": [
+    {
+      "search": {
+        "q": "Legend of Zelda",
+        "size": 10
+      },
+      "oramaSearch": {
+        "term": "Legend of Zelda"
+      },
+      "coldBrowserBytes": 75510,
+      "Rangefind": {
+        "medianMs": 0.014,
+        "p95Ms": 0.017417,
+        "titles": [
+          "The Legend of Zelda: Tears of the Kingdom",
+          "The Legend of Zelda",
+          "The Legend of Zelda",
+          "The Legend of Zelda: A Link to the Past",
+          "The Legend of Zelda: A Link to the Past",
+          "Cadence of Hyrule: Crypt of the NecroDancer Featuring the Legend of Zelda",
+          "The Legend of Zelda: Majora's Mask",
+          "The Legend of Zelda: Twilight Princess HD",
+          "The Legend of Zelda: Twilight Princess",
+          "The Legend of Zelda: Breath of the Wild"
+        ],
+        "trialMedianMs": [
+          0.013833,
+          0.014416,
+          0.014291
+        ],
+        "trialP95Ms": [
+          0.016542,
+          0.018542,
+          0.017417
+        ]
+      },
+      "Orama": {
+        "medianMs": 0.431917,
+        "p95Ms": 0.47875,
+        "titles": [
+          "League of Legends",
+          "League of Legends",
+          "The Legend of Zelda: Tears of the Kingdom",
+          "Apex Legends",
+          "The Legend of Zelda: Twilight Princess HD",
+          "The Legend of Zelda: The Wind Waker HD",
+          "The Legend of Zelda: Oracle of Ages",
+          "The Legend of Zelda: Oracle of Seasons",
+          "The Legend of Zelda",
+          "The Legend of Zelda"
+        ],
+        "trialMedianMs": [
+          0.431708,
+          0.4345,
+          0.431167
+        ],
+        "trialP95Ms": [
+          0.460958,
+          0.494875,
+          0.482917
+        ]
+      }
+    },
+    {
+      "search": {
+        "q": "Super Hero",
+        "size": 10,
+        "filters": {
+          "numbers": {
+            "rating": {
+              "min": 4
+            }
+          }
+        }
+      },
+      "oramaSearch": {
+        "term": "Super Hero",
+        "where": {
+          "rating": {
+            "gte": 4
+          }
+        }
+      },
+      "coldBrowserBytes": 75845,
+      "Rangefind": {
+        "medianMs": 0.007417,
+        "p95Ms": 0.008959,
+        "titles": [
+          "Marvel's Spider-Man",
+          "Marvel's Spider-Man",
+          "Marvel's Spider-Man",
+          "Kid Icarus: Uprising"
+        ],
+        "trialMedianMs": [
+          0.007375,
+          0.007458,
+          0.007417
+        ],
+        "trialP95Ms": [
+          0.009083,
+          0.008916,
+          0.008917
+        ]
+      },
+      "Orama": {
+        "medianMs": 0.04375,
+        "p95Ms": 0.051458,
+        "titles": [
+          "Chaos;Head Noah",
+          "Chaos;Head Noah",
+          "No More Heroes",
+          "No More Heroes",
+          "Super Metroid",
+          "Super Mario Galaxy",
+          "Super Mario Galaxy",
+          "Super Mario Galaxy",
+          "Celeste",
+          "Celeste"
+        ],
+        "trialMedianMs": [
+          0.043709,
+          0.043375,
+          0.044042
+        ],
+        "trialP95Ms": [
+          0.051792,
+          0.051458,
+          0.051209
+        ]
+      }
+    },
+    {
+      "search": {
+        "q": "classic run gun, action game focused on boss battles",
+        "size": 10,
+        "filters": {
+          "numbers": {
+            "rating": {
+              "min": 4
+            }
+          },
+          "facets": {
+            "genres": [
+              "Shooter"
+            ]
+          }
+        }
+      },
+      "oramaSearch": {
+        "term": "classic run gun, action game focused on boss battles",
+        "where": {
+          "rating": {
+            "gte": 4
+          },
+          "genres": {
+            "containsAll": [
+              "Shooter"
+            ]
+          }
+        }
+      },
+      "coldBrowserBytes": 121418,
+      "Rangefind": {
+        "medianMs": 0.006792,
+        "p95Ms": 0.00825,
+        "titles": [
+          "Cuphead",
+          "Cuphead",
+          "Cuphead"
+        ],
+        "trialMedianMs": [
+          0.006625,
+          0.006916,
+          0.006792
+        ],
+        "trialP95Ms": [
+          0.008125,
+          0.008334,
+          0.008125
+        ]
+      },
+      "Orama": {
+        "medianMs": 0.19075,
+        "p95Ms": 0.202375,
+        "titles": [
+          "Cuphead",
+          "Cuphead",
+          "Cuphead",
+          "Sin and Punishment",
+          "Portal 2",
+          "Portal 2",
+          "Portal 2",
+          "NieR",
+          "Dusk",
+          "Control: Ultimate Edition"
+        ],
+        "trialMedianMs": [
+          0.189958,
+          0.19025,
+          0.19225
+        ],
+        "trialP95Ms": [
+          0.203042,
+          0.20175,
+          0.201667
+        ]
+      }
+    }
+  ]
+}

@@ -883,7 +883,19 @@ impl IndexEngine {
     }
 
     async fn resolve_query_plan_uncached(&self, q: &str) -> Result<Rc<crate::analysis::QueryPlan>> {
-        let plan = self.analyzer.query_plan(q);
+        let mut plan = self.analyzer.query_plan(q);
+        if self.manifest_at(&["search", "exactSpelling"]) == true {
+            let surface = crate::util::fold::fold_multi(q, false);
+            for token in crate::analysis::word_matches(&surface).into_iter().take(30) {
+                let word = self.analyzer.fold(token.word);
+                if word.is_ascii() && (2..=64).contains(&word.len()) {
+                    let key = format!("{word}~{}", token.word);
+                    if !plan.terms.contains(&key) {
+                        plan.terms.push(key);
+                    }
+                }
+            }
+        }
         if plan.alt_plans.is_empty() || plan.base_terms.is_empty() {
             return Ok(Rc::new(plan));
         }

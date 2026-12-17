@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.0 — 2026-12-16
+
+- Compact browser and Node searches now support numeric, boolean and facet filters. They skip irrelevant ranges and reuse ranked IDs when a reader changes filters or pages.
+- The default bilingual builder rewards exact accent spelling while preserving folded matches on eligible indexes. The documentation site also indexes image filenames, alt text and titles.
+- Rebuild with the [1.6.0 builder](https://github.com/xjodoin/rangefind/tree/v1.6.0/rust/builder) and deploy the complete index with the matching client. The new reader also supports version 1 compact indexes.
+- [Compare results for French Wikipedia, Pagefind ranking tests and Orama games](https://rangefind.dev/docs/benchmarks/) or [try the demo](https://rangefind.dev/basic/). All 51 Wikipedia targets ranked first with a median cold time of 9.6 ms and 88,504 bytes transferred in the local Chrome run.
+
 ## 1.5.0 — 2026-12-16
 
 - The browser can search eligible static text indexes before loading the full WebAssembly engine. Rebuild with the 1.5.0 JSONL builder and deploy the complete directory, including the new browser files. Use the named `createSearch` export with a directory URL ending in a slash.

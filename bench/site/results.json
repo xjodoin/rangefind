@@ -1,5 +1,5 @@
 {
-  "measuredAt": "2026-12-16T19:36:13.013Z",
+  "measuredAt": "2026-12-17T00:42:35.896Z",
   "documents": 10000,
   "corpusSHA256": "ab922958c889d06db1a1e6006ab7b49aef2e3ccdace5ec23725d561e6bfcef06",
   "versions": {
@@ -13,10 +13,10 @@
     "Rangefind": {
       "top1": 51,
       "top5": 51,
-      "coldMs": 11.6,
-      "p95Ms": 17.1,
-      "warmMs": 0.1,
-      "bytes": 120108,
+      "coldMs": 9.6,
+      "p95Ms": 12.6,
+      "warmMs": 0,
+      "bytes": 88504,
       "results": [
         {
           "q": "Premier concile œcuménique du Vatican",
@@ -24,9 +24,9 @@
           "hits": [
             "709"
           ],
-          "coldMs": 18.7,
-          "warmMs": 0.4,
-          "bytes": 247029
+          "coldMs": 12.2,
+          "warmMs": 0,
+          "bytes": 108874
         },
         {
           "q": "Saint Zacharie  Var",
@@ -34,9 +34,9 @@
           "hits": [
             "17203"
           ],
-          "coldMs": 14.7,
-          "warmMs": 0.4,
-          "bytes": 149169
+          "coldMs": 8.9,
+          "warmMs": 0,
+          "bytes": 86115
         },
         {
           "q": "Architecture  informatique",
@@ -47,9 +47,9 @@
             "764",
             "1980"
           ],
-          "coldMs": 11.5,
-          "warmMs": 0.1,
-          "bytes": 113459
+          "coldMs": 10.5,
+          "warmMs": 0.2,
+          "bytes": 90212
         },
         {
           "q": "Patinage à roulettes",
@@ -57,9 +57,9 @@
           "hits": [
             "2619"
           ],
-          "coldMs": 10.9,
-          "warmMs": 0.1,
-          "bytes": 119620
+          "coldMs": 9,
+          "warmMs": 0,
+          "bytes": 98962
         },
         {
           "q": "Langues par zone géographique",
@@ -67,9 +67,9 @@
           "hits": [
             "1852"
           ],
-          "coldMs": 15.6,
-          "warmMs": 0.2,
-          "bytes": 190311
+          "coldMs": 10.7,
+          "warmMs": 0.1,
+          "bytes": 104515
         },
         {
           "q": "Guillaume le Conquérant",
@@ -81,9 +81,9 @@
             "3645",
             "16118"
           ],
-          "coldMs": 13.5,
-          "warmMs": 0.1,
-          "bytes": 140825
+          "coldMs": 11.9,
+          "warmMs": 0,
+          "bytes": 94263
         },
         {
           "q": "Clément V",
@@ -93,9 +93,9 @@
             "5084",
             "9051"
           ],
-          "coldMs": 11,
-          "warmMs": 0,
-          "bytes": 84519
+          "coldMs": 9.1,
+          "warmMs": 0.1,
+          "bytes": 80295
         },
         {
           "q": "Le Mesnil Germain",
@@ -103,9 +103,9 @@
           "hits": [
             "16115"
           ],
-          "coldMs": 11,
-          "warmMs": 0.2,
-          "bytes": 115400
+          "coldMs": 8.7,
+          "warmMs": 0,
+          "bytes": 85046
         },
         {
           "q": "Chiffre de Vigenère",
@@ -113,9 +113,9 @@
           "hits": [
             "1890"
           ],
-          "coldMs": 11.6,
+          "coldMs": 9.6,
           "warmMs": 0.1,
-          "bytes": 128637
+          "bytes": 99708
         },
         {
           "q": "Télé poubelle",
@@ -123,9 +123,9 @@
           "hits": [
             "5167"
           ],
-          "coldMs": 12,
-          "warmMs": 0.2,
-          "bytes": 128057
+          "coldMs": 9.3,
+          "warmMs": 0.1,
+          "bytes": 85610
         },
         {
           "q": "Prince Buster",
@@ -133,9 +133,9 @@
           "hits": [
             "2524"
           ],
-          "coldMs": 14.7,
-          "warmMs": 0.1,
-          "bytes": 115070
+          "coldMs": 8.9,
+          "warmMs": 0,
+          "bytes": 87814
         },
         {
           "q": "Radio France",
@@ -146,9 +146,9 @@
             "6814",
             "2424"
           ],
-          "coldMs": 12.4,
-          "warmMs": 0.7,
-          "bytes": 105521
+          "coldMs": 10.3,
+          "warmMs": 0.1,
+          "bytes": 84177
         },
         {
           "q": "Courson  Calvados",
@@ -157,9 +157,9 @@
             "13611",
             "16230"
           ],
-          "coldMs": 11.1,
-          "warmMs": 0.2,
-          "bytes": 92734
+          "coldMs": 9,
+          "warmMs": 0,
+          "bytes": 82966
         },
         {
           "q": "Fernand Verhaegen",
@@ -167,9 +167,9 @@
           "hits": [
             "6738"
           ],
-          "coldMs": 9.7,
-          "warmMs": 0.1,
-          "bytes": 81993
+          "coldMs": 8.2,
+          "warmMs": 0,
+          "bytes": 74502
         },
         {
           "q": "American National Standards Institute",
@@ -177,9 +177,9 @@
           "hits": [
             "188"
           ],
-          "coldMs": 13.9,
-          "warmMs": 0.3,
-          "bytes": 156996
+          "coldMs": 9.4,
+          "warmMs": 0,
+          "bytes": 93571
         },
         {
           "q": "Georges Colombier",
@@ -187,9 +187,9 @@
           "hits": [
             "9310"
           ],
-          "coldMs": 11,
+          "coldMs": 9.5,
           "warmMs": 0.1,
-          "bytes": 120536
+          "bytes": 86781
         },
         {
           "q": "Aleksandr Khalifman",
@@ -197,9 +197,9 @@
           "hits": [
             "7783"
           ],
-          "coldMs": 9.1,
-          "warmMs": 0,
-          "bytes": 83870
+          "coldMs": 7.9,
+          "warmMs": 0.1,
+          "bytes": 77061
         },
         {
           "q": "Picardie  ancienne région administrative",
@@ -207,9 +207,9 @@
           "hits": [
             "2316"
           ],
-          "coldMs": 15.5,
-          "warmMs": 1,
-          "bytes": 213795
+          "coldMs": 11.3,
+          "warmMs": 0,
+          "bytes": 106173
         },
         {
           "q": "Coulombs  Calvados",
@@ -217,9 +217,9 @@
           "hits": [
             "13605"
           ],
-          "coldMs": 10.3,
-          "warmMs": 0.2,
-          "bytes": 95316
+          "coldMs": 9,
+          "warmMs": 0,
+          "bytes": 87910
         },
         {
           "q": "Carte à puce",
@@ -227,9 +227,9 @@
           "hits": [
             "726"
           ],
-          "coldMs": 10.5,
+          "coldMs": 9.5,
           "warmMs": 0.1,
-          "bytes": 117584
+          "bytes": 93562
         },
         {
           "q": "Table divisée des isotopes",
@@ -238,9 +238,9 @@
             "17990",
             "17984"
           ],
-          "coldMs": 14.9,
-          "warmMs": 0.2,
-          "bytes": 184666
+          "coldMs": 10.1,
+          "warmMs": 0.1,
+          "bytes": 108205
         },
         {
           "q": "Andromède  constellation",
@@ -250,9 +250,9 @@
             "6032",
             "6393"
           ],
-          "coldMs": 12.6,
-          "warmMs": 0.1,
-          "bytes": 103094
+          "coldMs": 10.5,
+          "warmMs": 0,
+          "bytes": 88504
         },
         {
           "q": "Cristal qui songe",
@@ -261,9 +261,9 @@
             "11196",
             "12191"
           ],
-          "coldMs": 11.6,
-          "warmMs": 0.1,
-          "bytes": 127824
+          "coldMs": 9.9,
+          "warmMs": 0,
+          "bytes": 88599
         },
         {
           "q": "Liste des communes de la Meuse",
@@ -271,9 +271,9 @@
           "hits": [
             "7869"
           ],
-          "coldMs": 17.3,
-          "warmMs": 0.6,
-          "bytes": 235748
+          "coldMs": 12.9,
+          "warmMs": 0,
+          "bytes": 131352
         },
         {
           "q": "Histoire du Mexique",
@@ -285,9 +285,9 @@
             "15259",
             "8025"
           ],
-          "coldMs": 15.1,
-          "warmMs": 0.2,
-          "bytes": 139425
+          "coldMs": 11.5,
+          "warmMs": 0.1,
+          "bytes": 95384
         },
         {
           "q": "Linus Torvalds",
@@ -296,9 +296,9 @@
             "1718",
             "8253"
           ],
-          "coldMs": 11.3,
-          "warmMs": 0.1,
-          "bytes": 106270
+          "coldMs": 10.8,
+          "warmMs": 0,
+          "bytes": 85763
         },
         {
           "q": "Auferstanden aus Ruinen",
@@ -306,9 +306,9 @@
           "hits": [
             "14792"
           ],
-          "coldMs": 10.8,
-          "warmMs": 0.2,
-          "bytes": 109404
+          "coldMs": 8.3,
+          "warmMs": 0,
+          "bytes": 81789
         },
         {
           "q": "Sun Microsystems",
@@ -320,9 +320,9 @@
             "6469",
             "6406"
           ],
-          "coldMs": 10.9,
-          "warmMs": 0.2,
-          "bytes": 92895
+          "coldMs": 10.3,
+          "warmMs": 0,
+          "bytes": 82081
         },
         {
           "q": "Eça de Queiroz",
@@ -330,9 +330,9 @@
           "hits": [
             "7001"
           ],
-          "coldMs": 11.3,
-          "warmMs": 0.2,
-          "bytes": 121124
+          "coldMs": 10.3,
+          "warmMs": 0,
+          "bytes": 92535
         },
         {
           "q": "Kimi ga yo",
@@ -340,9 +340,9 @@
           "hits": [
             "13988"
           ],
-          "coldMs": 10.3,
-          "warmMs": 0.1,
-          "bytes": 109007
+          "coldMs": 8,
+          "warmMs": 0,
+          "bytes": 80819
         },
         {
           "q": "Années 490",
@@ -354,9 +354,9 @@
             "3796",
             "3828"
           ],
-          "coldMs": 14.3,
-          "warmMs": 1,
-          "bytes": 128968
+          "coldMs": 12.6,
+          "warmMs": 0.1,
+          "bytes": 91493
         },
         {
           "q": "Masse atomique",
@@ -368,9 +368,9 @@
             "12380",
             "6147"
           ],
-          "coldMs": 12.4,
-          "warmMs": 0.2,
-          "bytes": 117438
+          "coldMs": 10.5,
+          "warmMs": 0,
+          "bytes": 86581
         },
         {
           "q": "Ruslan Ponomariov",
@@ -378,9 +378,9 @@
           "hits": [
             "7785"
           ],
-          "coldMs": 9.5,
+          "coldMs": 7.6,
           "warmMs": 0,
-          "bytes": 83809
+          "bytes": 75422
         },
         {
           "q": "René Barjavel",
@@ -390,9 +390,9 @@
             "11311",
             "11908"
           ],
-          "coldMs": 11,
-          "warmMs": 0.1,
-          "bytes": 95821
+          "coldMs": 9,
+          "warmMs": 0,
+          "bytes": 83826
         },
         {
           "q": "Mont McKinley",
@@ -401,9 +401,9 @@
             "12560",
             "3419"
           ],
-          "coldMs": 9.4,
-          "warmMs": 0.1,
-          "bytes": 82121
+          "coldMs": 8.1,
+          "warmMs": 0,
+          "bytes": 75656
         },
         {
           "q": "Ah  My Goddess",
@@ -411,9 +411,9 @@
           "hits": [
             "10395"
           ],
-          "coldMs": 11.4,
-          "warmMs": 0.1,
-          "bytes": 139917
+          "coldMs": 8.4,
+          "warmMs": 0,
+          "bytes": 83486
         },
         {
           "q": "16 septembre",
@@ -425,9 +425,9 @@
             "9571",
             "9561"
           ],
-          "coldMs": 12.3,
-          "warmMs": 0.7,
-          "bytes": 108075
+          "coldMs": 10.6,
+          "warmMs": 0,
+          "bytes": 87961
         },
         {
           "q": "42  nombre",
@@ -437,9 +437,9 @@
             "11135",
             "2549"
           ],
-          "coldMs": 10.6,
-          "warmMs": 0.2,
-          "bytes": 110946
+          "coldMs": 9.9,
+          "warmMs": 0,
+          "bytes": 81445
         },
         {
           "q": "Canton de Soleure",
@@ -447,9 +447,9 @@
           "hits": [
             "12263"
           ],
-          "coldMs": 11.6,
-          "warmMs": 0.2,
-          "bytes": 131395
+          "coldMs": 9.5,
+          "warmMs": 0.1,
+          "bytes": 93371
         },
         {
           "q": "Démographie du Mexique",
@@ -457,9 +457,9 @@
           "hits": [
             "6299"
           ],
-          "coldMs": 11.6,
-          "warmMs": 0.1,
-          "bytes": 144344
+          "coldMs": 9.7,
+          "warmMs": 0,
+          "bytes": 94402
         },
         {
           "q": "Valérian et Laureline",
@@ -469,9 +469,9 @@
             "11129",
             "11131"
           ],
-          "coldMs": 11.9,
+          "coldMs": 9.7,
           "warmMs": 0.1,
-          "bytes": 121088
+          "bytes": 89025
         },
         {
           "q": "Intégrale elliptique",
@@ -480,9 +480,9 @@
             "12553",
             "15823"
           ],
-          "coldMs": 10.5,
+          "coldMs": 9.1,
           "warmMs": 0.1,
-          "bytes": 111928
+          "bytes": 83629
         },
         {
           "q": "Liste d émulateurs d ordinateur",
@@ -491,9 +491,9 @@
             "4054",
             "4055"
           ],
-          "coldMs": 14.7,
+          "coldMs": 10.2,
           "warmMs": 0.1,
-          "bytes": 170919
+          "bytes": 104448
         },
         {
           "q": "Liste des communes de l Eure",
@@ -502,9 +502,9 @@
             "7999",
             "8004"
           ],
-          "coldMs": 16.8,
-          "warmMs": 0.9,
-          "bytes": 224366
+          "coldMs": 13,
+          "warmMs": 0,
+          "bytes": 133819
         },
         {
           "q": "Puy de Dôme",
@@ -516,9 +516,9 @@
             "10147",
             "10373"
           ],
-          "coldMs": 11.8,
-          "warmMs": 0.1,
-          "bytes": 125489
+          "coldMs": 10.4,
+          "warmMs": 0,
+          "bytes": 91445
         },
         {
           "q": "Art nouveau",
@@ -530,9 +530,9 @@
             "5925",
             "13753"
           ],
-          "coldMs": 10.8,
-          "warmMs": 0.2,
-          "bytes": 81335
+          "coldMs": 9.6,
+          "warmMs": 0,
+          "bytes": 77574
         },
         {
           "q": "Yamauchi Fusajirō",
@@ -541,9 +541,9 @@
             "1107",
             "1376"
           ],
-          "coldMs": 9.9,
-          "warmMs": 0.1,
-          "bytes": 80713
+          "coldMs": 7.7,
+          "warmMs": 0,
+          "bytes": 76240
         },
         {
           "q": "La Chapelle Yvon",
@@ -551,9 +551,9 @@
           "hits": [
             "16070"
           ],
-          "coldMs": 11,
-          "warmMs": 0.1,
-          "bytes": 120108
+          "coldMs": 8.6,
+          "warmMs": 0,
+          "bytes": 88743
         },
         {
           "q": "Évaluation économique de la biodiversité",
@@ -561,9 +561,9 @@
           "hits": [
             "6660"
           ],
-          "coldMs": 17.1,
-          "warmMs": 0.1,
-          "bytes": 196736
+          "coldMs": 10.1,
+          "warmMs": 0,
+          "bytes": 110619
         },
         {
           "q": "Années 820",
@@ -574,9 +574,9 @@
             "4246",
             "12529"
           ],
-          "coldMs": 14,
-          "warmMs": 1.1,
-          "bytes": 126978
+          "coldMs": 11.5,
+          "warmMs": 0,
+          "bytes": 91020
         },
         {
           "q": "Réarrangement de Beckmann",
@@ -584,18 +584,18 @@
           "hits": [
             "6596"
           ],
-          "coldMs": 11.8,
-          "warmMs": 0.2,
-          "bytes": 136386
+          "coldMs": 8.8,
+          "warmMs": 0,
+          "bytes": 99694
         }
       ]
     },
     "Pagefind": {
       "top1": 49,
       "top5": 50,
-      "coldMs": 83,
-      "p95Ms": 89.4,
-      "warmMs": 0.8,
+      "coldMs": 85.4,
+      "p95Ms": 94.6,
+      "warmMs": 0.7,
       "bytes": 297282,
       "results": [
         {
@@ -604,8 +604,8 @@
           "hits": [
             "709"
           ],
-          "coldMs": 87,
-          "warmMs": 1.1,
+          "coldMs": 87.5,
+          "warmMs": 1,
           "bytes": 343015
         },
         {
@@ -614,7 +614,7 @@
           "hits": [
             "17203"
           ],
-          "coldMs": 82.8,
+          "coldMs": 78.5,
           "warmMs": 0.7,
           "bytes": 302138
         },
@@ -627,7 +627,7 @@
             "4605",
             "1980"
           ],
-          "coldMs": 79.2,
+          "coldMs": 82,
           "warmMs": 0.5,
           "bytes": 267476
         },
@@ -637,7 +637,7 @@
           "hits": [
             "2619"
           ],
-          "coldMs": 80.3,
+          "coldMs": 84.7,
           "warmMs": 0.6,
           "bytes": 294113
         },
@@ -647,8 +647,8 @@
           "hits": [
             "1852"
           ],
-          "coldMs": 83,
-          "warmMs": 1,
+          "coldMs": 84.7,
+          "warmMs": 0.8,
           "bytes": 296281
         },
         {
@@ -661,8 +661,8 @@
             "3902",
             "3645"
           ],
-          "coldMs": 83.8,
-          "warmMs": 1.1,
+          "coldMs": 88.8,
+          "warmMs": 1,
           "bytes": 330559
         },
         {
@@ -675,8 +675,8 @@
             "12452",
             "3716"
           ],
-          "coldMs": 79.6,
-          "warmMs": 1.7,
+          "coldMs": 86,
+          "warmMs": 1.6,
           "bytes": 271641
         },
         {
@@ -685,8 +685,8 @@
           "hits": [
             "16115"
           ],
-          "coldMs": 82,
-          "warmMs": 0.7,
+          "coldMs": 86.4,
+          "warmMs": 0.8,
           "bytes": 316899
         },
         {
@@ -695,8 +695,8 @@
           "hits": [
             "1890"
           ],
-          "coldMs": 83.8,
-          "warmMs": 0.8,
+          "coldMs": 88.8,
+          "warmMs": 0.7,
           "bytes": 346970
         },
         {
@@ -705,8 +705,8 @@
           "hits": [
             "5167"
           ],
-          "coldMs": 79,
-          "warmMs": 0.5,
+          "coldMs": 84.6,
+          "warmMs": 0.6,
           "bytes": 267246
         },
         {
@@ -715,8 +715,8 @@
           "hits": [
             "2524"
           ],
-          "coldMs": 75.6,
-          "warmMs": 0.6,
+          "coldMs": 82.7,
+          "warmMs": 0.5,
           "bytes": 266551
         },
         {
@@ -729,8 +729,8 @@
             "12071",
             "9346"
           ],
-          "coldMs": 85.3,
-          "warmMs": 1.2,
+          "coldMs": 88.1,
+          "warmMs": 1,
           "bytes": 304751
         },
         {
@@ -740,7 +740,7 @@
             "13611",
             "16230"
           ],
-          "coldMs": 80.1,
+          "coldMs": 84.6,
           "warmMs": 0.6,
           "bytes": 264506
         },
@@ -750,8 +750,8 @@
           "hits": [
             "6738"
           ],
-          "coldMs": 79.9,
-          "warmMs": 0.5,
+          "coldMs": 84,
+          "warmMs": 0.3,
           "bytes": 265776
         },
         {
@@ -760,8 +760,8 @@
           "hits": [
             "188"
           ],
-          "coldMs": 83.9,
-          "warmMs": 0.9,
+          "coldMs": 82.7,
+          "warmMs": 0.8,
           "bytes": 325652
         },
         {
@@ -770,8 +770,8 @@
           "hits": [
             "9310"
           ],
-          "coldMs": 80.1,
-          "warmMs": 0.4,
+          "coldMs": 83.7,
+          "warmMs": 0.5,
           "bytes": 259649
         },
         {
@@ -780,8 +780,8 @@
           "hits": [
             "7783"
           ],
-          "coldMs": 76,
-          "warmMs": 0.5,
+          "coldMs": 78.6,
+          "warmMs": 0.4,
           "bytes": 268937
         },
         {
@@ -790,8 +790,8 @@
           "hits": [
             "2316"
           ],
-          "coldMs": 83.5,
-          "warmMs": 0.9,
+          "coldMs": 88.4,
+          "warmMs": 0.8,
           "bytes": 324904
         },
         {
@@ -800,8 +800,8 @@
           "hits": [
             "13605"
           ],
-          "coldMs": 77.8,
-          "warmMs": 0.6,
+          "coldMs": 84,
+          "warmMs": 0.4,
           "bytes": 264106
         },
         {
@@ -810,8 +810,8 @@
           "hits": [
             "726"
           ],
-          "coldMs": 83.5,
-          "warmMs": 0.8,
+          "coldMs": 87.1,
+          "warmMs": 0.7,
           "bytes": 297282
         },
         {
@@ -821,8 +821,8 @@
             "17990",
             "17984"
           ],
-          "coldMs": 87.7,
-          "warmMs": 1.4,
+          "coldMs": 93.1,
+          "warmMs": 1.6,
           "bytes": 398630
         },
         {
@@ -833,8 +833,8 @@
             "6032",
             "6393"
           ],
-          "coldMs": 80.4,
-          "warmMs": 0.7,
+          "coldMs": 83.5,
+          "warmMs": 0.6,
           "bytes": 267814
         },
         {
@@ -844,8 +844,8 @@
             "11196",
             "12191"
           ],
-          "coldMs": 80.8,
-          "warmMs": 0.7,
+          "coldMs": 86.3,
+          "warmMs": 0.6,
           "bytes": 295398
         },
         {
@@ -854,8 +854,8 @@
           "hits": [
             "7869"
           ],
-          "coldMs": 89.4,
-          "warmMs": 2.8,
+          "coldMs": 94.6,
+          "warmMs": 2.4,
           "bytes": 423495
         },
         {
@@ -868,7 +868,7 @@
             "8025",
             "16581"
           ],
-          "coldMs": 84.6,
+          "coldMs": 82.7,
           "warmMs": 1,
           "bytes": 313490
         },
@@ -879,8 +879,8 @@
             "1718",
             "8253"
           ],
-          "coldMs": 79.7,
-          "warmMs": 0.5,
+          "coldMs": 81.4,
+          "warmMs": 0.4,
           "bytes": 271477
         },
         {
@@ -889,8 +889,8 @@
           "hits": [
             "14792"
           ],
-          "coldMs": 79,
-          "warmMs": 0.7,
+          "coldMs": 74.3,
+          "warmMs": 0.5,
           "bytes": 263945
         },
         {
@@ -903,8 +903,8 @@
             "18089",
             "6406"
           ],
-          "coldMs": 80.8,
-          "warmMs": 0.7,
+          "coldMs": 78.9,
+          "warmMs": 0.4,
           "bytes": 268585
         },
         {
@@ -913,8 +913,8 @@
           "hits": [
             "7001"
           ],
-          "coldMs": 88.4,
-          "warmMs": 0.8,
+          "coldMs": 91.5,
+          "warmMs": 0.7,
           "bytes": 337332
         },
         {
@@ -923,8 +923,8 @@
           "hits": [
             "13988"
           ],
-          "coldMs": 84.5,
-          "warmMs": 1.3,
+          "coldMs": 83.2,
+          "warmMs": 1.4,
           "bytes": 318430
         },
         {
@@ -937,7 +937,7 @@
             "3796",
             "3828"
           ],
-          "coldMs": 84.7,
+          "coldMs": 87.5,
           "warmMs": 1.2,
           "bytes": 299996
         },
@@ -951,8 +951,8 @@
             "14155",
             "12380"
           ],
-          "coldMs": 82.6,
-          "warmMs": 1,
+          "coldMs": 85.4,
+          "warmMs": 0.9,
           "bytes": 280057
         },
         {
@@ -961,7 +961,7 @@
           "hits": [
             "7785"
           ],
-          "coldMs": 77.7,
+          "coldMs": 80.3,
           "warmMs": 0.4,
           "bytes": 261085
         },
@@ -973,8 +973,8 @@
             "11311",
             "11908"
           ],
-          "coldMs": 83.2,
-          "warmMs": 0.8,
+          "coldMs": 85.9,
+          "warmMs": 0.7,
           "bytes": 270513
         },
         {
@@ -984,7 +984,7 @@
             "12560",
             "3419"
           ],
-          "coldMs": 89.4,
+          "coldMs": 85.4,
           "warmMs": 0.9,
           "bytes": 271145
         },
@@ -994,7 +994,7 @@
           "hits": [
             "10395"
           ],
-          "coldMs": 82.5,
+          "coldMs": 81.8,
           "warmMs": 0.7,
           "bytes": 299900
         },
@@ -1008,7 +1008,7 @@
             "9027",
             "3657"
           ],
-          "coldMs": 83.4,
+          "coldMs": 86.3,
           "warmMs": 1.1,
           "bytes": 272039
         },
@@ -1022,8 +1022,8 @@
             "14228",
             "4881"
           ],
-          "coldMs": 81.6,
-          "warmMs": 0.9,
+          "coldMs": 84.9,
+          "warmMs": 0.8,
           "bytes": 266661
         },
         {
@@ -1032,8 +1032,8 @@
           "hits": [
             "12263"
           ],
-          "coldMs": 84.4,
-          "warmMs": 0.8,
+          "coldMs": 89.5,
+          "warmMs": 0.7,
           "bytes": 339397
         },
         {
@@ -1042,8 +1042,8 @@
           "hits": [
             "6299"
           ],
-          "coldMs": 84.9,
-          "warmMs": 0.7,
+          "coldMs": 87.7,
+          "warmMs": 0.6,
           "bytes": 307374
         },
         {
@@ -1054,8 +1054,8 @@
             "11131",
             "11129"
           ],
-          "coldMs": 84.5,
-          "warmMs": 0.8,
+          "coldMs": 87.7,
+          "warmMs": 0.7,
           "bytes": 321748
         },
         {
@@ -1065,16 +1065,16 @@
             "12553",
             "15823"
           ],
-          "coldMs": 80.1,
-          "warmMs": 0.5,
+          "coldMs": 82.9,
+          "warmMs": 0.4,
           "bytes": 270491
         },
         {
           "q": "Liste d émulateurs d ordinateur",
           "id": "4054",
           "hits": [],
-          "coldMs": 88.7,
-          "warmMs": 2.1,
+          "coldMs": 90.4,
+          "warmMs": 2.2,
           "bytes": 330727
         },
         {
@@ -1087,8 +1087,8 @@
             "5462",
             "1123"
           ],
-          "coldMs": 95.8,
-          "warmMs": 4.9,
+          "coldMs": 96.4,
+          "warmMs": 3.7,
           "bytes": 419939
         },
         {
@@ -1101,8 +1101,8 @@
             "10147",
             "10373"
           ],
-          "coldMs": 87.6,
-          "warmMs": 1.1,
+          "coldMs": 90.5,
+          "warmMs": 1,
           "bytes": 346929
         },
         {
@@ -1115,8 +1115,8 @@
             "5925",
             "13753"
           ],
-          "coldMs": 82.2,
-          "warmMs": 0.6,
+          "coldMs": 85.4,
+          "warmMs": 0.8,
           "bytes": 273380
         },
         {
@@ -1126,7 +1126,7 @@
             "1107",
             "1376"
           ],
-          "coldMs": 80.5,
+          "coldMs": 79.2,
           "warmMs": 0.5,
           "bytes": 277543
         },
@@ -1136,8 +1136,8 @@
           "hits": [
             "16070"
           ],
-          "coldMs": 82.7,
-          "warmMs": 0.9,
+          "coldMs": 87.4,
+          "warmMs": 0.8,
           "bytes": 319016
         },
         {
@@ -1146,7 +1146,7 @@
           "hits": [
             "6660"
           ],
-          "coldMs": 88.5,
+          "coldMs": 95.2,
           "warmMs": 1,
           "bytes": 415103
         },
@@ -1160,8 +1160,8 @@
             "12529",
             "16403"
           ],
-          "coldMs": 83.3,
-          "warmMs": 1.1,
+          "coldMs": 87.3,
+          "warmMs": 0.9,
           "bytes": 300011
         },
         {
@@ -1170,8 +1170,8 @@
           "hits": [
             "6596"
           ],
-          "coldMs": 87.9,
-          "warmMs": 0.8,
+          "coldMs": 88.6,
+          "warmMs": 0.7,
           "bytes": 351191
         }
       ]
@@ -1179,9 +1179,9 @@
     "Orama": {
       "top1": 19,
       "top5": 28,
-      "coldMs": 335.1,
-      "p95Ms": 360.4,
-      "warmMs": 1.1,
+      "coldMs": 307.1,
+      "p95Ms": 331.2,
+      "warmMs": 1,
       "bytes": 38225654,
       "results": [
         {
@@ -1194,8 +1194,8 @@
             "8422",
             "13646"
           ],
-          "coldMs": 342.9,
-          "warmMs": 8.7,
+          "coldMs": 311.4,
+          "warmMs": 6.9,
           "bytes": 38225654
         },
         {
@@ -1208,8 +1208,8 @@
             "6167",
             "16358"
           ],
-          "coldMs": 330.2,
-          "warmMs": 1.4,
+          "coldMs": 303.7,
+          "warmMs": 1.1,
           "bytes": 38225654
         },
         {
@@ -1222,8 +1222,8 @@
             "4711",
             "2303"
           ],
-          "coldMs": 331.8,
-          "warmMs": 0.4,
+          "coldMs": 296.3,
+          "warmMs": 0.3,
           "bytes": 38225654
         },
         {
@@ -1236,8 +1236,8 @@
             "1855",
             "155"
           ],
-          "coldMs": 350.5,
-          "warmMs": 24.4,
+          "coldMs": 327.9,
+          "warmMs": 18.5,
           "bytes": 38225654
         },
         {
@@ -1250,8 +1250,8 @@
             "4659",
             "1205"
           ],
-          "coldMs": 344.8,
-          "warmMs": 6.5,
+          "coldMs": 307.1,
+          "warmMs": 5.8,
           "bytes": 38225654
         },
         {
@@ -1264,8 +1264,8 @@
             "1807",
             "6778"
           ],
-          "coldMs": 344.4,
-          "warmMs": 11.4,
+          "coldMs": 314.4,
+          "warmMs": 10,
           "bytes": 38225654
         },
         {
@@ -1278,8 +1278,8 @@
             "3159",
             "15267"
           ],
-          "coldMs": 333.7,
-          "warmMs": 6.7,
+          "coldMs": 306.5,
+          "warmMs": 5.1,
           "bytes": 38225654
         },
         {
@@ -1292,8 +1292,8 @@
             "1807",
             "6778"
           ],
-          "coldMs": 333.3,
-          "warmMs": 10.6,
+          "coldMs": 313.3,
+          "warmMs": 10,
           "bytes": 38225654
         },
         {
@@ -1306,8 +1306,8 @@
             "15776",
             "1890"
           ],
-          "coldMs": 373.7,
-          "warmMs": 16.6,
+          "coldMs": 314.9,
+          "warmMs": 14.6,
           "bytes": 38225654
         },
         {
@@ -1320,7 +1320,7 @@
             "2990",
             "2624"
           ],
-          "coldMs": 330.6,
+          "coldMs": 301.3,
           "warmMs": 0.2,
           "bytes": 38225654
         },
@@ -1334,8 +1334,8 @@
             "12563",
             "12320"
           ],
-          "coldMs": 329.9,
-          "warmMs": 0.2,
+          "coldMs": 297.8,
+          "warmMs": 0.3,
           "bytes": 38225654
         },
         {
@@ -1348,8 +1348,8 @@
             "2578",
             "2625"
           ],
-          "coldMs": 325,
-          "warmMs": 1.1,
+          "coldMs": 297.6,
+          "warmMs": 1,
           "bytes": 38225654
         },
         {
@@ -1362,8 +1362,8 @@
             "16278",
             "16301"
           ],
-          "coldMs": 320.2,
-          "warmMs": 0.4,
+          "coldMs": 299.8,
+          "warmMs": 0.5,
           "bytes": 38225654
         },
         {
@@ -1376,7 +1376,7 @@
             "10663",
             "9398"
           ],
-          "coldMs": 331.1,
+          "coldMs": 299.9,
           "warmMs": 0.1,
           "bytes": 38225654
         },
@@ -1390,8 +1390,8 @@
             "1992",
             "6772"
           ],
-          "coldMs": 337,
-          "warmMs": 0.6,
+          "coldMs": 296.7,
+          "warmMs": 0.5,
           "bytes": 38225654
         },
         {
@@ -1404,8 +1404,8 @@
             "9519",
             "13316"
           ],
-          "coldMs": 330.3,
-          "warmMs": 0.2,
+          "coldMs": 295.7,
+          "warmMs": 0.1,
           "bytes": 38225654
         },
         {
@@ -1417,7 +1417,7 @@
             "9659",
             "7680"
           ],
-          "coldMs": 338.1,
+          "coldMs": 299.1,
           "warmMs": 0.1,
           "bytes": 38225654
         },
@@ -1431,7 +1431,7 @@
             "392",
             "6444"
           ],
-          "coldMs": 331.9,
+          "coldMs": 303.6,
           "warmMs": 1.9,
           "bytes": 38225654
         },
@@ -1445,8 +1445,8 @@
             "16278",
             "16301"
           ],
-          "coldMs": 332,
-          "warmMs": 0.6,
+          "coldMs": 303.9,
+          "warmMs": 0.7,
           "bytes": 38225654
         },
         {
@@ -1459,8 +1459,8 @@
             "1855",
             "155"
           ],
-          "coldMs": 348.6,
-          "warmMs": 20.1,
+          "coldMs": 331.2,
+          "warmMs": 24.3,
           "bytes": 38225654
         },
         {
@@ -1473,8 +1473,8 @@
             "17984",
             "9610"
           ],
-          "coldMs": 335.1,
-          "warmMs": 5.9,
+          "coldMs": 313.7,
+          "warmMs": 5.6,
           "bytes": 38225654
         },
         {
@@ -1487,7 +1487,7 @@
             "5761",
             "5869"
           ],
-          "coldMs": 324.5,
+          "coldMs": 301.1,
           "warmMs": 0.1,
           "bytes": 38225654
         },
@@ -1501,8 +1501,8 @@
             "14534",
             "12975"
           ],
-          "coldMs": 331.6,
-          "warmMs": 2.7,
+          "coldMs": 311.2,
+          "warmMs": 3.8,
           "bytes": 38225654
         },
         {
@@ -1515,8 +1515,8 @@
             "1902",
             "8745"
           ],
-          "coldMs": 348.9,
-          "warmMs": 23,
+          "coldMs": 325.9,
+          "warmMs": 21.4,
           "bytes": 38225654
         },
         {
@@ -1529,8 +1529,8 @@
             "993",
             "13646"
           ],
-          "coldMs": 353.1,
-          "warmMs": 7.9,
+          "coldMs": 315.4,
+          "warmMs": 6.7,
           "bytes": 38225654
         },
         {
@@ -1540,8 +1540,8 @@
             "1718",
             "8253"
           ],
-          "coldMs": 333.2,
-          "warmMs": 0.2,
+          "coldMs": 301.7,
+          "warmMs": 0.1,
           "bytes": 38225654
         },
         {
@@ -1554,8 +1554,8 @@
             "12660",
             "6709"
           ],
-          "coldMs": 350.1,
-          "warmMs": 0.6,
+          "coldMs": 306.1,
+          "warmMs": 0.5,
           "bytes": 38225654
         },
         {
@@ -1568,7 +1568,7 @@
             "6469",
             "11325"
           ],
-          "coldMs": 339.2,
+          "coldMs": 302,
           "warmMs": 0.1,
           "bytes": 38225654
         },
@@ -1582,8 +1582,8 @@
             "15776",
             "14231"
           ],
-          "coldMs": 349.2,
-          "warmMs": 18.9,
+          "coldMs": 327.6,
+          "warmMs": 14.6,
           "bytes": 38225654
         },
         {
@@ -1596,8 +1596,8 @@
             "17609",
             "3361"
           ],
-          "coldMs": 321.4,
-          "warmMs": 1.6,
+          "coldMs": 312.3,
+          "warmMs": 1.4,
           "bytes": 38225654
         },
         {
@@ -1610,7 +1610,7 @@
             "9842",
             "7990"
           ],
-          "coldMs": 322.2,
+          "coldMs": 308,
           "warmMs": 0.6,
           "bytes": 38225654
         },
@@ -1624,7 +1624,7 @@
             "6917",
             "15738"
           ],
-          "coldMs": 323,
+          "coldMs": 306,
           "warmMs": 0.3,
           "bytes": 38225654
         },
@@ -1635,8 +1635,8 @@
             "7785",
             "8703"
           ],
-          "coldMs": 332.4,
-          "warmMs": 0.1,
+          "coldMs": 312.7,
+          "warmMs": 0.2,
           "bytes": 38225654
         },
         {
@@ -1649,8 +1649,8 @@
             "11892",
             "2585"
           ],
-          "coldMs": 345.8,
-          "warmMs": 0.3,
+          "coldMs": 310.2,
+          "warmMs": 0.2,
           "bytes": 38225654
         },
         {
@@ -1663,8 +1663,8 @@
             "16203",
             "12560"
           ],
-          "coldMs": 360.4,
-          "warmMs": 0.6,
+          "coldMs": 311.3,
+          "warmMs": 0.7,
           "bytes": 38225654
         },
         {
@@ -1677,8 +1677,8 @@
             "8717",
             "5342"
           ],
-          "coldMs": 346,
-          "warmMs": 0.6,
+          "coldMs": 301.6,
+          "warmMs": 0.3,
           "bytes": 38225654
         },
         {
@@ -1691,8 +1691,8 @@
             "7659",
             "7978"
           ],
-          "coldMs": 328.3,
-          "warmMs": 0.7,
+          "coldMs": 307.1,
+          "warmMs": 0.8,
           "bytes": 38225654
         },
         {
@@ -1705,7 +1705,7 @@
             "17050",
             "14737"
           ],
-          "coldMs": 332.7,
+          "coldMs": 305.6,
           "warmMs": 0.6,
           "bytes": 38225654
         },
@@ -1719,8 +1719,8 @@
             "15776",
             "14231"
           ],
-          "coldMs": 354.1,
-          "warmMs": 18.3,
+          "coldMs": 325.2,
+          "warmMs": 17.9,
           "bytes": 38225654
         },
         {
@@ -1733,8 +1733,8 @@
             "13646",
             "17099"
           ],
-          "coldMs": 345.9,
-          "warmMs": 7.7,
+          "coldMs": 316.4,
+          "warmMs": 7.3,
           "bytes": 38225654
         },
         {
@@ -1747,8 +1747,8 @@
             "8628",
             "17591"
           ],
-          "coldMs": 340.2,
-          "warmMs": 10.1,
+          "coldMs": 312.7,
+          "warmMs": 8.6,
           "bytes": 38225654
         },
         {
@@ -1761,7 +1761,7 @@
             "14329",
             "14560"
           ],
-          "coldMs": 327.1,
+          "coldMs": 303.9,
           "warmMs": 0.1,
           "bytes": 38225654
         },
@@ -1775,8 +1775,8 @@
             "7153",
             "7151"
           ],
-          "coldMs": 355.2,
-          "warmMs": 29.3,
+          "coldMs": 346.8,
+          "warmMs": 24.5,
           "bytes": 38225654
         },
         {
@@ -1789,8 +1789,8 @@
             "1771",
             "5291"
           ],
-          "coldMs": 364.8,
-          "warmMs": 34.6,
+          "coldMs": 339.9,
+          "warmMs": 29.9,
           "bytes": 38225654
         },
         {
@@ -1803,8 +1803,8 @@
             "2320",
             "15776"
           ],
-          "coldMs": 348.6,
-          "warmMs": 16.9,
+          "coldMs": 322.4,
+          "warmMs": 14.6,
           "bytes": 38225654
         },
         {
@@ -1817,8 +1817,8 @@
             "5252",
             "4284"
           ],
-          "coldMs": 322.6,
-          "warmMs": 0.5,
+          "coldMs": 306.9,
+          "warmMs": 0.7,
           "bytes": 38225654
         },
         {
@@ -1829,8 +1829,8 @@
             "1376",
             "2794"
           ],
-          "coldMs": 324,
-          "warmMs": 0.2,
+          "coldMs": 303.2,
+          "warmMs": 0.1,
           "bytes": 38225654
         },
         {
@@ -1843,8 +1843,8 @@
             "12902",
             "16089"
           ],
-          "coldMs": 337.8,
-          "warmMs": 9.9,
+          "coldMs": 320.3,
+          "warmMs": 8.6,
           "bytes": 38225654
         },
         {
@@ -1857,8 +1857,8 @@
             "7943",
             "16843"
           ],
-          "coldMs": 352.2,
-          "warmMs": 21.7,
+          "coldMs": 330.9,
+          "warmMs": 18.7,
           "bytes": 38225654
         },
         {
@@ -1871,7 +1871,7 @@
             "8263",
             "4246"
           ],
-          "coldMs": 330.1,
+          "coldMs": 301.5,
           "warmMs": 0.5,
           "bytes": 38225654
         },
@@ -1885,11 +1885,14 @@
             "15776",
             "14231"
           ],
-          "coldMs": 354,
-          "warmMs": 17.6,
+          "coldMs": 321.2,
+          "warmMs": 15.4,
           "bytes": 38225654
         }
       ]
     }
-  }
+  },
+  "releaseCandidateFor": "1.6.0",
+  "sourceDiffSHA256": "e56557e7307cec35126db8a1043c7c20cc677a49860841bbb0f24ffca04b75c5",
+  "baseCommit": "856be995ae2f466831fea749e59e2bc988fef063"
 }

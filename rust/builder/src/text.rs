@@ -46,14 +46,8 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
     if bilingual {
         m["search"]["languageFallback"] = json!(true);
     }
-    let compact = c.browser_text
-        && bilingual
-        && c.facets.is_empty()
-        && c.numbers.is_empty()
-        && c.booleans.is_empty()
-        && c.vectors.is_empty()
-        && rows.len() <= 50000;
-    let mut vocabulary = crate::browser::Vocabulary::new();
+    let compact = c.browser_text && bilingual && c.vectors.is_empty() && rows.len() <= 50000;
+    let mut surfaces = HashMap::<String, Vec<usize>>::new();
     let mut scores = vec![HashMap::<String, f64>::new(); rows.len()];
     let mut fields = Vec::new();
     let mut totals = json!({});
@@ -65,7 +59,7 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
         // Keep independent phrase runs for array items.
         let mut tokens = Vec::with_capacity(rows.len());
         let mut total = 0;
-        for (row, lang) in rows.iter().zip(&langs) {
+        for (doc, (row, lang)) in rows.iter().zip(&langs).enumerate() {
             let value = path(row, field_path, "");
             let items = value
                 .as_array()
@@ -87,10 +81,19 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
                     text
                 };
                 budget = budget.saturating_sub(text.chars().count() + 1);
-                if compact {
-                    for token in rangefind::analysis::word_matches(&a.fold(&text)) {
-                        if token.word.is_ascii() && token.word.len() <= 64 {
-                            vocabulary.insert(token.word.to_owned());
+                if bilingual && rows.len() <= 50000 && f.weight > 0. {
+                    let surface = if text.is_ascii() {
+                        text.to_ascii_lowercase()
+                    } else {
+                        rangefind::util::fold::fold_multi(&text, false)
+                    };
+                    for token in rangefind::analysis::word_matches(&surface) {
+                        if let Some(ids) = surfaces.get_mut(token.word) {
+                            if ids.last() != Some(&doc) {
+                                ids.push(doc);
+                            }
+                        } else if token.word.len() <= 256 {
+                            surfaces.insert(token.word.to_owned(), vec![doc]);
                         }
                     }
                 }
@@ -134,20 +137,72 @@ pub fn index(rows: &[Value], c: &Config, a: &Analyzer, out: &Path, m: &mut Value
         }
     }
     let mut entries = by_term.into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by(|a, b| cmp16(&a.0, &b.0));
     for (_, postings) in &mut entries {
         let idf = ((rows.len() as f64 + 1.) / (postings.len() as f64 + 0.5)).ln();
         for (_, impact) in postings {
             *impact = (*impact as f64 * idf / 10.).round().max(1.) as usize;
         }
     }
-    if compact && count <= 2_000_000 && entries.len() <= 250_000 {
-        crate::browser::write(out, a, vocabulary, &entries, m)?;
+    // One point for exact spelling, never a required match. Only ambiguous
+    // spellings need storage. Keep the additional lists out of BM25 statistics.
+    let mut variants = HashMap::<String, Vec<String>>::new();
+    let mut vocabulary = crate::browser::Vocabulary::new();
+    for surface in surfaces.keys() {
+        let word = a.fold(surface);
+        if word.is_ascii() && !word.is_empty() && word.len() <= 64 {
+            if word != *surface {
+                variants
+                    .entry(word.clone())
+                    .or_default()
+                    .push(surface.clone());
+            }
+            if compact {
+                vocabulary.insert(word);
+            }
+        }
     }
-    let mut archive = Archive::new(out.join("terms/packs"), c.pack_bytes)?;
-    let mut keys = Vec::new();
-    split(&entries, c.base_shard_depth, c, &mut archive, &mut keys)?;
-    m["directory"] = directory(out, "terms", keys, archive.finish()?)?;
+    for (word, mut forms) in variants {
+        if surfaces.contains_key(&word) {
+            forms.push(word.clone());
+        }
+        if forms.len() < 2
+            || ["en", "fr"]
+                .iter()
+                .any(|lang| a.tokenize(&word, lang, false).is_empty())
+        {
+            continue;
+        }
+        m["search"]["exactSpelling"] = json!(true);
+        for surface in forms {
+            let mut ids = surfaces.remove(&surface).unwrap();
+            ids.sort_unstable();
+            ids.dedup();
+            count += ids.len();
+            entries.push((
+                format!("{word}~{surface}"),
+                ids.into_iter().map(|id| (id, 1)).collect(),
+            ));
+        }
+    }
+    drop(surfaces);
+    entries.sort_unstable_by(|a, b| cmp16(&a.0, &b.0));
+    // Both encodings share immutable scored postings. Compress the native
+    // ranges concurrently with the browser buckets, preserving bucket order.
+    let write_directory = || -> Result<Value> {
+        let mut archive = Archive::new(out.join("terms/packs"), c.pack_bytes)?;
+        let mut keys = Vec::new();
+        split(&entries, c.base_shard_depth, c, &mut archive, &mut keys)?;
+        directory(out, "terms", keys, archive.finish()?)
+    };
+    m["directory"] = if compact && count <= 2_000_000 && entries.len() <= 250_000 {
+        std::thread::scope(|scope| -> Result<Value> {
+            let native = scope.spawn(write_directory);
+            crate::browser::write(out, a, vocabulary, &entries, m)?;
+            native.join().expect("term writer panicked")
+        })?
+    } else {
+        write_directory()?
+    };
     m["fields"] = json!(fields);
     m["field_stats"] = json!({"total":rows.len(),"field_totals":totals});
     m["stats"] = json!({"terms":entries.len(),"postings":count,"base_shard_depth":c.base_shard_depth,
