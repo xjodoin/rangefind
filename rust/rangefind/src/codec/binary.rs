@@ -19,6 +19,9 @@ pub const AUTHORITY_HOT_MAGIC: &[u8; 4] = b"RFLH";
 pub const GEO_TREE_ROOT_MAGIC: &[u8; 4] = b"RFGR";
 pub const GEO_BRANCH_PAGE_MAGIC: &[u8; 4] = b"RFGB";
 pub const GEO_LEAF_PAGE_MAGIC: &[u8; 4] = b"RFGL";
+pub const GEO_POLY_ROOT_MAGIC: &[u8; 4] = b"RFPR";
+pub const GEO_POLY_BRANCH_MAGIC: &[u8; 4] = b"RFPB";
+pub const GEO_POLY_LEAF_MAGIC: &[u8; 4] = b"RFPL";
 pub const VECTOR_ROOT_MAGIC: &[u8; 4] = b"RFVR";
 pub const VECTOR_CLUSTER_PAGE_MAGIC: &[u8; 4] = b"RFVC";
 /// `src/doc_value_manifest.js`

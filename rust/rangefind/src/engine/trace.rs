@@ -26,6 +26,9 @@ pub fn bucket_for(url: &str) -> String {
         "terms", "docs", "doc-values", "facets", "authority", "geo", "vectors", "bundles", "filter-bitmaps", "segments", "sort-replicas", "suggest",
     ];
     for (index, part) in parts.iter().enumerate() {
+        if *part == "geo-polygons" {
+            return "geoPolygons".to_string();
+        }
         if anchors.contains(part) {
             let next = parts.get(index + 1).copied().unwrap_or("");
             let is_file = next.contains('.') || next.is_empty();
@@ -91,5 +94,6 @@ mod tests {
         assert_eq!(bucket_for("/idx/terms/directory-root.ab.bin.gz"), "terms");
         assert_eq!(bucket_for("/idx/manifest.min.json"), "manifest");
         assert_eq!(bucket_for("/idx/doc-values/packs/1.bin"), "doc-values.packs");
+        assert_eq!(bucket_for("/idx/geo-polygons/packs/0000.ab.bin.gz"), "geoPolygons");
     }
 }

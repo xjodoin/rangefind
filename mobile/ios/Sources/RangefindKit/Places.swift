@@ -44,14 +44,56 @@ public struct RangefindSuggestion: Decodable, Sendable, Equatable {
     public let selectionShards: [String]
 }
 
+public struct RangefindPolygonMatch: Decodable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let layer: String
+    public let kind: String
+    public let name: String
+    public let state: String
+    public let distanceMeters: Double?
+    public let bbox: [Double]?
+    public let meta: [String: String]?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, layer, kind, name, state, distanceMeters, bbox, meta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        layer = try container.decodeIfPresent(String.self, forKey: .layer) ?? ""
+        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        state = try container.decodeIfPresent(String.self, forKey: .state) ?? ""
+        distanceMeters = try container.decodeIfPresent(Double.self, forKey: .distanceMeters)
+        bbox = try container.decodeIfPresent([Double].self, forKey: .bbox)
+        if let rawMeta = try? container.decodeIfPresent([String: String].self, forKey: .meta) {
+            meta = rawMeta
+        } else {
+            meta = nil
+        }
+    }
+}
+
+public struct RangefindGeoContainsResult: Decodable, Sendable {
+    public let matches: [RangefindPolygonMatch]
+    public let total: Int
+}
+
+public struct RangefindGeoIntersectsResult: Decodable, Sendable {
+    public let total: Int
+    public let truncated: Bool
+}
+
 extension RangefindClient {
     /// Open an index and bound the native cache to 32 MiB by default.
-    public func open(baseURL: String, cacheBudgetBytes: Int = 32 * 1024 * 1024) async throws -> RangefindIndex {
+    public func open(baseURL: String, manifest: String? = nil, cacheBudgetBytes: Int = 32 * 1024 * 1024) async throws -> RangefindIndex {
         struct Options: Encodable {
             let baseUrl: String
+            let manifest: String?
             let cacheBudgetBytes: Int
         }
-        return try await request("open", params: Options(baseUrl: baseURL, cacheBudgetBytes: cacheBudgetBytes))
+        return try await request("open", params: Options(baseUrl: baseURL, manifest: manifest, cacheBudgetBytes: cacheBudgetBytes))
     }
 
     public func search(
@@ -83,5 +125,53 @@ extension RangefindClient {
     public func reverse(_ point: RangefindPoint) async throws -> RangefindPlace? {
         struct Match: Decodable { let place: RangefindPlace? }
         return try await request("places.reverse", params: point, as: Match.self).place
+    }
+
+    /// Query a Rangefind `geoPolygons` index for polygons containing or near a WGS84 point.
+    public func geoContains(
+        lat: Double,
+        lon: Double,
+        marginMeters: Double = 50,
+        layers: [String] = [],
+        kinds: [String] = [],
+        includeGeometry: Bool = false
+    ) async throws -> RangefindGeoContainsResult {
+        struct Query: Encodable {
+            let lat: Double
+            let lon: Double
+            let marginMeters: Double
+            let layers: [String]?
+            let kinds: [String]?
+            let includeGeometry: Bool
+        }
+        return try await request(
+            "geoContains",
+            params: Query(
+                lat: lat,
+                lon: lon,
+                marginMeters: marginMeters,
+                layers: layers.isEmpty ? nil : layers,
+                kinds: kinds.isEmpty ? nil : kinds,
+                includeGeometry: includeGeometry
+            )
+        )
+    }
+
+    /// Query a Rangefind `geoPolygons` index for features intersecting a WGS84 bounding box.
+    public func geoIntersects(
+        bbox: [Double],
+        layers: [String] = [],
+        kinds: [String] = [],
+        toleranceDegrees: Double = 0,
+        limit: Int? = nil
+    ) async throws -> [String: Any] {
+        var args: [String: Any] = [
+            "bbox": bbox,
+            "toleranceDegrees": toleranceDegrees
+        ]
+        if !layers.isEmpty { args["layers"] = layers }
+        if !kinds.isEmpty { args["kinds"] = kinds }
+        if let limit { args["limit"] = limit }
+        return try await request("geoIntersects", arguments: args)
     }
 }

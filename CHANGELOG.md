@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.0 — 2026-12-21
+
+- Added static range-packed STR R-tree polygon and line spatial indexing (`geoPolygons`, binary formats `RFPR`/`RFPB`/`RFPL`) with zigzag delta-varint coordinates, optional Douglas-Peucker LOD geometry, and 64-bit layer bitmask subtree pruning.
+- Added `geoContains` and `geoIntersects` queries across the pure-Rust engine, CLI (`rangefind-rs`), WebAssembly bindings, C ABI, Swift (`RangefindKit`), and Kotlin (`rangefind-mobile`). Supports both standalone polygon indexes and optional sidecar attachment alongside text indexes.
+- Added `rangefind-build polygons` to build static polygon/line packs from GeoJSON `FeatureCollection` or CarnetForet `carnet-territoires` v1 JSON using one shared Rust codec.
+- Mobile SDKs (`RangefindKit` and `rangefind-mobile`) now accept an optional `manifest` parameter on `open()` for direct single-shard loading and optional `shards` on Android `search()`. Polygon indexes no longer default missing manifest metadata to OpenStreetMap `ODbL-1.0` attribution.
+- [Download the 1.7.0 mobile SDK](https://github.com/xjodoin/rangefind/releases/tag/v1.7.0) (`RangefindNative-1.7.0.xcframework.zip`, `rangefind-mobile-android-1.7.0.tar.gz`, and `rangefind-1.7.0-mobile.tar.gz`).
+
 ## 1.6.0 — 2026-12-16
 
 - Compact browser and Node searches now support numeric, boolean and facet filters. They skip irrelevant ranges and reuse ranked IDs when a reader changes filters or pages.

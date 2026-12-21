@@ -46,9 +46,12 @@ impl Search {
             .cloned()
             .unwrap_or_default();
         let meta = &result["manifest"]["meta"];
+        let is_osm = result["summary"]["kind"].as_str() != Some("polygons");
+        let default_attr = if is_osm { "© OpenStreetMap contributors" } else { "" };
+        let default_lic = if is_osm { "ODbL-1.0" } else { "" };
         let info = json!({"total":result["summary"]["total"].as_u64().unwrap_or(0),
-            "attribution":meta["attribution"].as_str().unwrap_or("© OpenStreetMap contributors"),
-            "license":meta["license"].as_str().unwrap_or("ODbL-1.0"),"summary":result["summary"]});
+            "attribution":meta["attribution"].as_str().unwrap_or(default_attr),
+            "license":meta["license"].as_str().unwrap_or(default_lic),"summary":result["summary"]});
         Ok((search, info))
     }
     pub fn call(&mut self, method: &str, mut params: Value) -> Result<Value, Failure> {

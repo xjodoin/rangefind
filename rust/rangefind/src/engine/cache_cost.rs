@@ -20,6 +20,7 @@ use crate::codec::query_bundle::QueryBundle;
 use crate::codec::segment::{SegmentTermEntry, SegmentTerms};
 use crate::codec::text_routing::TextRoutingSegment;
 use crate::geo::cells::{GeoCellBlock, GeoCellMember, GeoCellRoute};
+use crate::geo::polygons::{PolygonBranchPage, PolygonChildEntry, PolygonFeature, PolygonGeomCoords, PolygonLeafPage, PolygonTreeRoot};
 use crate::geo::tree::{GeoBranchEntry, GeoBranchPage, GeoLeafEntry, GeoLeafPage, GeoTreeRoot};
 use crate::pointer::Pointer;
 use crate::vector::{VectorCluster, VectorClusterPage, VectorRoot};
@@ -254,6 +255,60 @@ impl CacheCost for GeoCellBlock {
             })
             .sum();
         size_of::<GeoCellBlock>() + vec_bytes(&self.routes) + routes
+    }
+}
+
+impl CacheCost for PolygonTreeRoot {
+    fn cache_cost(&self) -> usize {
+        let strings = |items: &[String]| items.iter().map(|s| s.len() + INDEX_SLOT).sum::<usize>();
+        let children: usize = vec_bytes(&self.children)
+            + self.children.iter().map(|child: &PolygonChildEntry| pointer_heap(&child.pointer)).sum::<usize>();
+        size_of::<PolygonTreeRoot>()
+            + vec_bytes(&self.layers)
+            + strings(&self.layers)
+            + vec_bytes(&self.kinds)
+            + strings(&self.kinds)
+            + vec_bytes(&self.pack_table)
+            + self.pack_table.iter().map(|p| p.len()).sum::<usize>()
+            + children
+    }
+}
+
+impl CacheCost for PolygonBranchPage {
+    fn cache_cost(&self) -> usize {
+        let children: usize = vec_bytes(&self.children)
+            + self.children.iter().map(|child: &PolygonChildEntry| pointer_heap(&child.pointer)).sum::<usize>();
+        size_of::<PolygonBranchPage>() + children
+    }
+}
+
+fn geom_coords_cost(geom: &PolygonGeomCoords) -> usize {
+    vec_bytes(&geom.coords) + geom.lod.as_ref().map_or(0, vec_bytes)
+}
+
+impl CacheCost for PolygonLeafPage {
+    fn cache_cost(&self) -> usize {
+        let features: usize = self
+            .features
+            .iter()
+            .map(|feature: &PolygonFeature| {
+                let polys = feature
+                    .polygons
+                    .as_ref()
+                    .map_or(0, |ps| {
+                        vec_bytes(ps)
+                            + ps.iter()
+                                .map(|rings| vec_bytes(rings) + rings.iter().map(geom_coords_cost).sum::<usize>())
+                                .sum::<usize>()
+                    });
+                let lines = feature
+                    .lines
+                    .as_ref()
+                    .map_or(0, |ls| vec_bytes(ls) + ls.iter().map(geom_coords_cost).sum::<usize>());
+                feature.id.len() + feature.name.len() + json_cost(&feature.meta) + polys + lines
+            })
+            .sum();
+        size_of::<PolygonLeafPage>() + vec_bytes(&self.features) + features
     }
 }
 

@@ -1326,6 +1326,8 @@ impl IndexEngine {
             "count" => self.count(params).await,
             "suggest" => self.suggest(params).await,
             "vectorSearch" => self.vector_search(params).await,
+            "geoContains" => self.polygon_lane()?.geo_contains(params).await,
+            "geoIntersects" => self.polygon_lane()?.geo_intersects(params).await,
             "authorityLookup" => self.authority_lookup(params).await,
             "searchAddressAuthority" => self.search_address_authority(params).await,
             "loadFacetValues" => {

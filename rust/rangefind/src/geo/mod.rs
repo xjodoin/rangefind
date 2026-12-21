@@ -13,11 +13,13 @@
 //! bit-identical wherever the platform `sin`/`cos`/... agree with V8.
 
 pub mod cells;
+pub mod polygons;
 pub mod route;
 pub mod shard_routing;
 pub mod tree;
 
 pub use cells::*;
+pub use polygons::*;
 pub use route::*;
 pub use shard_routing::*;
 pub use tree::*;

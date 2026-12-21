@@ -20,6 +20,7 @@
  *     // Opening resolves to {"engine": id, "summary": {...}}; then
  *     //   rf_call(s, engine, "search", 6, params_json, params_len)
  *     // with methods search | count | suggest | vectorSearch |
+ *     // geoContains | geoIntersects |
  *     // authorityLookup | loadFacetValues | loadDocValues | hydrateRows | stats.
  *
  * rf_complete: `lengths` (u32 x count) must sum exactly to `data_len`;

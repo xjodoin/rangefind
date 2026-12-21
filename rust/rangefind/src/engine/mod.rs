@@ -19,6 +19,7 @@ pub mod index;
 pub mod io;
 pub mod loaders;
 pub mod options;
+pub mod polygon_lane;
 mod range_cache;
 pub mod replica;
 pub mod search;
@@ -55,6 +56,7 @@ pub struct Engine {
 #[derive(Clone)]
 enum EngineKind {
     Single(Rc<IndexEngine>),
+    Polygons(Rc<polygon_lane::PolygonLane>),
     Generational(Rc<federation::GenerationalEngine>),
     Sharded(Rc<federation::ShardedEngine>),
 }
@@ -79,6 +81,13 @@ pub(crate) fn open_with_io(io: Rc<io::Io>, base: String, options: EngineOptions,
         if manifest.get("generations").map(Value::is_array).unwrap_or(false) {
             let generational = federation::GenerationalEngine::open(manifest, options, base, io, runtime.clone()).await?;
             return Ok(Engine { kind: EngineKind::Generational(Rc::new(generational)), runtime, extensions: Default::default() });
+        }
+        let has_polygons = manifest.get("geoPolygons").map(Value::is_object).unwrap_or(false);
+        let has_directory = manifest.get("directory").map(Value::is_object).unwrap_or(false);
+        if has_polygons && !has_directory {
+            let verify = options.verify_checksums;
+            let lane = polygon_lane::PolygonLane::from_manifest(manifest, base, io, verify)?;
+            return Ok(Engine { kind: EngineKind::Polygons(lane), runtime, extensions: Default::default() });
         }
         let index = IndexEngine::new(manifest, base, options, io, runtime.clone())?;
         Ok(Engine { kind: EngineKind::Single(Rc::new(index)), runtime, extensions: Default::default() })
@@ -134,6 +143,7 @@ impl Engine {
     pub fn manifest(&self) -> Value {
         match &self.kind {
             EngineKind::Single(index) => index.manifest_value(),
+            EngineKind::Polygons(lane) => lane.manifest.clone(),
             EngineKind::Generational(engine) => engine.root.clone(),
             EngineKind::Sharded(engine) => engine.root.clone(),
         }
@@ -150,6 +160,7 @@ impl Engine {
     fn kind_name(&self) -> &'static str {
         match &self.kind {
             EngineKind::Single(_) => "single",
+            EngineKind::Polygons(_) => "polygons",
             EngineKind::Generational(_) => "generational",
             EngineKind::Sharded(_) => "sharded",
         }
@@ -158,6 +169,7 @@ impl Engine {
     fn io(&self) -> &io::Io {
         match &self.kind {
             EngineKind::Single(index) => &index.io,
+            EngineKind::Polygons(lane) => &lane.io,
             EngineKind::Generational(engine) => &engine.io,
             EngineKind::Sharded(engine) => &engine.io,
         }
@@ -173,6 +185,7 @@ impl Engine {
                     let mut context = docs::ResultContext::from_json(&context);
                     index.rows_to_results(rows, &mut context).await
                 }
+                EngineKind::Polygons(_) => Err(Error::new("Rangefind polygon index does not support hydrateRows.")),
                 EngineKind::Generational(engine) => engine.hydrate_rows(rows, context).await,
                 EngineKind::Sharded(engine) => engine.hydrate_rows(rows, context).await,
             }
@@ -206,6 +219,14 @@ impl Engine {
         self.call("vectorSearch", params).await
     }
 
+    pub async fn geo_contains(&self, params: Value) -> Result<Value> {
+        self.call("geoContains", params).await
+    }
+
+    pub async fn geo_intersects(&self, params: Value) -> Result<Value> {
+        self.call("geoIntersects", params).await
+    }
+
     /// Dispatch by JS method name.
     pub fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
         Box::pin(async move {
@@ -218,6 +239,7 @@ impl Engine {
             }
             let response = match &self.kind {
                 EngineKind::Single(index) => index.call(method, params).await,
+                EngineKind::Polygons(lane) => lane.call(method, params).await,
                 EngineKind::Generational(engine) => engine.call(method, params).await,
                 EngineKind::Sharded(engine) => engine.call(method, params).await,
             };

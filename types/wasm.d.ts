@@ -26,11 +26,13 @@ export interface WasmSearchOptions {
 }
 
 export interface WasmSearch {
-  summary: { total: number; features: Record<string, unknown> | null; facets: string[] | null; kind: "single" | "generational" | "sharded" };
+  summary: { total: number; features: Record<string, unknown> | null; facets: string[] | null; kind: "single" | "polygons" | "generational" | "sharded" };
   search(params: Record<string, unknown>): Promise<any>;
   count(params: Record<string, unknown>): Promise<any>;
   suggest(params: Record<string, unknown>): Promise<any>;
   vectorSearch(params: Record<string, unknown>): Promise<any>;
+  geoContains(params: Record<string, unknown>): Promise<any>;
+  geoIntersects(params: Record<string, unknown>): Promise<any>;
   authorityLookup(surface: string, params?: Record<string, unknown>): Promise<any>;
   searchAddressAuthority(params: Record<string, unknown>): Promise<any>;
   loadFacetValues(field: string): Promise<Array<{ value: string; label?: string; n?: number }>>;

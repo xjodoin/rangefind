@@ -591,6 +591,8 @@ function searchHandle(opened, call, close) {
     count: params => call("count", params),
     suggest: params => call("suggest", params),
     vectorSearch: params => call("vectorSearch", params),
+    geoContains: params => call("geoContains", params),
+    geoIntersects: params => call("geoIntersects", params),
     authorityLookup: (surface, params = {}) => call("authorityLookup", typeof surface === "string" ? { ...params, surface } : surface),
     searchAddressAuthority: params => call("searchAddressAuthority", params),
     loadFacetValues: field => call("loadFacetValues", { field }),
@@ -877,8 +879,9 @@ export async function createSearch(options = {}) {
   }
   const manifest = JSON.parse(decoder.decode(response[0]));
   const sessionOptions = { ...options, manifest, includeManifest: true };
-  if (![1, 2].includes(manifest?.browserText?.version) || "min_rangefind_version" in manifest ||
-      manifest.shards || manifest.generations || manifest.docs?.pointers?.recordBytes !== 48) {
+  if ((manifest.geoPolygons && !manifest.directory) || ![1, 2].includes(manifest?.browserText?.version) ||
+      "min_rangefind_version" in manifest || manifest.shards || manifest.generations ||
+      manifest.docs?.pointers?.recordBytes !== 48) {
     transport.close();
     return createWasmSearch(sessionOptions);
   }

@@ -1,10 +1,13 @@
 //! A standalone, in-memory JSONL builder for small static search sites.
 mod browser;
 mod filters;
+pub mod polygons;
 mod storage;
 mod suggest;
 mod text;
 mod vectors;
+
+pub use polygons::{build_polygons, PolygonBuildConfig, PolygonBuildOptions, PolygonInput};
 
 use anyhow::{ensure, Context, Result};
 use flate2::read::MultiGzDecoder;
@@ -78,6 +81,7 @@ pub struct Config {
     pub max_shard_depth: usize,
     pub target_shard_postings: usize,
     pub body_index_chars: usize,
+    pub geo_polygons: Option<PolygonBuildConfig>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -116,6 +120,7 @@ impl Default for Config {
             max_shard_depth: 5,
             target_shard_postings: 30000,
             body_index_chars: 0,
+            geo_polygons: None,
         }
     }
 }
@@ -301,6 +306,10 @@ pub fn build(input: &Path, output: &Path, c: &Config) -> Result<Value> {
         if c.suggest {
             manifest["authority"] =
                 suggestions.join().expect("suggestion writer panicked")?["authority"].take();
+        }
+        if let Some(poly_cfg) = &c.geo_polygons {
+            manifest["geoPolygons"] = polygons::build_sidecar(out, poly_cfg, c.pack_bytes)?;
+            manifest["features"]["geoPolygons"] = json!(true);
         }
         Ok(())
     })?;

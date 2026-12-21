@@ -1,8 +1,8 @@
-# Rangefind 1.5
+# Rangefind 1.7
 
-Rangefind searches static indexes using HTTP byte ranges or local files. The same Rust engine runs natively and in WebAssembly. It supports BM25F text search, facets, autocomplete, vector search, and geographic queries on compatible indexes. See the [map](https://rangefind.dev/map/) and [migration guide](./MIGRATION.md).
+Rangefind searches static indexes using HTTP byte ranges or local files. The same Rust engine runs natively and in WebAssembly. It supports BM25F text search, facets, autocomplete, vector search, and geographic queries (including static `geoPolygons` STR R-tree packs) on compatible indexes. See the [map](https://rangefind.dev/map/) and [migration guide](./MIGRATION.md).
 
-See [Native Rangefind](https://github.com/xjodoin/rangefind/blob/v1.4.0/mobile/README.md) for Swift, Kotlin and Flutter integration, shared binary builds and mobile tests.
+See [Native Rangefind](https://github.com/xjodoin/rangefind/blob/v1.7.0/mobile/README.md) for Swift, Kotlin and Flutter integration, shared binary builds and mobile tests.
 
 ## Build and search without Node
 

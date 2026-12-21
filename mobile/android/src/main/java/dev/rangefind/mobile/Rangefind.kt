@@ -1,5 +1,6 @@
 package dev.rangefind.mobile
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 
@@ -9,17 +10,62 @@ class Rangefind internal constructor(private val bindings: Bindings) : Closeable
 
     private var handle = bindings.create().also { check(it != 0L) { "Could not create Rangefind session" } }
 
-    fun open(baseUrl: String, cacheBudgetBytes: Long = 32L * 1024 * 1024): JSONObject =
-        request("open", JSONObject().put("baseUrl", baseUrl).put("cacheBudgetBytes", cacheBudgetBytes))
+    fun open(baseUrl: String, cacheBudgetBytes: Long = 32L * 1024 * 1024, manifest: String? = null): JSONObject =
+        request("open", JSONObject().put("baseUrl", baseUrl).put("cacheBudgetBytes", cacheBudgetBytes).apply {
+            if (!manifest.isNullOrBlank()) put("manifest", manifest)
+        })
 
-    fun search(query: String, anchor: JSONObject? = null, size: Int = 20): JSONObject =
-        request("places.search", JSONObject().put("q", query).put("anchor", anchor).put("size", size))
+    fun search(query: String, anchor: JSONObject? = null, size: Int = 20, shards: List<String> = emptyList()): JSONObject =
+        request("places.search", JSONObject().put("q", query).put("anchor", anchor).put("size", size).apply {
+            if (shards.isNotEmpty()) put("shards", JSONArray(shards))
+        })
 
     fun suggest(query: String, anchor: JSONObject? = null, inputOffset: Int = query.length): JSONObject =
         request("places.suggest", JSONObject().put("q", query).put("anchor", anchor).put("inputOffset", inputOffset))
 
     fun reverse(lat: Double, lon: Double): JSONObject =
         request("places.reverse", JSONObject().put("lat", lat).put("lon", lon))
+
+    fun geoContains(
+        lat: Double,
+        lon: Double,
+        marginMeters: Double = 50.0,
+        layers: List<String> = emptyList(),
+        kinds: List<String> = emptyList(),
+        includeGeometry: Boolean = false
+    ): JSONObject = request(
+        "geoContains",
+        JSONObject()
+            .put("lat", lat)
+            .put("lon", lon)
+            .put("marginMeters", marginMeters)
+            .put("includeGeometry", includeGeometry)
+            .apply {
+                if (layers.isNotEmpty()) put("layers", JSONArray(layers))
+                if (kinds.isNotEmpty()) put("kinds", JSONArray(kinds))
+            }
+    )
+
+    fun geoIntersects(
+        west: Double,
+        south: Double,
+        east: Double,
+        north: Double,
+        layers: List<String> = emptyList(),
+        kinds: List<String> = emptyList(),
+        toleranceDegrees: Double = 0.0,
+        limit: Int? = null
+    ): JSONObject = request(
+        "geoIntersects",
+        JSONObject()
+            .put("bbox", JSONArray(listOf(west, south, east, north)))
+            .put("toleranceDegrees", toleranceDegrees)
+            .apply {
+                if (layers.isNotEmpty()) put("layers", JSONArray(layers))
+                if (kinds.isNotEmpty()) put("kinds", JSONArray(kinds))
+                if (limit != null) put("limit", limit)
+            }
+    )
 
     fun request(method: String, params: JSONObject = JSONObject()): JSONObject =
         when (val result = requestValue(method, params)) {
