@@ -20,6 +20,7 @@ pub struct Trace {
 /// `traceBucketFromPath`: the first meaningful path segment(s) of an index
 /// object, e.g. `terms.packs`, `docs.pages`, `manifest`.
 pub fn bucket_for(url: &str) -> String {
+    let url = url.strip_prefix(r"\\?\").unwrap_or(url);
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
     let anchors = [
@@ -96,5 +97,6 @@ mod tests {
         assert_eq!(bucket_for("/idx/doc-values/packs/1.bin"), "doc-values.packs");
         assert_eq!(bucket_for("/idx/geo-polygons/packs/0000.ab.bin.gz"), "geoPolygons");
         assert_eq!(bucket_for(r"C:\idx\geo-polygons\packs\0000.ab.bin.gz"), "geoPolygons");
+        assert_eq!(bucket_for(r"\\?\C:\idx\geo-polygons\packs\0000.ab.bin.gz"), "geoPolygons");
     }
 }
