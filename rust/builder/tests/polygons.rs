@@ -67,7 +67,7 @@ fn format_title(item: &Value) -> String {
 }
 
 fn open_engine(dir: &Path) -> Engine {
-    let url = format!("file://{}/", dir.canonicalize().unwrap().display());
+    let url = format!("{}/", dir.canonicalize().unwrap().display());
     Engine::open_blocking(Rc::new(FileTransport::new()), &url, EngineOptions::default())
         .expect("open polygon engine")
 }
