@@ -87,13 +87,32 @@ public struct RangefindGeoIntersectsResult: Decodable, Sendable {
 
 extension RangefindClient {
     /// Open an index and bound the native cache to 32 MiB by default.
-    public func open(baseURL: String, manifest: String? = nil, cacheBudgetBytes: Int = 32 * 1024 * 1024) async throws -> RangefindIndex {
+    /// Pass `cacheDir` to persist immutable content-addressed range reads on disk
+    /// (mutable manifests are never cached).
+    public func open(
+        baseURL: String,
+        manifest: String? = nil,
+        cacheBudgetBytes: Int = 32 * 1024 * 1024,
+        cacheDir: String? = nil,
+        diskCacheBudgetBytes: Int? = nil
+    ) async throws -> RangefindIndex {
         struct Options: Encodable {
             let baseUrl: String
             let manifest: String?
             let cacheBudgetBytes: Int
+            let cacheDir: String?
+            let diskCacheBudgetBytes: Int?
         }
-        return try await request("open", params: Options(baseUrl: baseURL, manifest: manifest, cacheBudgetBytes: cacheBudgetBytes))
+        return try await request(
+            "open",
+            params: Options(
+                baseUrl: baseURL,
+                manifest: manifest,
+                cacheBudgetBytes: cacheBudgetBytes,
+                cacheDir: cacheDir,
+                diskCacheBudgetBytes: diskCacheBudgetBytes
+            )
+        )
     }
 
     public func search(

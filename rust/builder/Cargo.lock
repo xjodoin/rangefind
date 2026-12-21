@@ -221,7 +221,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rangefind"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "flate2",
  "semver",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "rangefind-build"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "anyhow",
  "base64",

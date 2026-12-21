@@ -9,7 +9,34 @@ use rangefind_build::{
 };
 use serde_json::{json, Value};
 
-const CARNET_FIXTURES: &str = "/Users/xjodoin/git/CarnetForet/shared/fixtures/territories";
+const FICTIF_CARNET_JSON: &str = r#"{"version":1,"purpose":"carnet-territoires","edition":"FICTIF 2000-01","preparedAt":"2000-01-01","source":"Jeu synthétique de parité — aucun territoire réel","license":"Jeu de test du dépôt","attribution":"Carnet de forêt, données fictives","notice":"Données fictives pour les tests.","coordinateScale":100000,"toleranceDegrees":0.0003,"territories":[{"id":"pourvoirie-droits-exclusifs:F-002","kind":"pourvoirie-droits-exclusifs","name":"Pourvoirie fictive du Lac Inventé","rights":"Chasse et pêche","bbox":[-7002000,5008000,-6992000,5018000],"polygons":[[[-7002000,5008000,10000,0,0,10000,-10000,0]]]},{"id":"zec:F-001","kind":"zec","name":"Zec fictive des Épinettes","rights":"Chasse et pêche","bbox":[-7010000,5000000,-7000000,5010000],"polygons":[[[-7010000,5000000,10000,0,0,10000,-10000,0],[-7006000,5004000,2000,0,0,2000,-2000,0]]]},{"id":"parc-national-quebec:parc-fictif-des-deux-iles","kind":"parc-national-quebec","name":"Parc fictif des Deux-Îles","rights":"","bbox":[-6980000,5000000,-6965000,5005000],"polygons":[[[-6980000,5000000,5000,0,0,5000,-5000,0]],[[-6970000,5000000,5000,0,0,5000,-5000,0]]]},{"id":"reserve-faunique:F-004","kind":"reserve-faunique","name":"Réserve fictive du Coude","rights":"Chasse, pêche et piégeage","bbox":[-6950000,5000000,-6940000,5010000],"polygons":[[[-6950000,5000000,10000,0,0,3000,-7000,0,0,7000,-3000,0]]]},{"id":"chemin-forestier-principal:F-006","kind":"chemin-forestier-principal","name":"","rights":"","bbox":[-7012000,4998000,-7002000,5003000],"lines":[[-7012000,5002000,4000,0,6000,1000],[-7008000,5002000,0,-4000]]},{"id":"lot-mixte:F-005","kind":"lot-mixte","name":"","rights":"","bbox":[-6920000,5000000,-6915000,5005000],"polygons":[[[-6920000,5000000,5000,0,0,5000,-5000,0]]]}]}"#;
+
+const FICTIF_CASES_JSON: &str = r#"{
+  "lookups": [
+    {"name":"Au cœur de la zec","latitude":50.02,"longitude":-70.08,"expected":[{"id":"zec:F-001","state":"inside","title":"Zec · Zec fictive des Épinettes"}]},
+    {"name":"Dans le trou de la zec : hors territoire","latitude":50.05,"longitude":-70.05,"expected":[]},
+    {"name":"Chevauchement zec et pourvoirie : zec d'abord","latitude":50.09,"longitude":-70.01,"expected":[{"id":"zec:F-001","state":"inside","title":"Zec · Zec fictive des Épinettes"},{"id":"pourvoirie-droits-exclusifs:F-002","state":"inside","title":"Pourvoirie à droits exclusifs · Pourvoirie fictive du Lac Inventé"}]},
+    {"name":"À 20 m à l'ouest de la zec, dehors : près de la limite","latitude":50.03,"longitude":-70.1002797,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
+    {"name":"À 20 m au nord de la limite sud, dedans : près de la limite","latitude":50.0001797,"longitude":-70.07,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
+    {"name":"À 120 m à l'ouest de la zec : rien","latitude":50.03,"longitude":-70.1016781,"expected":[]},
+    {"name":"À 20 m du bord du trou, dans le trou : près de la limite","latitude":50.05,"longitude":-70.0597203,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
+    {"name":"Entre les deux îles du parc : rien","latitude":50.02,"longitude":-69.725,"expected":[]},
+    {"name":"Dans la deuxième île du parc","latitude":50.02,"longitude":-69.68,"expected":[{"id":"parc-national-quebec:parc-fictif-des-deux-iles","state":"inside","title":"Parc national du Québec · Parc fictif des Deux-Îles"}]},
+    {"name":"Dans le creux de la réserve en coude : rien","latitude":50.07,"longitude":-69.43,"expected":[]},
+    {"name":"Dans la branche nord de la réserve en coude","latitude":50.07,"longitude":-69.485,"expected":[{"id":"reserve-faunique:F-004","state":"inside","title":"Réserve faunique · Réserve fictive du Coude"}]},
+    {"name":"Très loin de tout territoire","latitude":46.0,"longitude":-73.0,"expected":[]},
+    {"name":"Sur le chemin fictif, dans la zec : la zec seulement","latitude":50.02,"longitude":-70.08,"expected":[{"id":"zec:F-001","state":"inside","title":"Zec · Zec fictive des Épinettes"}]},
+    {"name":"Dans le lot mixte sans nom : le libellé seul","latitude":50.02,"longitude":-69.18,"expected":[{"id":"lot-mixte:F-005","state":"inside","title":"Lot mixte (limite privée et publique indéterminée)"}]},
+    {"name":"À 20 m à l'est du lot mixte : près de la limite, libellé seul","latitude":50.02,"longitude":-69.1497203,"expected":[{"id":"lot-mixte:F-005","state":"near","title":"Près de la limite · Lot mixte (limite privée et publique indéterminée)"}]}
+  ],
+  "visible": [
+    {"name":"Fenêtre couvrant la zec et la pourvoirie","bounds":{"west":-70.2,"south":49.95,"east":-69.9,"north":50.2},"expectedIds":["zec:F-001","pourvoirie-droits-exclusifs:F-002","chemin-forestier-principal:F-006"]},
+    {"name":"Fenêtre sur le lot mixte seulement","bounds":{"west":-69.19,"south":50.01,"east":-69.16,"north":50.02},"expectedIds":["lot-mixte:F-005"]},
+    {"name":"Fenêtre touchant seulement le bout sud du chemin","bounds":{"west":-70.09,"south":49.975,"east":-70.07,"north":49.99},"expectedIds":["chemin-forestier-principal:F-006"]},
+    {"name":"Fenêtre sur la deuxième île seulement","bounds":{"west":-69.69,"south":50.01,"east":-69.66,"north":50.02},"expectedIds":["parc-national-quebec:parc-fictif-des-deux-iles"]},
+    {"name":"Fenêtre sans territoire","bounds":{"west":-73.1,"south":45.9,"east":-72.9,"north":46.1},"expectedIds":[]}
+  ]
+}"#;
 
 fn label_for(kind: &str) -> &str {
     match kind {
@@ -47,14 +74,10 @@ fn open_engine(dir: &Path) -> Engine {
 
 #[test]
 fn carnet_fixture_all_15_lookups_and_5_visible() {
-    let fictif = Path::new(CARNET_FIXTURES).join("fictif.json");
-    let cases_path = Path::new(CARNET_FIXTURES).join("cases.json");
-    assert!(
-        fictif.exists() && cases_path.exists(),
-        "CarnetForet fixtures missing at {CARNET_FIXTURES}"
-    );
-
     let tmp = tempfile::tempdir().unwrap();
+    let fictif = tmp.path().join("fictif.json");
+    fs::write(&fictif, FICTIF_CARNET_JSON).unwrap();
+
     let out = tmp.path().join("poly");
     let opts = PolygonBuildOptions {
         leaf_size: 2,
@@ -74,7 +97,7 @@ fn carnet_fixture_all_15_lookups_and_5_visible() {
     assert_eq!(manifest["features"]["geoPolygons"], json!(true));
     assert!(manifest["geoPolygons"]["branch_count"].as_u64().unwrap() >= 1);
 
-    let cases: Value = serde_json::from_str(&fs::read_to_string(&cases_path).unwrap()).unwrap();
+    let cases: Value = serde_json::from_str(FICTIF_CASES_JSON).unwrap();
     let engine = open_engine(&out);
     assert_eq!(engine.summary()["kind"], json!("polygons"));
 

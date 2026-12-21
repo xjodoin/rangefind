@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.1 — 2026-12-21
+
+- Fixed `rust/builder/tests/polygons.rs` to use an inline self-contained fixture so `cargo test` passes without external checkouts.
+- Added an optional bounded persistent disk cache (`cacheDir`, `diskCacheBudgetBytes`, default 32 MiB) to `rust/mobile` for immutable content-addressed remote reads (pack ranges and hashed `.bin.gz`/`.pack`/`.bin` objects). Mutable manifests (`manifest.json`, `manifest.min.json`) are never cached. Writes are atomic with oldest-mtime eviction and fail open on disk errors.
+- Exposed optional `cacheDir` and `diskCacheBudgetBytes` parameters on Swift `RangefindClient.open(...)` and Kotlin `Rangefind.open(...)` (`@JvmOverloads`).
+- [Download the 1.7.1 mobile SDK](https://github.com/xjodoin/rangefind/releases/tag/v1.7.1) (`RangefindNative-1.7.1.xcframework.zip`, `rangefind-mobile-android-1.7.1.tar.gz`, and `rangefind-1.7.1-mobile.tar.gz`).
+
 ## 1.7.0 — 2026-12-21
 
 - Added static range-packed STR R-tree polygon and line spatial indexing (`geoPolygons`, binary formats `RFPR`/`RFPB`/`RFPL`) with zigzag delta-varint coordinates, optional Douglas-Peucker LOD geometry, and 64-bit layer bitmask subtree pruning.

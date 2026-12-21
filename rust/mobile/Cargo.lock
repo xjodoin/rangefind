@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "rangefind"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "flate2",
  "semver",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "rangefind-mobile"
-version = "1.7.0"
+version = "1.7.1"
 dependencies = [
  "aes-gcm",
  "async-trait",

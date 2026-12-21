@@ -10,9 +10,18 @@ class Rangefind internal constructor(private val bindings: Bindings) : Closeable
 
     private var handle = bindings.create().also { check(it != 0L) { "Could not create Rangefind session" } }
 
-    fun open(baseUrl: String, cacheBudgetBytes: Long = 32L * 1024 * 1024, manifest: String? = null): JSONObject =
+    @JvmOverloads
+    fun open(
+        baseUrl: String,
+        cacheBudgetBytes: Long = 32L * 1024 * 1024,
+        manifest: String? = null,
+        cacheDir: String? = null,
+        diskCacheBudgetBytes: Long? = null
+    ): JSONObject =
         request("open", JSONObject().put("baseUrl", baseUrl).put("cacheBudgetBytes", cacheBudgetBytes).apply {
             if (!manifest.isNullOrBlank()) put("manifest", manifest)
+            if (!cacheDir.isNullOrBlank()) put("cacheDir", cacheDir)
+            if (diskCacheBudgetBytes != null) put("diskCacheBudgetBytes", diskCacheBudgetBytes)
         })
 
     fun search(query: String, anchor: JSONObject? = null, size: Int = 20, shards: List<String> = emptyList()): JSONObject =

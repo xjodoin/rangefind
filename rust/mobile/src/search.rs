@@ -12,7 +12,13 @@ pub struct Search {
 }
 impl Search {
     pub fn open(mut options: Value) -> Result<(Self, Value), Failure> {
-        let source = Source::new(options["baseUrl"].as_str().ok_or("Missing baseUrl")?)?;
+        let mut source = Source::new(options["baseUrl"].as_str().ok_or("Missing baseUrl")?)?;
+        if let Some(cache_dir) = options["cacheDir"].as_str().filter(|dir| !dir.is_empty()) {
+            let budget = options["diskCacheBudgetBytes"]
+                .as_u64()
+                .unwrap_or(crate::io::DEFAULT_DISK_CACHE_BUDGET_BYTES);
+            source = source.with_disk_cache(cache_dir, budget);
+        }
         if source.base.as_str() == "https://osm.rangefind.dev/"
             && options.get("localityHintsUrl").is_none()
         {
