@@ -21,7 +21,7 @@ pub struct Trace {
 /// object, e.g. `terms.packs`, `docs.pages`, `manifest`.
 pub fn bucket_for(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
     let anchors = [
         "terms", "docs", "doc-values", "facets", "authority", "geo", "vectors", "bundles", "filter-bitmaps", "segments", "sort-replicas", "suggest",
     ];
@@ -95,5 +95,6 @@ mod tests {
         assert_eq!(bucket_for("/idx/manifest.min.json"), "manifest");
         assert_eq!(bucket_for("/idx/doc-values/packs/1.bin"), "doc-values.packs");
         assert_eq!(bucket_for("/idx/geo-polygons/packs/0000.ab.bin.gz"), "geoPolygons");
+        assert_eq!(bucket_for(r"C:\idx\geo-polygons\packs\0000.ab.bin.gz"), "geoPolygons");
     }
 }
