@@ -61,3 +61,9 @@ npm run serve:example
 For Rust tests alone, unpack the compatibility corpus first with `mkdir -p rust/target && tar -xf rust/regression.tar.xz -C rust/target`. See [contributing](./CONTRIBUTING.md) for details.
 
 [MIT](./LICENSE)
+
+## Author
+
+[**Xavier Jodoin**](https://xavierjodoin.com/), a software architect and AI consultant in Montréal, Québec, created and maintains Rangefind.
+
+[How I built Rangefind and a bilingual search demo](https://xavierjodoin.com/projects/rangefind/) · [Engineering articles](https://xavierjodoin.com/blog/) · [AI consulting](https://xavierjodoin.com/services/ai-consulting/)

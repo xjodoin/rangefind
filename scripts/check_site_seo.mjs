@@ -107,6 +107,14 @@ assert.doesNotMatch(full, /npx rangefind (?:build|search|suggest|count|info)\b/u
 assert.doesNotMatch(sitemap, /demo-events|<lastmod>/u);
 assert.match(landing, /const maps = await createRangefindMapsAdapter\(engine\)/u);
 assert.doesNotMatch(landing, /google_maps_adapter\.js|href="autocomplete\.md"/u);
+const profile = "https://xavierjodoin.com/";
+const creator = profile + "#person";
+for (const guide of [full, summary]) {
+  assert.ok(guide.includes("[Xavier Jodoin](" + profile + ")"));
+  assert.ok(guide.includes("https://rangefind.dev/about/"));
+}
+assert.ok(urls.some(url => url.pathname === "/about/"));
+assert.ok(home.includes(profile + "projects/rangefind/"));
 for (const url of urls) {
   const path = url.pathname;
   assert.equal(url.origin, "https://rangefind.dev");
@@ -124,6 +132,13 @@ for (const url of urls) {
   if (path !== "/basic/") {
     structuredData(html);
     assert.doesNotMatch(meta(html, "name", "robots"), /noindex/iu);
+  }
+  if (path === "/" || path.startsWith("/docs/")) {
+    const nodes = structuredData(html).flatMap(schema => schema["@graph"]);
+    assert.ok(nodes.some(n => n["@id"] === creator && n.url === profile), path);
+    const work = nodes.find(n => n["@type"] === (path === "/" ? "SoftwareApplication" : "TechArticle"));
+    assert.equal(work.author["@id"], creator, path);
+    assert.ok(html.includes('href="' + profile + '" rel="author"'), path);
   }
   if (path.startsWith("/docs/")) {
     const version = html.match(/<strong>(1\.x[^<]*)<\/strong>/u)?.[1];

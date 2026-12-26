@@ -4,7 +4,7 @@
   "description": "MCP server exposing rangefind static search indexes (local or remote; single, generational, or sharded) through search, autocomplete, count, and metadata tools.",
   "type": "module",
   "license": "MIT",
-  "author": "Xavier Jodoin <xavier@jodoin.me>",
+  "author": "Xavier Jodoin <xavier@jodoin.me> (https://xavierjodoin.com/)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xjodoin/rangefind.git",

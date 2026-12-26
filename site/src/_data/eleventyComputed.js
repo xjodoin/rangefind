@@ -6,10 +6,13 @@ export default {
   jsonLd: data => {
     const origin = data.site.origin;
     const pageUrl = `${origin}${prefix}${data.page.url}`;
+    const creator = { "@id": data.site.creator["@id"] };
     const graph = [
+      data.site.creator,
       {
         "@type": "WebSite",
         "@id": `${origin}${prefix}/#website`,
+        creator,
         name: "Rangefind",
         url: `${origin}${prefix}/`,
         description: data.site.description
@@ -19,15 +22,24 @@ export default {
       graph.push({
         "@type": "SoftwareApplication",
         name: "Rangefind",
-        url: pageUrl,
+        "@id": `${origin}${prefix}/#app`,
+        url: `${origin}${prefix}/`,
         description: data.description || data.site.description,
         applicationCategory: "DeveloperApplication",
         operatingSystem: "Any",
         license: "https://opensource.org/license/mit/",
         isAccessibleForFree: true,
         offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+        author: creator,
+        creator
+      }, {
+        "@type": "SoftwareSourceCode",
+        "@id": data.site.repo + "#source",
         codeRepository: data.site.repo,
-        author: { "@type": "Person", name: "Xavier Jodoin", url: data.site.repo.replace(/\/rangefind$/, "") }
+        name: "Rangefind",
+        programmingLanguage: ["Rust", "JavaScript"],
+        targetProduct: { "@id": `${origin}${prefix}/#app` },
+        creator
       });
       if (data.page.url === "/google-maps-api-alternative/") {
         graph.push({
@@ -48,6 +60,8 @@ export default {
           ]
         });
       }
+    } else if (data.page.url === "/about/") {
+      graph.push({ "@type": "AboutPage", name: data.title, url: pageUrl, mainEntity: creator });
     } else if (data.example || data.page.url.startsWith("/docs/") || data.page.url === "/changelog/") {
       graph.push({
         "@type": "TechArticle",
@@ -55,7 +69,7 @@ export default {
         description: data.description || data.site.description,
         url: pageUrl,
         isPartOf: { "@id": `${origin}${prefix}/#website` },
-        author: { "@type": "Person", name: "Xavier Jodoin" }
+        author: creator
       });
     }
     return JSON.stringify({ "@context": "https://schema.org", "@graph": graph });

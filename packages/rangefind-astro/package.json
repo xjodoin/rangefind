@@ -4,7 +4,7 @@
   "description": "Astro integration for Rangefind — builds a static search index at `astro build` time and ships a drop-in search component.",
   "type": "module",
   "license": "MIT",
-  "author": "Xavier Jodoin <xavier@jodoin.me>",
+  "author": "Xavier Jodoin <xavier@jodoin.me> (https://xavierjodoin.com/)",
   "keywords": [
     "astro",
     "astro-integration",

@@ -1,6 +1,8 @@
 [workspace]
 
 [package]
+authors = ["Xavier Jodoin <xavier@jodoin.me>"]
+homepage = "https://xavierjodoin.com/projects/rangefind/"
 name = "rangefind-build"
 version = "1.7.1"
 edition = "2021"

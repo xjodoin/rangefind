@@ -21,6 +21,7 @@ classifiers = [
 dependencies = ["mkdocs>=1.4"]
 
 [project.urls]
+Author = "https://xavierjodoin.com/"
 Homepage = "https://github.com/xjodoin/rangefind"
 Repository = "https://github.com/xjodoin/rangefind"
 Issues = "https://github.com/xjodoin/rangefind/issues"

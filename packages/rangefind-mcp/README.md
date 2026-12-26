@@ -78,3 +78,9 @@ what it contains (including data provenance and, for sharded planet-scale
 indexes, the geographic shard tree), and every query — text, geo, faceted —
 runs against static files with no keys, no rate limits, and no per-query
 cost. Offline corpora work too: point `--index` at a downloaded directory.
+
+## Author
+
+[**Xavier Jodoin**](https://xavierjodoin.com/), a software architect and AI consultant in Montréal, Québec, created and maintains Rangefind.
+
+[How I built Rangefind and a bilingual search demo](https://xavierjodoin.com/projects/rangefind/) · [Engineering articles](https://xavierjodoin.com/blog/) · [AI consulting](https://xavierjodoin.com/services/ai-consulting/)

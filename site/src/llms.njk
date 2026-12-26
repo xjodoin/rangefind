@@ -4,6 +4,7 @@ eleventyExcludeFromCollections: true
 ---
 # Rangefind
 
+{% include "creator.njk" %}
 > Rangefind is a static search engine: it packs a corpus into an index of plain immutable files, and the browser or Node answers queries by reading only the byte ranges it needs over HTTP. Full-text BM25F relevance, typo correction, facets, autocomplete, geo search, and vector/hybrid semantic search — with no search server, no SaaS, and no per-query cost.
 
 Rangefind 1.x uses Rust for indexing and searching. Install the native JSONL builder from the [repository](https://github.com/xjodoin/rangefind). Install browser and Node bindings with `npm install rangefind@1`. Keep the WebAssembly file beside its loader. Routing and PulseMesh are separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md).

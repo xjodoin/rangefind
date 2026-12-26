@@ -140,3 +140,9 @@ for the full attribute, class-hook, and event reference.
   `import.meta.resolve("rangefind/element")` and
   `import.meta.resolve("rangefind/element.css")`, so they always match the
   installed Rangefind version.
+
+## Author
+
+[**Xavier Jodoin**](https://xavierjodoin.com/), a software architect and AI consultant in Montréal, Québec, created and maintains Rangefind.
+
+[How I built Rangefind and a bilingual search demo](https://xavierjodoin.com/projects/rangefind/) · [Engineering articles](https://xavierjodoin.com/blog/) · [AI consulting](https://xavierjodoin.com/services/ai-consulting/)

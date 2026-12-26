@@ -125,3 +125,9 @@ only wires the component into the Docusaurus build.
 - **Deployment:** Rangefind needs a static host that supports HTTP `Range`
   requests (GitHub Pages, Netlify, S3/CloudFront, nginx, …). See the Rangefind
   deployment notes for MIME/caching guidance.
+
+## Author
+
+[**Xavier Jodoin**](https://xavierjodoin.com/), a software architect and AI consultant in Montréal, Québec, created and maintains Rangefind.
+
+[How I built Rangefind and a bilingual search demo](https://xavierjodoin.com/projects/rangefind/) · [Engineering articles](https://xavierjodoin.com/blog/) · [AI consulting](https://xavierjodoin.com/services/ai-consulting/)

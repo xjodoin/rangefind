@@ -1,5 +1,12 @@
 export default {
   name: "Rangefind",
+  creator: {
+    "@type": "Person",
+    "@id": "https://xavierjodoin.com/#person",
+    name: "Xavier Jodoin",
+    url: "https://xavierjodoin.com/",
+    sameAs: ["https://github.com/xjodoin"]
+  },
   // Origin only — page URLs already carry the path prefix via the url filter.
   origin: process.env.SITE_ORIGIN || "https://rangefind.dev",
   // GA4 measurement id; the tag is only rendered when set (production

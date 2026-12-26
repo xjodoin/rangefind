@@ -1,0 +1,23 @@
+---
+layout: base.njk
+title: About Rangefind and its creator Xavier Jodoin
+description: Xavier Jodoin created Rangefind in Montréal. Explore the design of the open-source Rust search engine, its benchmarks and its tools for AI agents.
+permalink: /about/
+---
+<div class="docs docs--single">
+  <main id="main" class="docs-main" data-rangefind-body>
+    <h1>About Rangefind</h1>
+    <p class="docs-lede">I’m <a href="{{ site.creator.url }}" rel="author">{{ site.creator.name }}</a>, a software architect and AI consultant in Montréal, Québec. I created and maintain Rangefind.</p>
+    <h2>Why build a search engine around files?</h2>
+    <p>When I publish documentation, I already have a build step and a place to host files. I wanted to use both for search. The builder prepares the index once. Readers fetch the parts they need, with Rust handling native queries and WebAssembly bringing the engine to browsers.</p>
+    <p>Try the search box on this page, then compare it with the <a href="{{ '/map/' | url }}">OpenStreetMap demo</a>. Both read static files. The map also needs to narrow a query to the right region before looking up individual places.</p>
+    <h2>Explore the engineering</h2>
+    <ul>
+      <li><a href="{{ site.creator.url }}projects/rangefind/">Search my bilingual website and see how I built the index</a></li>
+      <li><a href="{{ '/docs/benchmarks/' | url }}">Inspect the French Wikipedia benchmark and its limits</a></li>
+      <li><a href="{{ '/docs/cli-mcp/' | url }}">Connect an AI agent to a named index with MCP</a></li>
+    </ul>
+    <h2>Work with the project</h2>
+    <p>Rangefind is MIT licensed. The <a href="{{ site.repo }}">source and issue tracker</a> are on GitHub. For help designing a search or retrieval system, see <a href="{{ site.creator.url }}services/ai-agents/">my AI agent work</a>.</p>
+  </main>
+</div>

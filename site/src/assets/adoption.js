@@ -3,7 +3,9 @@ document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link) return;
   const { hostname, pathname, origin } = new URL(link.href);
-  if (origin === location.origin && ["/map/", "/basic/"].includes(pathname)) {
+  if (hostname === "xavierjodoin.com") {
+    gtag("event", "creator_click", { destination: pathname === "/" ? "profile" : pathname.startsWith("/projects/") ? "project" : "service" });
+  } else if (origin === location.origin && ["/map/", "/basic/"].includes(pathname)) {
     gtag("event", "demo_open", { demo: pathname.slice(1, -1) });
   } else if (
     hostname === "github.com" &&

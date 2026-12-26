@@ -4,7 +4,7 @@
   "description": "Static search in Rust, with WebAssembly bindings for browsers and Node.js.",
   "type": "module",
   "license": "MIT",
-  "author": "Xavier Jodoin <xavier@jodoin.me>",
+  "author": "Xavier Jodoin <xavier@jodoin.me> (https://xavierjodoin.com/)",
   "homepage": "https://rangefind.dev",
   "repository": {
     "type": "git",

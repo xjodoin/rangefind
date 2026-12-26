@@ -106,3 +106,9 @@ Rangefind docs' **Search UI component** section:
   unaffected (there is no index during dev).
 - The build fails loudly if Rangefind finds no indexable HTML — the integration
   was added on purpose, so an empty index is treated as an error.
+
+## Author
+
+[**Xavier Jodoin**](https://xavierjodoin.com/), a software architect and AI consultant in Montréal, Québec, created and maintains Rangefind.
+
+[How I built Rangefind and a bilingual search demo](https://xavierjodoin.com/projects/rangefind/) · [Engineering articles](https://xavierjodoin.com/blog/) · [AI consulting](https://xavierjodoin.com/services/ai-consulting/)
