@@ -27,8 +27,8 @@ plugin directory. Last updated: 2026-07-14.
   bot doesn't re-check on its own.
 - For MCP releases, update both versions in `packages/rangefind-mcp/server.json`
   with the package version. Run `publish.yml` on main with `mcp_version` set
-  to that version. Once npm serves it, run
-  `mcp-publisher publish packages/rangefind-mcp/server.json` and verify the
-  registry entry and the image built with `docker build packages/rangefind-mcp`.
+  to that version. Once npm serves it, run `publish-mcp-registry.yml`
+  on main with `version` set to the same value. Verify the registry entry
+  and the image built with `docker build packages/rangefind-mcp`.
 - If any PR gets review feedback, the fork branches live under
   `github.com/xjodoin/{catalog,docs,docusaurus,awesome-mcp-servers}`.

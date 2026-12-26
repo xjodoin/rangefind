@@ -1,0 +1,51 @@
+name: Publish MCP Registry listing
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact rangefind-mcp version already published to npm"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  registry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/rangefind-mcp
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify the listing against the npm release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node - <<'JS'
+          const assert = require('node:assert/strict');
+          const pkg = require('./package.json');
+          const server = require('./server.json');
+          assert.equal(pkg.name, 'rangefind-mcp');
+          assert.equal(pkg.version, process.env.VERSION);
+          assert.equal(server.name, pkg.mcpName);
+          assert.equal(server.version, pkg.version);
+          assert.equal(server.packages[0].identifier, pkg.name);
+          assert.equal(server.packages[0].version, pkg.version);
+          JS
+          test "$(npm view "rangefind-mcp@$VERSION" mcpName --prefer-online)" = "io.github.xjodoin/rangefind"
+      - name: Install the pinned MCP publisher
+        run: |
+          archive=mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/v1.8.43/$archive" -o "$archive"
+          echo "e648d3fb336d7d80e3a4b3e4cdf34fd3af0aeec7c97f5e3d31ef38ef5f59b4e1  $archive" | sha256sum --check
+          tar -xzf "$archive" mcp-publisher
+      - name: Publish using the repository identity
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json
