@@ -18,7 +18,7 @@ Rangefind 1.x uses Rust for indexing and searching. Install the native JSONL bui
 - [Travel time matrix](https://rangefind.dev/google-distance-matrix-api-alternative/): Standalone map client, separate from npm search.
 - [OSM service discovery](https://osm.rangefind.dev/.well-known/rangefind.json): Resolve endpoints relative to this document.
 
-The npm 1.x package has no CLI. Use rangefind-build and rangefind-rs from Rust. The separate rangefind-mcp 0.3.2 depends on rangefind ^0.3.0. Use the 1.x client for public OSM. MCP 0.3.2 read metadata but failed a Montréal search.
+The npm 1.x package has no CLI. Use rangefind-build and rangefind-rs from Rust. The separate rangefind-mcp 0.4.0 uses rangefind ^1.7.1. Register each trusted index with `--index name=path-or-url` and pass its name to tools. Check both rangefind_info and a known search.
 
 
 - [Free Google Maps API alternative]({{ site.origin }}{{ '/google-maps-api-alternative/' | url }}): Replace Google Places search, autocomplete, nearby search, place details, and forward/reverse geocoding with Rangefind and OpenStreetMap.

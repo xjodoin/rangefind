@@ -17,7 +17,7 @@ plugin directory. Last updated: 2026-07-14.
 | Ecosystem | Mechanism | Status |
 | --- | --- | --- |
 | Astro integrations catalog | Automatic weekly npm scan of the `astro-integration` keyword (already on published `rangefind-astro`) | waiting for the next index pass |
-| Official MCP Registry | `mcp-publisher publish` with `server.json` | **published**: [`io.github.xjodoin/rangefind` v0.3.2](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.xjodoin/rangefind) |
+| Official MCP Registry | `mcp-publisher publish` with `server.json` | [`io.github.xjodoin/rangefind` v0.4.0](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.xjodoin/rangefind) |
 | Glama MCP directory | Web submission at glama.ai/mcp/servers (requires account login) | submitted 2026-07-14, pending review — repo carries `packages/rangefind-mcp/Dockerfile` (verified to boot + answer introspection) and a root `glama.json` maintainer claim |
 
 ## Follow-ups
@@ -25,8 +25,10 @@ plugin directory. Last updated: 2026-07-14.
 - When the Glama listing is approved, the score badge in the
   awesome-mcp-servers entry resolves automatically; nudge PR #10109 if the
   bot doesn't re-check on its own.
-- On future `rangefind-mcp` releases: bump the version in the registry
-  `server.json` and re-run `mcp-publisher publish`, and update the pinned
-  version in `packages/rangefind-mcp/Dockerfile`.
+- For MCP releases, update both versions in `packages/rangefind-mcp/server.json`
+  with the package version. Run `publish.yml` on main with `mcp_version` set
+  to that version. Once npm serves it, run
+  `mcp-publisher publish packages/rangefind-mcp/server.json` and verify the
+  registry entry and the image built with `docker build packages/rangefind-mcp`.
 - If any PR gets review feedback, the fork branches live under
   `github.com/xjodoin/{catalog,docs,docusaurus,awesome-mcp-servers}`.

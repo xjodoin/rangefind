@@ -2,20 +2,28 @@
 
 An [MCP](https://modelcontextprotocol.io) server over
 [rangefind](https://github.com/xjodoin/rangefind) static search indexes.
-Point it at any index — a local directory or an http(s) URL; single,
-generational, or sharded — and agents get search as tools. No search server
-behind it: the index is plain files, read with HTTP range requests and
-cached on disk.
+Version 0.4.0 uses Rangefind 1.7.1 or a compatible 1.x release. It reads
+local and remote indexes, including generational and sharded indexes.
+The WebAssembly engine caches data in memory.
 
 ## Run
 
-```bash
-# open mode: tools accept any index path or URL
-npx rangefind-mcp
+Register each trusted index by name. A client passes the name (for example,
+`docs`) as the tool's `index` argument.
 
-# configured mode: named indexes only
+```bash
 npx rangefind-mcp --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
 ```
+
+**Upgrading from 0.3.x** — Starting without arguments still allows tool
+discovery, but queries fail until you register an index. Remote indexes
+must serve their files from the configured origin without redirects.
+Use the final URL and a host you trust.
+
+Only use `--open` (or `open: true` in JavaScript) with trusted callers.
+It grants access to arbitrary index paths and HTTP(S) destinations reachable
+by the server, including local files and internal services, even when you
+also supply named indexes.
 
 Claude Code:
 
@@ -42,7 +50,7 @@ Claude Desktop (`claude_desktop_config.json`):
 | --- | --- |
 | `rangefind_search` | BM25F full-text search with typo correction, facets, filters, sorting, geo (radius / bounding box / nearest-first / distance boost), shard scoping, pagination |
 | `rangefind_suggest` | search-as-you-type autocomplete; `hydrate: true` also returns each suggestion's resolved document, so a completion often answers the question without a follow-up `rangefind_search` |
-| `rangefind_count` | exact match counts without fetching results |
+| `rangefind_count` | match counts with `totalExact` and `approximate` flags without fetching results |
 | `rangefind_info` | index metadata: totals, build time, provenance/license, features, shard list with groups and coverage bboxes |
 | `rangefind_list_indexes` | the configured index names (configured mode only) |
 

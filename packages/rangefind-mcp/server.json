@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.xjodoin/rangefind",
+  "description": "Search named Rangefind indexes with full-text search, geo queries, autocomplete and facets.",
+  "repository": {
+    "url": "https://github.com/xjodoin/rangefind",
+    "source": "github"
+  },
+  "version": "0.4.0",
+  "websiteUrl": "https://rangefind.dev/docs/cli-mcp/",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "rangefind-mcp",
+      "version": "0.4.0",
+      "runtimeHint": "npx",
+      "transport": { "type": "stdio" },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--index",
+          "description": "Register a trusted index as name=path-or-url. Repeat for additional indexes.",
+          "valueHint": "name=path-or-url",
+          "isRequired": true,
+          "isRepeated": true
+        }
+      ]
+    }
+  ]
+}

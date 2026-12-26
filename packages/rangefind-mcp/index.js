@@ -2,27 +2,37 @@
 //
 // Exposes any rangefind index (a local directory or an http(s) URL; single,
 // generational, or sharded) as agent tools: full-text + geo search,
-// autocomplete, exact counts, and index metadata. Engines are cached per
+// autocomplete, counts, and index metadata. Engines are cached per
 // index with rangefind's Node runtime, so repeated tool calls reuse warmed
-// directory pages and disk-cached packs.
+// directory pages and cached packs in memory.
 //
 // Index access modes:
 //   configured — createRangefindMcpServer({ indexes: Map(name → path/url) })
 //     restricts tools to the named indexes (discoverable via
 //     rangefind_list_indexes);
-//   open — the `index` argument may be any path or URL (the default when no
-//     indexes are configured; combinable with configured names via
-//     { open: true }).
+//   open — explicitly allow arbitrary paths and URLs with { open: true }.
 
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { createNodeSearch } from "rangefind/node";
 
-const INDEX_ARG = z
-  .string()
-  .describe(
-    "Which index to query: a configured index name (see rangefind_list_indexes), or — in open mode — a local directory path or http(s) URL of any rangefind index."
-  );
+const { version } = createRequire(import.meta.url)("./package.json");
+
+async function openIndex(target) {
+  if (!/^https?:/i.test(target)) return createNodeSearch({ baseUrl: target });
+
+  // Apply the same policy to manifests, shards and byte ranges. A trusted
+  // index must not delegate requests to other origins through redirects.
+  const base = new URL(target);
+  return createNodeSearch({
+    baseUrl: base.href,
+    fetch(url, init) {
+      if (new URL(url).origin !== base.origin) throw new Error("Cross-origin index request denied");
+      return fetch(url, { ...init, redirect: "error" });
+    }
+  });
+}
 
 const SHARDS_ARG = z
   .array(z.string())
@@ -116,21 +126,31 @@ function fail(message) {
 /**
  * @param {object} [options]
  * @param {Map<string,string>|Record<string,string>} [options.indexes] Named indexes (name → directory path or URL).
- * @param {boolean} [options.open] Allow arbitrary paths/URLs as the `index` argument (default: true when no indexes are configured).
+ * @param {boolean} [options.open] Allow arbitrary paths/URLs as the `index` argument (default: false).
  * @param {string} [options.version] Server version reported to clients.
  */
 export function createRangefindMcpServer(options = {}) {
   const indexes =
     options.indexes instanceof Map ? options.indexes : new Map(Object.entries(options.indexes || {}));
+  for (const [name, target] of indexes) {
+    if (typeof name !== "string" || !name.trim() || typeof target !== "string" || !target.trim()) {
+      throw new TypeError("Each index needs a non-empty name and path or URL.");
+    }
+  }
   const configured = indexes.size > 0;
-  const open = options.open ?? !configured;
+  const open = options.open === true;
+  const indexArg = z.string().describe(
+    open ? "A configured index name, local index directory or HTTP(S) index URL." : "A configured index name."
+  );
   const engines = new Map();
 
   function hint() {
     if (configured) {
       return `Configured indexes: ${[...indexes.keys()].join(", ")}${open ? " (paths/URLs also accepted)" : ""}.`;
     }
-    return "Pass a local rangefind index directory or an http(s) index URL.";
+    return open
+      ? "Pass a local rangefind index directory or an HTTP(S) index URL."
+      : "No indexes configured. Start the server with --index name=path-or-url.";
   }
 
   function engineFor(ref) {
@@ -142,7 +162,7 @@ export function createRangefindMcpServer(options = {}) {
     if (!engines.has(target)) {
       engines.set(
         target,
-        createNodeSearch({ baseUrl: target }).catch(error => {
+        openIndex(target).catch(error => {
           engines.delete(target);
           throw new Error(`Could not open index "${key}" (${target}): ${error.message}`);
         })
@@ -161,7 +181,14 @@ export function createRangefindMcpServer(options = {}) {
     }
   };
 
-  const server = new McpServer({ name: "rangefind", version: options.version || "0.3.1" });
+  const server = new McpServer({ name: "rangefind", version: options.version || version });
+
+  server.server.onclose = () => {
+    for (const pending of engines.values()) {
+      pending.then(engine => engine.close(), () => {}); // Open failures already reach the calling tool.
+    }
+    engines.clear();
+  };
 
   if (configured) {
     server.registerTool(
@@ -184,8 +211,8 @@ export function createRangefindMcpServer(options = {}) {
       title: "Index metadata",
       description:
         "Metadata about a rangefind index: document total, build time, provenance (source/attribution/license/data version), enabled features, and — for sharded indexes — the shard list with ids, groups, coverage bounding boxes, and totals. Call this first to learn what an index contains and how to scope queries.",
-      inputSchema: { index: INDEX_ARG },
-      annotations: { readOnlyHint: true, openWorldHint: false }
+      inputSchema: { index: indexArg },
+      annotations: { readOnlyHint: true, openWorldHint: open }
     },
     guard(async args => indexInfo(await engineFor(args.index)))
   );
@@ -195,9 +222,9 @@ export function createRangefindMcpServer(options = {}) {
     {
       title: "Search an index",
       description:
-        "Full-text search over a rangefind index: BM25F relevance with typo correction, facet counts, facet/numeric filters, sorting, geo queries (radius, bounding box, nearest-first, distance boost), shard scoping, and pagination. Returns ranked results with their display fields and scores. `total` may be a fast lower bound flagged `approximate`; use rangefind_count for exact totals.",
+        "Full-text search over a rangefind index: BM25F relevance with typo correction, facet counts, facet/numeric filters, sorting, geo queries (radius, bounding box, nearest-first, distance boost), shard scoping, and pagination. Returns ranked results with their display fields and scores. `total` may be a fast lower bound flagged `approximate`; check rangefind_count and its totalExact flag.",
       inputSchema: {
-        index: INDEX_ARG,
+        index: indexArg,
         q: z.string().default("").describe("Query text. May be empty for pure geo/filter browsing."),
         page: z.number().int().min(1).default(1),
         size: z.number().int().min(1).max(100).default(10),
@@ -217,7 +244,7 @@ export function createRangefindMcpServer(options = {}) {
         geo: GEO_ARG,
         shards: SHARDS_ARG
       },
-      annotations: { readOnlyHint: true, openWorldHint: false }
+      annotations: { readOnlyHint: true, openWorldHint: open }
     },
     guard(async args => compactResults(await (await engineFor(args.index)).search(buildSearchParams(args))))
   );
@@ -229,7 +256,7 @@ export function createRangefindMcpServer(options = {}) {
       description:
         "Search-as-you-type autocomplete: prefix and mid-token suggestions ranked by weight. Useful to complete a partial place or entity name before a full search. With hydrate, suggestions that resolve to documents include the hydrated hit (same fields as rangefind_search results) — often no follow-up search is needed.",
       inputSchema: {
-        index: INDEX_ARG,
+        index: indexArg,
         q: z.string().min(1).describe("The typed prefix."),
         size: z.number().int().min(1).max(50).default(8),
         hydrate: z
@@ -238,7 +265,7 @@ export function createRangefindMcpServer(options = {}) {
           .describe("Resolve each suggestion's documents into real hits (adds `result`/`results`)."),
         shards: SHARDS_ARG
       },
-      annotations: { readOnlyHint: true, openWorldHint: false }
+      annotations: { readOnlyHint: true, openWorldHint: open }
     },
     guard(async args => {
       const { suggestions } = await (await engineFor(args.index)).suggest({
@@ -254,11 +281,11 @@ export function createRangefindMcpServer(options = {}) {
   server.registerTool(
     "rangefind_count",
     {
-      title: "Exact match count",
+      title: "Match count",
       description:
-        "Exact number of documents matching a text query, without fetching results. Cheaper than rangefind_search when only the total matters.",
-      inputSchema: { index: INDEX_ARG, q: z.string().min(1), shards: SHARDS_ARG },
-      annotations: { readOnlyHint: true, openWorldHint: false }
+        "Count matches without fetching results. Check totalExact before relying on the count, especially for sharded indexes.",
+      inputSchema: { index: indexArg, q: z.string().min(1), shards: SHARDS_ARG },
+      annotations: { readOnlyHint: true, openWorldHint: open }
     },
     guard(async args => {
       const { total, totalExact, approximate } = await (await engineFor(args.index)).count({

@@ -14,13 +14,51 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      mcp_version:
+        description: "Publish only rangefind-mcp at this exact version (leave blank for core)"
+        required: false
+        type: string
 
 permissions:
   contents: read
   id-token: write # OIDC token for trusted publishing + provenance
 
 jobs:
+  publish-mcp:
+    if: github.event_name == 'workflow_dispatch' && inputs.mcp_version != '' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - name: Check MCP package and registry versions
+        env:
+          VERSION: ${{ inputs.mcp_version }}
+        run: |
+          node - <<'JS'
+          const assert = require('node:assert/strict');
+          const pkg = require('./packages/rangefind-mcp/package.json');
+          const registry = require('./packages/rangefind-mcp/server.json');
+          assert.equal(pkg.name, 'rangefind-mcp');
+          assert.equal(pkg.version, process.env.VERSION);
+          assert.equal(registry.name, pkg.mcpName);
+          assert.equal(registry.version, pkg.version);
+          assert.equal(registry.packages[0].identifier, pkg.name);
+          assert.equal(registry.packages[0].version, pkg.version);
+          JS
+      - run: npm install -g npm@latest
+      - run: npm ci --workspace rangefind-mcp --ignore-scripts
+      - run: npm test --workspace rangefind-mcp
+      - name: Publish MCP with provenance
+        working-directory: packages/rangefind-mcp
+        run: npm publish --provenance --access public
+
   publish:
+    if: github.event_name == 'release' || inputs.mcp_version == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

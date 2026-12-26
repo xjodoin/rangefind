@@ -1,12 +1,12 @@
 ---
 compatibility: 1.x and 0.x reference
 title: CLI & MCP server
-lede: Use the native Rust CLI for current indexes. Connect compatible older indexes to agents over MCP.
+lede: Use the native Rust CLI for current indexes. Give agents access to named indexes over MCP.
 description: Run the native Rangefind CLI and check compatibility with the separate rangefind-mcp Model Context Protocol server before connecting an agent.
 order: 10
 ---
 
-For 1.x, use [the Rust CLI](/docs/) and `rangefind-rs search ./index '{"q":"static search"}'`. The npm package contains no CLI. The examples below target older clients. The separate `rangefind-mcp@0.3.2` depends on `rangefind ^0.3.0`. Check index compatibility with `rangefind_info` and a known query before use.
+For 1.x, use [the Rust CLI](/docs/) and `rangefind-rs search ./index '{"q":"static search"}'`. The npm package contains no CLI. The query CLI examples below target older clients. The [MCP server](#the-mcp-server) uses Rangefind 1.x starting with `rangefind-mcp@0.4.0`.
 
 The historical clients support several index layouts — a local directory or an http(s) URL;
 single, [generational](../incremental-updates/), or
@@ -43,25 +43,20 @@ ranges, and `key=true|false` for booleans.
 
 ## The MCP server
 
-`rangefind-mcp` (its own package, so the core stays dependency-free)
-exposes the same engine as [Model Context
-Protocol](https://modelcontextprotocol.io) tools for Claude and other
-MCP clients:
+The separate `rangefind-mcp` package exposes search tools to [Model Context Protocol](https://modelcontextprotocol.io) clients. Version 0.4.0 uses Rangefind 1.7.1 or a compatible 1.x release.
 
 ```bash
-npm install -g rangefind-mcp        # or use npx
-
-# open mode: tools accept any index path/URL
-rangefind-mcp
-
-# configured mode: a fixed set of named indexes
-rangefind-mcp --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
+npx rangefind-mcp@0.4.0 --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
 ```
+
+Pass `docs` or `osm` as the tool's `index` argument. By default, only registered names work. Without any configured indexes, a client can discover tools but cannot query data. Use trusted remote indexes that serve files from one origin without redirects.
+
+The optional `--open` flag lets callers supply arbitrary local paths and HTTP(S) URLs, including internal services. Reserve it for trusted callers.
 
 Claude Code:
 
 ```bash
-claude mcp add rangefind -- npx rangefind-mcp@0.3.2 --index docs=./public/rangefind
+claude mcp add rangefind -- npx rangefind-mcp@0.4.0 --index docs=./public/rangefind
 ```
 
 The tools — all read-only, all returning structured content:
@@ -70,14 +65,10 @@ The tools — all read-only, all returning structured content:
 | --- | --- |
 | `rangefind_search` | full-text + geo search with facets, filters, sorting, shard scoping |
 | `rangefind_suggest` | search-as-you-type autocomplete |
-| `rangefind_count` | exact match counts |
+| `rangefind_count` | match counts with a `totalExact` flag |
 | `rangefind_info` | totals, provenance, features, shard tree — agents call this first |
 | `rangefind_list_indexes` | configured index names |
 
 ## Compatibility check
 
-On 16 December 2026, MCP 0.3.2 found the geocoding page in a locally built
-1.4.0 documentation index. On the public OSM index, metadata succeeded but
-a Montréal search failed while reading a document page. For that index use
-[the tested 1.x client](/docs/multilingual/) instead. Metadata alone is
-insufficient to verify a client.
+Call `rangefind_info` with a registered name and run a known query with `rangefind_search`. Check that the expected documents appear. Reading metadata alone does not test access to document pages or shards.

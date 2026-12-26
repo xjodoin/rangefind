@@ -1,5 +1,11 @@
 # Changelog
 
+## rangefind-mcp 0.4.0 — 2026-12-26
+
+- **Security fix and breaking change.** Tools now accept only named indexes by default. Register trusted indexes with `--index name=path-or-url`. Only enable `--open` or `open: true` for trusted callers. Thanks to Tongzhao Liu for reporting the unrestricted index access.
+- Remote reads stay on the configured origin and reject redirects. Configure the final URL directly.
+- Updated the search engine to Rangefind 1.7.1. Check `totalExact` before relying on a sharded count.
+
 ## 1.7.1 — 2026-12-21
 
 - Fixed `rust/builder/tests/polygons.rs` to use an inline self-contained fixture so `cargo test` passes without external checkouts.

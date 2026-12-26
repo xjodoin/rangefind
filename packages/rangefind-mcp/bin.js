@@ -13,15 +13,15 @@ function usage() {
   console.error(`rangefind-mcp ${version} — MCP server over rangefind static search indexes
 
 Usage:
-  rangefind-mcp                                   # open mode: tools accept any index path/URL
   rangefind-mcp --index docs=./public/rangefind   # configured mode: named indexes only
-  rangefind-mcp --index osm=https://cdn.example.com/rangefind/ --index docs=./dist/rangefind --open
+  rangefind-mcp --index osm=https://cdn.example.com/rangefind/ --index docs=./dist/rangefind
 
 Options:
   --index name=path-or-url   Register a named index (repeatable). Restricts
                              tools to the named set unless --open is given.
-  --open                     Also accept arbitrary paths/URLs as the index
-                             argument alongside configured names.
+  --open                     Allow arbitrary local paths and HTTP(S) URLs.
+                             Only use with trusted callers. Without this flag,
+                             only named indexes can be queried.
   --help                     Show this help.
 
 Tools: rangefind_search, rangefind_suggest, rangefind_count, rangefind_info,
@@ -29,13 +29,13 @@ and rangefind_list_indexes (when indexes are configured).`);
 }
 
 const indexes = new Map();
-let open;
+let open = false;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
   const value = arg.startsWith("--index=") ? arg.slice(8) : arg === "--index" ? process.argv[++i] : null;
   if (value != null) {
     const eq = value.indexOf("=");
-    if (eq <= 0) {
+    if (eq <= 0 || !value.slice(0, eq).trim() || !value.slice(eq + 1).trim()) {
       console.error(`rangefind-mcp: --index expects name=path-or-url, got "${value}"`);
       process.exit(2);
     }
@@ -54,6 +54,6 @@ for (let i = 2; i < process.argv.length; i++) {
 
 const server = createRangefindMcpServer({ indexes, open, version });
 await server.connect(new StdioServerTransport());
-console.error(
-  `rangefind-mcp ${version} ready (${indexes.size ? `indexes: ${[...indexes.keys()].join(", ")}` : "open mode"})`
-);
+const configured = indexes.size ? `indexes: ${[...indexes.keys()].join(", ")}` : "no indexes configured, use --index";
+const mode = open ? "open mode" : configured;
+console.error(`rangefind-mcp ${version} ready (${mode})`);

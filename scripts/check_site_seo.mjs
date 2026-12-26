@@ -193,7 +193,8 @@ assert.match(legacyGuide, /^# Autocomplete guide/u);
 assert.doesNotMatch(legacyGuide, /\]\((?!https?:|#)[^)]+\)/u);
 
 const cliGuide = read(resolve(siteRoot, "docs/cli-mcp/index.html"));
-for (const pin of ["rangefind@0.6.2", "rangefind-mcp@0.3.2"]) {
+const mcpVersion = JSON.parse(read("packages/rangefind-mcp/package.json")).version;
+for (const pin of ["rangefind@0.6.2", `rangefind-mcp@${mcpVersion}`]) {
   assert.ok(cliGuide.includes(`<!--email_off-->${pin}<!--/email_off-->`));
 }
 
