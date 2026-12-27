@@ -12,7 +12,7 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::codec::binary::TYPO_INDEX_MAGIC;
+pub const TYPO_INDEX_MAGIC: &[u8; 4] = b"RFTY";
 use crate::error::{Error, Result};
 use crate::util::bytes::{assert_magic, Bytes, Reader};
 use crate::util::json::js_number_to_string;
