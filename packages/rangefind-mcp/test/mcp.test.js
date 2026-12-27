@@ -18,7 +18,9 @@ import {
   compactResults,
   createEnginePool,
   createRangefindMcpServer,
+  discoverIndexes,
   normalizeIndexTarget,
+  parseWellKnownDiscovery,
   truncateSnippet
 } from "../index.js";
 
@@ -482,4 +484,109 @@ test("the programmatic API requires explicit opt-in even with no options", async
     if (options) assert.equal(result.structuredContent.total, 3000);
     else assert.match(result.content[0].text, /No indexes configured/);
   }
+});
+
+test("parseWellKnownDiscovery handles object, array, and OSM forms and rejects cross-origin", () => {
+  const obj = parseWellKnownDiscovery(
+    { indexes: { docs: "/_rangefind/", vectors: { url: "/_vec" } } },
+    "https://docs.example.com/.well-known/rangefind.json"
+  );
+  assert.equal(obj.get("docs"), "https://docs.example.com/_rangefind/");
+  assert.equal(obj.get("vectors"), "https://docs.example.com/_vec/");
+
+  const arr = parseWellKnownDiscovery(
+    { indexes: [{ name: "site", url: "/search" }] },
+    "https://docs.example.com/.well-known/rangefind.json"
+  );
+  assert.equal(arr.get("site"), "https://docs.example.com/search/");
+
+  const osm = parseWellKnownDiscovery(
+    { places: "/places/" },
+    "https://osm.example.com/.well-known/rangefind.json"
+  );
+  assert.equal(osm.get("places"), "https://osm.example.com/places/");
+
+  assert.throws(
+    () => parseWellKnownDiscovery(
+      { indexes: { evil: "https://attacker.example.net/idx/" } },
+      "https://docs.example.com/.well-known/rangefind.json"
+    ),
+    /cross-origin/i
+  );
+});
+
+test("discoverIndexes fetches /.well-known/rangefind.json and rejects redirects", async t => {
+  const baseUrl = await serve(t, (req, res) => {
+    if (req.url === "/.well-known/rangefind.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ indexes: { docs: "/idx/" } }));
+      return;
+    }
+    if (req.url === "/redir.json") {
+      res.writeHead(302, { Location: "/.well-known/rangefind.json" });
+      res.end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  const found = await discoverIndexes(baseUrl);
+  assert.equal(found.get("docs"), `${baseUrl}idx/`);
+  await assert.rejects(() => discoverIndexes(`${baseUrl}redir.json`));
+});
+
+test("stdio CLI supports --discover against /.well-known/rangefind.json", async t => {
+  const mime = { ".json": "application/json", ".bin": "application/octet-stream" };
+  const baseUrl = await serve(t, async (req, res) => {
+    if (req.url === "/.well-known/rangefind.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ indexes: { discovered: "/idx/" } }));
+      return;
+    }
+    if (req.url?.startsWith("/idx/")) {
+      const rel = decodeURIComponent(req.url.slice("/idx/".length));
+      const fullPath = resolve(indexDir, rel);
+      if (!fullPath.startsWith(indexDir)) {
+        res.writeHead(403).end();
+        return;
+      }
+      try {
+        const buf = await readFile(fullPath);
+        const range = req.headers.range;
+        if (range) {
+          const m = range.match(/bytes=(\d+)-(\d*)/);
+          const start = Number(m[1]);
+          const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
+          res.writeHead(206, {
+            "Content-Type": "application/octet-stream",
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${buf.length}`,
+            "Content-Length": end - start + 1
+          });
+          res.end(buf.subarray(start, end + 1));
+          return;
+        }
+        const ext = rel.slice(rel.lastIndexOf("."));
+        res.writeHead(200, {
+          "Content-Type": mime[ext] || "application/octet-stream",
+          "Accept-Ranges": "bytes",
+          "Content-Length": buf.length
+        });
+        res.end(buf);
+        return;
+      } catch {
+        res.writeHead(404).end();
+        return;
+      }
+    }
+    res.writeHead(404).end();
+  });
+
+  const client = await connect(t, "--discover", baseUrl);
+  const listed = await client.callTool({ name: "rangefind_list_indexes", arguments: {} });
+  assert.deepEqual(listed.structuredContent.indexes.map(x => x.name), ["discovered"]);
+  const info = await client.callTool({ name: "rangefind_info", arguments: { index: "discovered" } });
+  assert.equal(info.structuredContent.total, 3000);
+  const hits = await client.callTool({ name: "rangefind_search", arguments: { index: "discovered", q: "cafe", size: 3 } });
+  assert.ok(hits.structuredContent.total > 0);
 });

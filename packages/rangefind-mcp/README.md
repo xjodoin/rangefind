@@ -14,6 +14,22 @@ Register each trusted index by name over stdio (default):
 npx rangefind-mcp --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
 ```
 
+Or auto-discover any site publishing `/.well-known/rangefind.json` (zero-server agent RAG):
+
+```bash
+npx rangefind-mcp --discover https://docs.example.com
+```
+
+Example `/.well-known/rangefind.json`:
+
+```json
+{
+  "indexes": {
+    "docs": "/_rangefind/"
+  }
+}
+```
+
 Or run over Streamable HTTP:
 
 ```bash
@@ -25,6 +41,7 @@ npx rangefind-mcp --index docs=./public/rangefind --transport http --host 127.0.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--index name=path-or-url` | — | Register a named index (repeatable). |
+| `--discover <url>` | — | Auto-discover same-origin indexes from `/.well-known/rangefind.json` (repeatable; explicit `--index` wins on name collisions). |
 | `--open` | `false` | Allow arbitrary local paths and HTTP(S) URLs. Only use with trusted callers. |
 | `--expose-paths` | `false` | Expose local filesystem paths in `rangefind_list_indexes` and `rangefind://indexes`. Redacted by default. |
 | `--transport stdio\|http` | `stdio` | Transport protocol (`http` uses MCP Streamable HTTP). |

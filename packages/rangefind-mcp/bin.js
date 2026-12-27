@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // CLI entry:
-//   rangefind-mcp [--index name=path-or-url]... [--open]
+//   rangefind-mcp [--index name=path-or-url]... [--discover https://site.example.com]... [--open]
 //                 [--transport stdio|http] [--host 127.0.0.1] [--port 3000] [--path /mcp]
 //                 [--cache-budget-mb 256] [--timeout-ms 30000] [--max-engines 16]
 //                 [--idle-ttl-ms 900000] [--expose-paths] [--version]
@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createEnginePool, createRangefindMcpServer } from "./index.js";
+import { createEnginePool, createRangefindMcpServer, discoverIndexes } from "./index.js";
 
 const { version } = createRequire(import.meta.url)("./package.json");
 
@@ -20,11 +20,15 @@ function usage() {
 
 Usage:
   rangefind-mcp --index docs=./public/rangefind
+  rangefind-mcp --discover https://docs.example.com
   rangefind-mcp --index osm=https://cdn.example.com/rangefind/ --transport http --port 3000
 
 Options:
   --index name=path-or-url   Register a named index (repeatable). Restricts
                              tools to the named set unless --open is given.
+  --discover url             Auto-discover named indexes from a site's
+                             /.well-known/rangefind.json (repeatable; same-origin).
+                             Explicit --index entries win on name collisions.
   --open                     Allow arbitrary local paths and HTTP(S) URLs.
                              Only use with trusted callers.
   --expose-paths             Show local filesystem paths in rangefind_list_indexes
@@ -54,6 +58,7 @@ function failCli(message) {
 function parseArgs(argv) {
   const opts = {
     indexes: new Map(),
+    discover: [],
     open: false,
     exposePaths: false,
     transport: "stdio",
@@ -99,6 +104,13 @@ function parseArgs(argv) {
         failCli(`--index expects name=path-or-url, got "${indexVal}"`);
       }
       opts.indexes.set(indexVal.slice(0, eq).trim(), indexVal.slice(eq + 1).trim());
+      continue;
+    }
+
+    const discoverVal = readValue("--discover");
+    if (discoverVal !== null) {
+      if (!discoverVal.trim()) failCli("--discover requires a URL");
+      opts.discover.push(discoverVal.trim());
       continue;
     }
 
@@ -180,7 +192,22 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
-const configured = opts.indexes.size ? `indexes: ${[...opts.indexes.keys()].join(", ")}` : "no indexes configured, use --index";
+if (opts.discover.length) {
+  for (const url of opts.discover) {
+    let found;
+    try {
+      found = await discoverIndexes(url, { timeoutMs: opts.timeoutMs });
+    } catch (error) {
+      failCli(`failed to discover indexes from "${url}": ${error.message}`);
+    }
+    for (const [name, target] of found) {
+      if (!opts.indexes.has(name)) {
+        opts.indexes.set(name, target);
+      }
+    }
+  }
+}
+const configured = opts.indexes.size ? `indexes: ${[...opts.indexes.keys()].join(", ")}` : "no indexes configured, use --index or --discover";
 const mode = opts.open ? "open mode" : configured;
 
 if (opts.transport === "stdio") {

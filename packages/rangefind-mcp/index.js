@@ -52,6 +52,107 @@ function isRemoteTarget(target) {
   return /^https?:/i.test(target);
 }
 
+/**
+ * Parse a `.well-known/rangefind.json` document into a Map of `name → URL`.
+ *
+ * Accepts:
+ * - `{ "indexes": { "docs": "/_rangefind/", "vectors": { "url": "/_vec/" } } }`
+ * - `{ "indexes": [{ "name": "docs", "url": "/_rangefind/" }] }`
+ * - OSM-style discovery documents (`places`, `search`, `index`, or `baseUrl`)
+ *
+ * Every resolved index URL MUST stay on the same origin as `documentUrl` and
+ * use `http:`/`https:` so untrusted discovery manifests cannot redirect MCP
+ * requests to internal services or foreign hosts.
+ */
+export function parseWellKnownDiscovery(doc, documentUrl) {
+  const docUrl = new URL(String(documentUrl ?? ""));
+  if (docUrl.protocol !== "http:" && docUrl.protocol !== "https:") {
+    throw new Error(`Discovery URL must use http or https, got "${docUrl.protocol}".`);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new Error("Discovery document must be a JSON object.");
+  }
+
+  const out = new Map();
+  const addEntry = (rawName, rawTarget) => {
+    const name = String(rawName ?? "").trim();
+    const value = typeof rawTarget === "string"
+      ? rawTarget.trim()
+      : (rawTarget && typeof rawTarget === "object"
+        ? String(rawTarget.url ?? rawTarget.baseUrl ?? rawTarget.path ?? "").trim()
+        : "");
+    if (!name || !value) return;
+    const resolved = new URL(value, docUrl);
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      throw new Error(`Discovery entry "${name}" uses unsupported protocol "${resolved.protocol}".`);
+    }
+    if (resolved.origin !== docUrl.origin) {
+      throw new Error(
+        `Discovery entry "${name}" points to cross-origin URL "${resolved.href}" (expected origin "${docUrl.origin}").`
+      );
+    }
+    if (!resolved.pathname.endsWith("/")) resolved.pathname += "/";
+    out.set(name, resolved.href);
+  };
+
+  if (Array.isArray(doc.indexes)) {
+    for (const item of doc.indexes) {
+      if (item && typeof item === "object") addEntry(item.name || item.id, item);
+    }
+  } else if (doc.indexes && typeof doc.indexes === "object") {
+    for (const [name, value] of Object.entries(doc.indexes)) {
+      addEntry(name, value);
+    }
+  }
+
+  if (!out.size) {
+    for (const key of ["places", "search"]) {
+      if (doc[key]) addEntry(key, doc[key]);
+    }
+    if (!out.size && (doc.index || doc.baseUrl)) {
+      addEntry(doc.name || "default", doc.index || doc.baseUrl);
+    }
+  }
+
+  if (!out.size) {
+    throw new Error(`Discovery document at ${docUrl.href} contains no usable Rangefind indexes.`);
+  }
+  return out;
+}
+
+/**
+ * Fetch and parse `/.well-known/rangefind.json` from a site origin (or an
+ * explicit `.json` discovery document URL).
+ */
+export async function discoverIndexes(
+  siteOrManifestUrl,
+  { timeoutMs = DEFAULT_TIMEOUT_MS, fetchFn = fetch } = {}
+) {
+  const input = new URL(String(siteOrManifestUrl ?? "").trim());
+  if (input.protocol !== "http:" && input.protocol !== "https:") {
+    throw new Error(`--discover URL must use http or https, got "${input.protocol}".`);
+  }
+  const discoveryUrl = input.pathname.toLowerCase().endsWith(".json")
+    ? input.href
+    : new URL("/.well-known/rangefind.json", input.origin).href;
+
+  const response = await fetchFn(discoveryUrl, {
+    redirect: "error",
+    headers: { Accept: "application/json" },
+    signal: buildAbortSignal(undefined, timeoutMs)
+  });
+  if (!response.ok) {
+    throw new Error(`Discovery request to ${discoveryUrl} failed with HTTP ${response.status}.`);
+  }
+  let doc;
+  try {
+    doc = await response.json();
+  } catch (error) {
+    throw new Error(`Discovery document at ${discoveryUrl} is not valid JSON: ${error.message}`);
+  }
+  return parseWellKnownDiscovery(doc, discoveryUrl);
+}
+
 function safeOrigin(target) {
   try {
     return new URL(target).origin;

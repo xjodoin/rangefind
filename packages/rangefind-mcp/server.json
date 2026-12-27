@@ -22,7 +22,15 @@
           "name": "--index",
           "description": "Register a trusted index as name=path-or-url. Repeat for additional indexes.",
           "valueHint": "name=path-or-url",
-          "isRequired": true,
+          "isRequired": false,
+          "isRepeated": true
+        },
+        {
+          "type": "named",
+          "name": "--discover",
+          "description": "Auto-discover same-origin indexes from a site's /.well-known/rangefind.json manifest.",
+          "valueHint": "https://site.example.com",
+          "isRequired": false,
           "isRepeated": true
         }
       ]
