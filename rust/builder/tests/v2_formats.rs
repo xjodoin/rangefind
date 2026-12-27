@@ -202,8 +202,9 @@ fn v2_doc_pages_zstd_dict_v7_postings_typo_roaring_and_rfbt_v3() {
     assert_eq!(bm.format(), FILTER_BITMAP_V3_FORMAT);
     assert!(bm.has(0) && !bm.has(1) && bm.has(2));
 
-    // 5. rfdvm-v2 lazy manifest (no stub inline doc_values object!).
-    assert!(manifest.get("doc_values").is_none());
+    // 5. rfdvm-v2 lazy manifest (and gzip+SHA-256 doc_values for browserText zero-WASM filtering).
+    assert_eq!(manifest["doc_values"]["compression"], "gzip");
+    assert_eq!(manifest["doc_values"]["format"], "rfdocvalues-v2");
     assert!(manifest["lazy_manifests"]["doc_values_v2"].is_string());
 
     // 6. RFBT v3 compact browser buckets round-trip + SHA-256 verification.

@@ -18,6 +18,7 @@ use rangefind::{
     },
     engine::filters::parse_date,
     pointer::Pointer,
+    util::bytes::hex,
 };
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
@@ -277,7 +278,7 @@ fn finalize_sort_tree(
     }))
 }
 
-pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()> {
+pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value, browser_gzip: bool) -> Result<()> {
     m["facets"] = json!({});
     m["numbers"] = json!([]);
     m["booleans"] = json!([]);
@@ -290,7 +291,12 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
     let size = c.doc_value_chunk_size.unwrap_or(c.doc_chunk_size);
     let sort_page_size = size.clamp(256, 4096).min(SORT_PAGE_SIZE_DEFAULT.max(size.min(4096)));
 
-    let mut dv_archive = Archive::new(out.join("doc-values/packs"), c.pack_bytes)?;
+    let mut dv_archive = if browser_gzip {
+        Archive::new_gzip_sha256(out.join("doc-values/packs"), c.pack_bytes)?
+    } else {
+        Archive::new(out.join("doc-values/packs"), c.pack_bytes)?
+    };
+    let mut browser_dv_sha256: Vec<Vec<String>> = Vec::new();
     let mut bm_archive = Archive::new(out.join("filter-bitmaps/packs"), c.pack_bytes)?;
     let mut sort_archive = Archive::new(out.join("doc-values/sorted-packs"), c.pack_bytes)?;
 
@@ -403,6 +409,12 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
             bytes.extend_from_slice(&data);
 
             let ptr = dv_archive.insert(&bytes)?;
+            if browser_gzip {
+                if browser_dv_sha256.len() <= dv_fields.len() {
+                    browser_dv_sha256.resize_with(dv_fields.len() + 1, Vec::new);
+                }
+                browser_dv_sha256[dv_fields.len()].push(hex(&ptr.digest));
+            }
             chunks.push(Some(DocValueChunkMeta {
                 start,
                 count,
@@ -585,6 +597,12 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
             }
 
             let ptr = dv_archive.insert(&bytes)?;
+            if browser_gzip {
+                if browser_dv_sha256.len() <= dv_fields.len() {
+                    browser_dv_sha256.resize_with(dv_fields.len() + 1, Vec::new);
+                }
+                browser_dv_sha256[dv_fields.len()].push(hex(&ptr.digest));
+            }
             chunks.push(Some(DocValueChunkMeta {
                 start,
                 count,
@@ -703,6 +721,12 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
             bytes.extend_from_slice(&bool_vals[start..start + count]);
 
             let ptr = dv_archive.insert(&bytes)?;
+            if browser_gzip {
+                if browser_dv_sha256.len() <= dv_fields.len() {
+                    browser_dv_sha256.resize_with(dv_fields.len() + 1, Vec::new);
+                }
+                browser_dv_sha256[dv_fields.len()].push(hex(&ptr.digest));
+            }
             chunks.push(Some(DocValueChunkMeta {
                 start,
                 count,
@@ -734,15 +758,16 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
 
     // ---- Finalize archives & write binary/lazy manifests ----
     let dv_packs = dv_archive.finish()?;
+    let dv_compression = if browser_gzip { "gzip" } else { "zstd" };
     let dv_meta = DocValuesMeta::new(
         "range-pack-v1".into(),
-        "zstd".into(),
+        dv_compression.into(),
         "rfdocvalues-v2".into(),
         size,
         None,
         Some(n_docs as u64),
-        dv_fields,
-        dv_packs,
+        dv_fields.clone(),
+        dv_packs.clone(),
         None,
     );
     let dv_manifest_raw = encode_doc_value_manifest_v2(&dv_meta);
@@ -754,6 +779,53 @@ pub fn index(rows: &[Value], c: &Config, out: &Path, m: &mut Value) -> Result<()
     m["features"]["docValues"] = json!(true);
     m["features"]["docValuesV2"] = json!(true);
     m["lazy_manifests"]["doc_values_v2"] = json!(dv_manifest_path);
+
+    if browser_gzip {
+        let mut fields_json = serde_json::Map::new();
+        for (fi, field) in dv_fields.iter().enumerate() {
+            let shas = browser_dv_sha256.get(fi);
+            let mut chunks_json = Vec::with_capacity(field.chunks.len());
+            for (ci, maybe_chunk) in field.chunks.iter().enumerate() {
+                if let Some(chunk) = maybe_chunk {
+                    let pack_idx = chunk.pack_index.unwrap_or(0);
+                    let sha = shas.and_then(|v| v.get(ci)).map(String::as_str).unwrap_or("");
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("start".into(), json!(chunk.start));
+                    obj.insert("count".into(), json!(chunk.count));
+                    obj.insert("width".into(), json!(chunk.width));
+                    obj.insert("pack".into(), json!(dv_packs[pack_idx]));
+                    obj.insert("offset".into(), json!(chunk.pointer.offset));
+                    obj.insert("length".into(), json!(chunk.pointer.length));
+                    obj.insert("checksum".into(), json!({ "algorithm": "sha256", "value": sha }));
+                    if let Some(min) = chunk.min {
+                        obj.insert("min".into(), json!(min));
+                    }
+                    if let Some(max) = chunk.max {
+                        obj.insert("max".into(), json!(max));
+                    }
+                    chunks_json.push(Value::Object(obj));
+                } else {
+                    chunks_json.push(Value::Null);
+                }
+            }
+            fields_json.insert(
+                field.name.clone(),
+                json!({
+                    "kind": field.kind,
+                    "type": field.type_,
+                    "words": field.words,
+                    "chunks": chunks_json
+                }),
+            );
+        }
+        m["doc_values"] = json!({
+            "format": "rfdocvalues-v2",
+            "storage": "range-pack-v1",
+            "compression": "gzip",
+            "chunk_size": size,
+            "fields": fields_json
+        });
+    }
 
     let bm_packs = bm_archive.finish()?;
     if !pending_bm_fields.is_empty() {

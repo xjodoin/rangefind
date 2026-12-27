@@ -28,8 +28,8 @@ mod tests {
         check(&json!({})).unwrap();
         check(&json!({"min_rangefind_version":env!("CARGO_PKG_VERSION")})).unwrap();
         check(&json!({"min_rangefind_version":"1.2.9"})).unwrap();
-        let err = check(&json!({"min_rangefind_version":"1.30.0"})).unwrap_err();
-        assert_eq!(err.minimum_version(), Some("1.30.0"));
+        let err = check(&json!({"min_rangefind_version":"2.30.0"})).unwrap_err();
+        assert_eq!(err.minimum_version(), Some("2.30.0"));
         assert_eq!(err.code(), Some("RANGEFIND_INDEX_INCOMPATIBLE"));
         for invalid in [json!("latest"), json!(123), Value::Null] {
             assert!(check(&json!({"min_rangefind_version":invalid}))

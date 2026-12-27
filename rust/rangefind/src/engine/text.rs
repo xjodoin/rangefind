@@ -2219,8 +2219,14 @@ impl IndexEngine {
             .max()
             .unwrap_or(0);
         // Coordination boost guarantees all-term matches naturally outrank partial matches
-        // under soft-OR when there are 2+ base terms!
-        let coord_bonus = if base_count >= 2 { max_base_impact } else { 0 };
+        // under soft-OR when there are 2+ base terms and partial matches are allowed.
+        // When all base terms are required (conjunctive queries), keep coord_bonus = 0 so
+        // bmwV7 scores match exact/browserText scores identically.
+        let coord_bonus = if base_count >= 2 && min_should_match < base_count {
+            max_base_impact
+        } else {
+            0
+        };
         let k = js_max(1.0, candidate_k.floor()) as usize;
         let items: Vec<(&postings::PostingSegment, &TermEntry, bool, bool)> = entries
             .iter()

@@ -444,7 +444,7 @@ fn build_from_rows_inner(rows: Vec<Value>, output: &Path, c: &Config) -> Result<
         });
         scope.spawn(|_| {
             let mut meta = json!({ "features": {}, "lazy_manifests": {} });
-            filters_res = Some(filters::index(&rows, c, out, &mut meta).map(|()| meta));
+            filters_res = Some(filters::index(&rows, c, out, &mut meta, browser_gzip).map(|()| meta));
         });
         if let Some(poly_cfg) = &c.geo_polygons {
             scope.spawn(|_| {

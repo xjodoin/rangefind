@@ -1244,7 +1244,11 @@ function buildFieldHighlight(rawText, queryWords, maxLength = 220) {
     shift = 1;
   }
   if (windowEnd < rawText.length) text += "…";
-  return { text, ranges: shift ? ranges.map(([a, b]) => [a + shift, b + shift]) : ranges };
+  return {
+    text,
+    ranges: shift ? ranges.map(([a, b]) => [a + shift, b + shift]) : ranges,
+    matches: ranges.length
+  };
 }
 
 function buildClientHighlights(doc, queryWords) {
@@ -1973,7 +1977,7 @@ export function compactReader(base, manifest, transport) {
 
   async function intersect(rows, filters, signal) {
     const dv = manifest.doc_values;
-    if (dv?.format !== "rfdocvalues-v2" || !filters || typeof filters !== "object" ||
+    if (dv?.format !== "rfdocvalues-v2" || (dv.compression || "gzip") !== "gzip" || !filters || typeof filters !== "object" ||
         Object.keys(filters).some(k => !["numbers", "booleans", "facets"].includes(k))) return;
     for (const [group, kind] of [["numbers", 2], ["booleans", 3], ["facets", 1]]) {
       for (const [name, value] of Object.entries(filters[group] ?? {})) {

@@ -3,6 +3,7 @@
 //! so index terms and query terms cannot drift.
 
 use unicode_normalization::char::decompose_compatible;
+use unicode_normalization::UnicodeNormalization;
 
 /// Returns true for combining diacritic marks that should be stripped when
 /// `fold_diacritics` is enabled. Preserves Japanese dakuten/handakuten
@@ -118,6 +119,9 @@ pub fn fold_multi(text: &str, fold_diacritics: bool) -> String {
                 }
             }
         });
+    }
+    if !fold_diacritics {
+        return out.nfc().collect();
     }
     out
 }
