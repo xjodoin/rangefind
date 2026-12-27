@@ -13,11 +13,15 @@ license = "MIT"
 name = "rangefind_mobile"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = ["mesh"]
+mesh = ["dep:libp2p", "dep:async-trait"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 byteorder = "1"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["asm"] }
 hex = "0.4"
 zeroize = "1"
 base64 = "0.22"
@@ -27,22 +31,25 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
-async-trait = "0.1"
+rustc-hash = "2"
+async-trait = { version = "0.1", optional = true }
 aes-gcm = "0.10"
 qrcode = { version = "0.14", default-features = false }
-tokio = { version = "1", features = ["rt", "time", "sync","macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net"] }
 futures = "0.3"
-libp2p = { version = "0.56", default-features = false, features = ["request-response","tokio","noise","yamux","websocket","identify","kad","gossipsub","dns","tcp","relay","macros","ed25519"] }
+libp2p = { version = "0.56", optional = true, default-features = false, features = ["request-response", "tokio", "noise", "yamux", "websocket", "identify", "kad", "gossipsub", "dns", "tcp", "relay", "macros", "ed25519"] }
 rangefind = { path = "../rangefind" }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "gzip", "zstd"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
 [profile.release]
-opt-level = "s"
-strip = "debuginfo"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
 
 [profile.dev]
 debug = 0

@@ -1,6 +1,11 @@
-//! Merge nearby members within each pack. Use bounded concurrent reads
-//! for the endpoint wave and geometry after shortcut expansion.
+//! Async HTTP/2 range prefetching for route graphs. Merge nearby members
+//! within each pack and run multiplexed reads on the shared Tokio runtime
+//! with cancellation support and zero per-batch OS thread spawns.
 use super::*;
+use crate::io::{self, CancelToken, CANCELLED_ERR};
+use futures::stream::{self, StreamExt};
+
+const PREFETCH_CONCURRENCY: usize = 6;
 
 struct Range {
     shard: usize,
@@ -15,27 +20,43 @@ impl Graph {
         &self,
         leaves: impl Iterator<Item = usize>,
         including_cells: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        self.prefetch_cells_ext(leaves, including_cells, true, cancel)
+    }
+
+    pub(super) fn prefetch_cells_ext(
+        &self,
+        leaves: impl Iterator<Item = usize>,
+        including_cells: bool,
+        including_geom: bool,
+        cancel: Option<&CancelToken>,
     ) -> Result<()> {
         let mut pending = Vec::new();
         {
-            let cache = self.cache.borrow();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for id in leaves {
-                let leaf = &self.root.leaves[id];
+                let Some(leaf) = self.root.leaves.get(id) else {
+                    continue;
+                };
                 if including_cells && !cache.cells.contains_key(&id) {
                     pending.push(leaf.cell);
                 }
-                if !cache.geometry.contains_key(&id) {
+                if including_geom && !cache.geometry.contains_key(&id) {
                     pending.push(leaf.geom);
                 }
             }
         }
-        self.prefetch(pending)
+        self.prefetch(pending, cancel)
     }
 
-    pub(super) fn prefetch(&self, mut ptrs: Vec<Ptr>) -> Result<()> {
-        // For local indexes seek directly to each compressed member.
+    pub(super) fn prefetch(&self, mut ptrs: Vec<Ptr>, cancel: Option<&CancelToken>) -> Result<()> {
+        // For local indexes seek directly to each compressed member via cached fds.
         if !self.remote || ptrs.is_empty() {
             return Ok(());
+        }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(CANCELLED_ERR.into());
         }
         ptrs.sort_unstable_by_key(|p| (p.shard, p.pack, p.offset));
         ptrs.dedup_by_key(|p| p.hash);
@@ -68,31 +89,48 @@ impl Graph {
             });
         }
         let source = &self.source;
-        for batch in ranges.chunks(6) {
-            std::thread::scope(|scope| -> Result<()> {
-                let mut jobs = Vec::new();
-                for range in batch {
-                    let name = self.root.path(&range.refs[0])?;
-                    let span = (range.start, range.end - range.start);
-                    let handle = std::thread::Builder::new()
-                        .spawn_scoped(scope, move || source.read(name, Some(span)))
-                        .map_err(|e| e.to_string())?;
-                    jobs.push((range, handle));
-                }
-                for (range, handle) in jobs {
-                    let bytes = handle.join().map_err(|_| "Route range worker failed")??;
-                    let mut cache = self.cache.borrow_mut();
+        let root = &self.root;
+        let results: Vec<Result<(Range, Vec<u8>)>> = io::block_on(async {
+            let mut prepared = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let name = root.path(&range.refs[0])?;
+                let span = (range.start, range.end - range.start);
+                prepared.push((range, name, span));
+            }
+            Ok::<_, String>(
+                stream::iter(prepared)
+                    .map(|(range, name, span)| async move {
+                        let bytes = source.read_immutable_async(name, Some(span), cancel).await?;
+                        Ok((range, bytes))
+                    })
+                    .buffer_unordered(PREFETCH_CONCURRENCY)
+                    .collect()
+                    .await,
+            )
+        })?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first_err = None;
+        for item in results {
+            match item {
+                Ok((range, bytes)) => {
                     cache.requests += 1;
                     cache.bytes += bytes.len();
                     for p in &range.refs {
                         let start = (p.offset - range.start) as usize;
-                        cache
-                            .pending
-                            .insert(p.hash, bytes[start..start + p.length as usize].to_vec());
+                        if let Some(slice) = bytes.get(start..start + p.length as usize) {
+                            cache.pending.insert(p.hash, slice.to_vec());
+                        }
                     }
                 }
-                Ok(())
-            })?;
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }

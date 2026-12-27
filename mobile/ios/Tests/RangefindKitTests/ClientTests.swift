@@ -57,4 +57,12 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(result["unreadable"] as? Bool, false)
         await engine.close()
     }
+
+    func testPolygonMetaPreservesMixedJSONTypes() throws {
+        let data = Data(#"{"id":"p1","layer":"zones","kind":"park","name":"Alpha","state":"inside","meta":{"count":3,"open":true,"label":"ok","nested":{"a":1}}}"#.utf8)
+        let match = try JSONDecoder().decode(RangefindPolygonMatch.self, from: data)
+        XCTAssertEqual(match.meta?["count"], .number(3))
+        XCTAssertEqual(match.meta?["open"], .bool(true))
+        XCTAssertEqual(match.meta?["label"], .string("ok"))
+    }
 }

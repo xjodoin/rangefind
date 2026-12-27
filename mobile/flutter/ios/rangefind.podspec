@@ -14,7 +14,7 @@ Pod::Spec.new do |s|
   s.frameworks = 'Security', 'SystemConfiguration'
   s.dependency 'Flutter'
   # DynamicLibrary.process resolves the symbols from the final executable.
-  roots = %w[rfm_version rfm_new rfm_request rfm_free rfm_close].map { |f| "-Wl,-u,_#{f}" }
+  roots = %w[rfm_version rfm_new rfm_next_request_id rfm_request_bytes rfm_free_bytes rfm_cancel rfm_request rfm_free rfm_close].map { |f| "-Wl,-u,_#{f}" }
   s.user_target_xcconfig = {
     'OTHER_LDFLAGS' => (['$(inherited)', '-Wl,-export_dynamic'] + roots).join(' '),
     'STRIP_STYLE' => 'non-global'

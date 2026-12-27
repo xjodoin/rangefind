@@ -95,11 +95,13 @@ index directory or an HTTPS base URL to `open`. Remote indexes require byte
 ranges and same-origin data files. A missing search host leaves local routing
 and device operations available.
 
-The [C header](../rust/mobile/include/rangefind_mobile.h) defines ABI version 1.
-One native worker owns each session. Calls may originate on different threads
-and are serialized within that session. The caller frees each response once
-and closes the handle when finished. Avoid logging requests or replies with
-private keys, job tickets, proof images, or tracking links.
+The [C header](../rust/mobile/include/rangefind_mobile.h) defines ABI version 2.
+All sessions share one Tokio HTTP/2 runtime and split Search / Routing / Mesh
+lanes. Prefer `rfm_request_bytes` / `rfm_free_bytes` (length-prefixed UTF-8
+JSON without `strlen` or double string copies) and `rfm_cancel` with IDs from
+`rfm_next_request_id` for cooperative cancellation. The caller frees each
+response once and closes the handle when finished. Avoid logging requests or
+replies with private keys, job tickets, proof images, or tracking links.
 
 | Methods | Purpose |
 | --- | --- |

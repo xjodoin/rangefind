@@ -48,6 +48,8 @@ impl Transport for Resolver {
         };
         Ok(Box::pin(async move {
             let mut error = io::Error::other("No matching address");
+            // Reuse one TCP transport instance across candidate IPs.
+            let mut transport = Tcp::default();
             for address in tokio::net::lookup_host((name.as_str(), 0)).await? {
                 if address.is_ipv4() && !v4 || address.is_ipv6() && !v6 {
                     continue;
@@ -55,7 +57,6 @@ impl Transport for Resolver {
                 let Some(ip) = addr.replace(0, |_| Some(Protocol::from(address.ip()))) else {
                     continue;
                 };
-                let mut transport = Tcp::default();
                 if let Ok(dial) = transport.dial(ip, opts) {
                     match dial.await {
                         Ok(stream) => return Ok(stream),

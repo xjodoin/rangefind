@@ -10,6 +10,16 @@ pub(super) struct Road {
     pub class: String,
 }
 impl Road {
+    pub fn from_mesh_edge(edge: MeshEdge) -> Self {
+        Self {
+            key: (edge.leaf, edge.geom),
+            cell: edge.cell,
+            geometry: edge.points,
+            meters: edge.meters,
+            free: edge.freeflow_kmh,
+            class: edge.road_class,
+        }
+    }
     pub fn from(v: &Value) -> Option<Self> {
         let mut id = v["segment"].as_str()?.split('/');
         let leaf = id.next()?.parse::<u32>().ok()?;
@@ -125,11 +135,14 @@ pub(super) fn kmh(bin: u8) -> f64 {
 fn freshness(age: u64) -> f64 {
     (1000. * (-(age as f64) / 60.).exp()).round() / 1000.
 }
-pub(super) fn aggregate(rows: &[Row], now: u64) -> Option<Aggregate> {
+pub(super) fn aggregate<'a>(
+    rows: impl Iterator<Item = &'a Row>,
+    now: u64,
+) -> Option<Aggregate> {
     // Count a bonded delivery peer at most once per segment. A flood from
     // one vouching relay must not make a single observation look unanimous.
     let mut votes = BTreeMap::new();
-    for row in rows.iter().filter(|r| r.sample.until > now) {
+    for row in rows.filter(|r| r.sample.until > now) {
         if let Detail::Speed { speed, quality, .. } = row.sample.detail {
             let weight = [0., 0.25, 0.4, 0.55, 0.7, 0.8, 0.9, 1.][quality as usize]
                 * freshness(now.saturating_sub(row.sample.time))

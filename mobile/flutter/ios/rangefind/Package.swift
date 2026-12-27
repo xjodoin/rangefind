@@ -3,8 +3,17 @@ import PackageDescription
 
 // Pin the FFI entry points at the final app link, even with dead stripping.
 // Dart looks them up dynamically and therefore creates no link references.
-let roots = ["rfm_version", "rfm_new", "rfm_request", "rfm_free", "rfm_close"]
-    .flatMap { ["-Xlinker", "-u", "-Xlinker", "_\($0)"] }
+let roots = [
+    "rfm_version",
+    "rfm_new",
+    "rfm_next_request_id",
+    "rfm_request_bytes",
+    "rfm_free_bytes",
+    "rfm_cancel",
+    "rfm_request",
+    "rfm_free",
+    "rfm_close",
+].flatMap { ["-Xlinker", "-u", "-Xlinker", "_\($0)"] }
 let package = Package(
     name: "rangefind",
     platforms: [.iOS(.v15)],

@@ -1,4 +1,4 @@
-use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use futures::{io::BufReader, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::{request_response::Codec, StreamProtocol};
 use std::io;
 
@@ -12,26 +12,39 @@ fn max(protocol: &StreamProtocol) -> usize {
         2 * 1024 * 1024
     }
 }
+
+/// Buffered varint frame reader: avoids per-byte async `read_exact` polls on
+/// the header and small payloads by buffering up to 512 bytes per substream.
 async fn read<T: AsyncRead + Unpin>(io: &mut T, limit: usize) -> io::Result<Vec<u8>> {
+    let mut reader = BufReader::with_capacity(512, io);
     let mut size = 0usize;
+    let mut finished = false;
     for shift in [0, 7, 14, 21] {
-        let mut b = [0];
-        io.read_exact(&mut b).await?;
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).await?;
         size |= usize::from(b[0] & 127) << shift;
         if size > limit {
             break;
         }
         if b[0] < 128 {
-            let mut data = vec![0; size];
-            io.read_exact(&mut data).await?;
-            return Ok(data);
+            finished = true;
+            break;
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "Invalid PulseMesh frame",
-    ))
+    if !finished {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid PulseMesh frame",
+        ));
+    }
+    let mut data = vec![0u8; size];
+    if size > 0 {
+        reader.read_exact(&mut data).await?;
+    }
+    Ok(data)
 }
+
+/// Coalesces varint length prefix and payload into one write call.
 async fn write<T: AsyncWrite + Unpin>(io: &mut T, bytes: &[u8], limit: usize) -> io::Result<()> {
     let mut n = bytes.len();
     if n > limit {
@@ -40,12 +53,24 @@ async fn write<T: AsyncWrite + Unpin>(io: &mut T, bytes: &[u8], limit: usize) ->
             "Frame too large",
         ));
     }
+    let mut hdr = [0u8; 5];
+    let mut hlen = 0usize;
     while n >= 128 {
-        io.write_all(&[(n as u8) | 128]).await?;
+        hdr[hlen] = (n as u8) | 128;
+        hlen += 1;
         n >>= 7;
     }
-    io.write_all(&[n as u8]).await?;
-    io.write_all(bytes).await?;
+    hdr[hlen] = n as u8;
+    hlen += 1;
+    if bytes.len() <= 16 * 1024 {
+        let mut frame = Vec::with_capacity(hlen + bytes.len());
+        frame.extend_from_slice(&hdr[..hlen]);
+        frame.extend_from_slice(bytes);
+        io.write_all(&frame).await?;
+    } else {
+        io.write_all(&hdr[..hlen]).await?;
+        io.write_all(bytes).await?;
+    }
     io.flush().await
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::thread;
 
 #[test]
 fn ranges_reassemble_in_request_and_part_order() {
@@ -210,11 +211,28 @@ fn bench_mobile_pack() {
                         })
                     })
                     .collect(),
-                "optimized singles" => batch(&singles, |url, r| source.read(url, r))
-                    .into_iter()
-                    .map(|reply| reply.map(|mut parts| parts.remove(0)))
-                    .collect(),
-                _ => batch(&multi, |url, r| source.read(url, r)).pop().unwrap(),
+                "optimized singles" => {
+                    let src = &source;
+                    let rt_replies = crate::io::block_on(batch_async(
+                        &singles,
+                        |url, r| async move { src.read_async(&url, r, None).await },
+                        None,
+                    ));
+                    rt_replies
+                        .into_iter()
+                        .map(|reply| reply.map(|mut parts| parts.remove(0)))
+                        .collect()
+                }
+                _ => {
+                    let src = &source;
+                    crate::io::block_on(batch_async(
+                        &multi,
+                        |url, r| async move { src.read_async(&url, r, None).await },
+                        None,
+                    ))
+                    .pop()
+                    .unwrap()
+                }
             };
             let elapsed = start.elapsed();
             let expected: Vec<Vec<u8>> = spans

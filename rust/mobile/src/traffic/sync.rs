@@ -252,12 +252,12 @@ impl Traffic {
             _ => None,
         }
     }
-    pub fn sync_response(&mut self, peer: &str, data: &[u8], routing: &Routing) {
-        if self.merge_sync(peer, data, routing).is_none() {
+    pub fn sync_response(&mut self, peer: &str, data: &[u8], view: &SegmentView) {
+        if self.merge_sync(peer, data, view).is_none() {
             self.dropped += 1
         }
     }
-    fn merge_sync(&mut self, peer: &str, data: &[u8], routing: &Routing) -> Option<()> {
+    fn merge_sync(&mut self, peer: &str, data: &[u8], view: &SegmentView) -> Option<()> {
         if self.demo
             || data.len() > MAX_SYNC_BYTES
             || peer.len() > 128
@@ -356,7 +356,7 @@ impl Traffic {
                     }
                     let road = loaded
                         .entry(sample.key)
-                        .or_insert_with(|| self.cached_road(sample.key, routing));
+                        .or_insert_with(|| self.cached_road(sample.key, view));
                     let Some(road) = road else { continue };
                     if c != road.cell || !road.accepts(&sample) {
                         self.penalize(peer, now);

@@ -52,7 +52,7 @@ public struct RangefindPolygonMatch: Decodable, Sendable, Equatable, Identifiabl
     public let state: String
     public let distanceMeters: Double?
     public let bbox: [Double]?
-    public let meta: [String: String]?
+    public let meta: [String: RangefindJSONValue]?
 
     private enum CodingKeys: String, CodingKey {
         case id, layer, kind, name, state, distanceMeters, bbox, meta
@@ -67,11 +67,7 @@ public struct RangefindPolygonMatch: Decodable, Sendable, Equatable, Identifiabl
         state = try container.decodeIfPresent(String.self, forKey: .state) ?? ""
         distanceMeters = try container.decodeIfPresent(Double.self, forKey: .distanceMeters)
         bbox = try container.decodeIfPresent([Double].self, forKey: .bbox)
-        if let rawMeta = try? container.decodeIfPresent([String: String].self, forKey: .meta) {
-            meta = rawMeta
-        } else {
-            meta = nil
-        }
+        meta = try container.decodeIfPresent([String: RangefindJSONValue].self, forKey: .meta)
     }
 }
 
@@ -83,6 +79,59 @@ public struct RangefindGeoContainsResult: Decodable, Sendable {
 public struct RangefindGeoIntersectsResult: Decodable, Sendable {
     public let total: Int
     public let truncated: Bool
+}
+
+public struct RangefindSnapResult: Decodable, Sendable {
+    public let lat: Double
+    public let lon: Double
+    public let distMeters: Double
+    public let segment: String
+    public let leafCell: Int
+    public let geomRef: Int
+    public let ratio: Double
+    public let bearingDeg: Double
+    public let meters: Double
+    public let roadClass: String?
+    public let freeflowKmh: Double
+}
+
+public struct RangefindRouteStep: Decodable, Sendable {
+    public let name: String
+    public let at: Int
+    public let meters: Double
+    public let seconds: Double
+    public let speedLimitKmh: Int
+    public let roadClass: String
+    public let roundabout: Bool
+    public let roundaboutExit: Int
+}
+
+public struct RangefindRoute: Decodable, Sendable {
+    public let seconds: Double
+    public let distanceMeters: Double
+    public let adjustedSeconds: Double?
+    public let liveApplied: Int
+    public let bucket: String
+    public let geometry: [[Double]]
+    public let steps: [RangefindRouteStep]
+    public let profile: String
+}
+
+public struct RangefindRouteResult: Decodable, Sendable {
+    public let profile: String
+    public let primary: RangefindRoute
+    public let alternatives: [RangefindRoute]
+    public let live: RangefindJSONValue?
+}
+
+public struct RangefindRouteAvoid: Encodable, Sendable {
+    public let tolls: Bool
+    public let ferries: Bool
+
+    public init(tolls: Bool = false, ferries: Bool = false) {
+        self.tolls = tolls
+        self.ferries = ferries
+    }
 }
 
 extension RangefindClient {
@@ -192,5 +241,54 @@ extension RangefindClient {
         if !kinds.isEmpty { args["kinds"] = kinds }
         if let limit { args["limit"] = limit }
         return try await request("geoIntersects", arguments: args)
+    }
+
+    /// Snap a WGS84 coordinate to the nearest routable road segment.
+    public func snap(_ point: RangefindPoint) async throws -> RangefindSnapResult {
+        return try await request("snap", params: point)
+    }
+
+    /// Compute a route over the active route graph.
+    public func route(
+        from: RangefindPoint,
+        to: RangefindPoint,
+        alternatives: Int = 0,
+        avoid: RangefindRouteAvoid? = nil,
+        fromHeading: Double? = nil,
+        departureTime: String? = nil
+    ) async throws -> RangefindRouteResult {
+        struct Query: Encodable {
+            let from: RangefindPoint
+            let to: RangefindPoint
+            let alternatives: Int
+            let avoid: RangefindRouteAvoid?
+            let fromHeading: Double?
+            let departureTime: String?
+        }
+        return try await request(
+            "route",
+            params: Query(
+                from: from,
+                to: to,
+                alternatives: alternatives,
+                avoid: avoid,
+                fromHeading: fromHeading,
+                departureTime: departureTime
+            )
+        )
+    }
+
+    /// Execute a device identity / pairing / sealing action.
+    public func device(action: String, arguments: [String: Any] = [:]) async throws -> Any? {
+        var args = arguments
+        args["action"] = action
+        return try await requestValue("device", arguments: args)
+    }
+
+    /// Execute a PulseMesh traffic / incident / thread action.
+    public func pulseMesh(action: String, arguments: [String: Any] = [:]) async throws -> [String: Any] {
+        var args = arguments
+        args["action"] = action
+        return try await request("pulseMesh", arguments: args)
     }
 }

@@ -185,7 +185,7 @@ fn sync_pads_route_requests_and_only_merges_verified_requested_cells() {
         epoch: Some([7; 8]),
         ..Default::default()
     };
-    let graph = Routing::default();
+    let graph = SegmentView::default();
     add(&mut src, "remote", 4);
     dest.follow(&json!({"_meshEdges":[snap()]}));
     let requests = dest.sync_requests();

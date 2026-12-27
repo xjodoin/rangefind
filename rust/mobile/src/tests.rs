@@ -1,18 +1,22 @@
 use super::*;
 use std::path::Path;
 fn call(id: u64, method: &str, params: Value) -> Value {
-    let message = CString::new(json!({"method":method,"params":params}).to_string()).unwrap();
+    let message = json!({"method":method,"params":params}).to_string();
     unsafe {
-        let response = rfm_request(id, message.as_ptr());
-        let body = serde_json::from_slice(CStr::from_ptr(response).to_bytes()).unwrap();
-        rfm_free(response);
+        let response = rfm_request_bytes(id, message.as_ptr(), message.len(), 0);
+        let body = serde_json::from_slice(std::slice::from_raw_parts(response.ptr, response.len))
+            .unwrap();
+        rfm_free_bytes(response);
         body
     }
 }
 #[test]
 fn ffi_session_lifetime() {
-    assert_eq!(rfm_version(), 1);
+    assert_eq!(rfm_version(), 2);
     let id = rfm_new();
+    let req_id = rfm_next_request_id();
+    assert!(req_id > 0);
+    rfm_cancel(id, req_id);
     let result = call(id, "device", json!({"action":"load","name":"Camion 🛻"}));
     assert_eq!(result["value"]["name"], "Camion 🛻");
     assert!(result["value"]["privateKey"].is_string());
@@ -53,7 +57,27 @@ fn ffi_invalid_json_and_bad_inputs() {
     unsafe {
         rfm_free(std::ptr::null_mut());
         rfm_free(rfm_request(id, std::ptr::null()));
+        let empty = rfm_request_bytes(id, std::ptr::null(), 0, 0);
+        let v: Value =
+            serde_json::from_slice(std::slice::from_raw_parts(empty.ptr, empty.len)).unwrap();
+        assert_eq!(v["ok"], false);
+        rfm_free_bytes(empty);
     }
+    rfm_close(id);
+}
+
+#[test]
+fn ffi_cancel_pre_cancelled_token_returns_cancelled_code() {
+    let id = rfm_new();
+    let req_id = rfm_next_request_id();
+    let session = handles().lock().unwrap().get(&id).cloned().unwrap();
+    let tok = CancelToken::new();
+    tok.cancel();
+    session.active.lock().unwrap().insert(req_id, tok.clone());
+    let out = dispatch(&session, br#"{"method":"search","params":{}}"#, Some(&tok));
+    let err = out.unwrap_err().0;
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["code"], "RANGEFIND_CANCELLED");
     rfm_close(id);
 }
 #[test]

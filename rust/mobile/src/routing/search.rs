@@ -1,26 +1,31 @@
-//! Hierarchical edge search. At a query's endpoints we can follow raw
-//! edges. Elsewhere the graph exposes only crossings and shortcuts through
-//! child cells. Re-run each chosen shortcut one level down to recover roads.
+//! Hierarchical bidirectional edge search with async HTTP/2 overlay wave
+//! prefetching, `FxHashMap`, LRU shortcut expansion cache, and `live_blend.js`
+//! traffic costing semantics.
 use super::*;
+use crate::io::{CancelToken, CANCELLED_ERR};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet},
+    collections::{BTreeMap, BinaryHeap},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) struct Rules<'a> {
     root: &'a Root,
     pub bucket: usize,
     mask: u32,
-    live: HashMap<(usize, u32), f64>,
-    dirty: Vec<HashSet<usize>>,
+    live: FxHashMap<(usize, u32), LiveState>,
+    dirty: Vec<FxHashSet<usize>>,
     vehicle: [u32; 4],
-    shut: HashSet<u32>,
+    shut: FxHashSet<u32>,
     pub now: (u32, u32, u32),
+    now_ms: f64,
 }
+
 fn clock(value: &Value) -> Result<(u32, u32, u32)> {
     let stamp: libc::time_t = if value.is_null() {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs() as _
     } else {
@@ -34,17 +39,13 @@ fn clock(value: &Value) -> Result<(u32, u32, u32)> {
             .ok_or("Invalid route departure time")?;
         (ms / 1000.).floor() as _
     };
-    // parse_date interprets an ISO date-time without a zone as UTC.
-    // The mobile UI uses it for local wall time. Keep those fields intact,
-    // but convert explicit instants (and ISO date-only values) to local time.
     let wall_time = value.as_str().is_some_and(|s| {
         let s = s.trim();
         matches!(s.as_bytes().get(10), Some(b'T' | b't' | b' '))
             && s[11..].contains(':')
             && !s[11..].contains(['+', '-', 'Z', 'z'])
     });
-    // SAFETY: the libc calls receive an immutable time_t and a distinct,
-    // writable tm, read only after the function reports success.
+    // SAFETY: libc receives an immutable time_t and a distinct writable tm.
     let t = unsafe {
         let mut t = std::mem::MaybeUninit::<libc::tm>::uninit();
         let ptr = if wall_time {
@@ -63,6 +64,7 @@ fn clock(value: &Value) -> Result<(u32, u32, u32)> {
         (t.tm_hour * 60 + t.tm_min) as u32,
     ))
 }
+
 impl<'a> Rules<'a> {
     fn new(root: &'a Root, args: &Value) -> Result<Self> {
         let (_, day, minute) = clock(&args["departureTime"])?;
@@ -84,7 +86,7 @@ impl<'a> Rules<'a> {
                 })
                 .unwrap_or(0)
         };
-        let mut shut = HashSet::new();
+        let mut shut = FxHashSet::default();
         let windows = &root.buckets[bucket].rules;
         for (i, rule) in root.bans.iter().enumerate() {
             if !windows.is_empty()
@@ -132,58 +134,86 @@ impl<'a> Rules<'a> {
                 mask |= bit
             }
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as f64;
         Ok(Self {
             root,
             bucket,
             mask,
             vehicle,
             shut,
-            live: HashMap::new(),
-            dirty: vec![HashSet::new(); root.spans.len()],
+            live: FxHashMap::default(),
+            dirty: vec![FxHashSet::default(); root.spans.len()],
             now: clock(&args["departAt"])?,
+            now_ms,
         })
     }
-    fn apply_traffic(&mut self, cache: &Cache, data: &Value, leaves: &mut Vec<usize>) {
-        let Some(states) = data.as_object() else {
-            return;
-        };
-        for (segment, speed) in states {
-            let Some(kmh) = speed.as_f64().filter(|n| n.is_finite() && *n >= 0.) else {
-                continue;
-            };
-            let mut parts = segment.split('/').map(|s| s.parse::<u32>().ok());
-            let (Some(Some(leaf)), Some(Some(line)), Some(Some(dir @ 0..=1)), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            let Some(geom) = line.checked_mul(2).and_then(|n| n.checked_add(dir)) else {
-                continue;
-            };
-            let leaf = leaf as usize;
-            let Some(cell) = cache.cells.get(&leaf) else {
+
+    fn apply_parsed_traffic(
+        &mut self,
+        cache: &Cache,
+        parsed: Vec<(usize, u32, LiveState)>,
+        leaves: &mut Vec<usize>,
+    ) {
+        for (leaf, geom, state) in parsed {
+            let Some((cell, _, _)) = cache.cells.get(&leaf) else {
                 continue;
             };
             if !cell.edges.iter().any(|e| e.geom == geom) {
                 continue;
             }
-            if self.dirty[0].len() >= 24 && !self.dirty[0].contains(&leaf) {
-                continue;
-            }
-            self.live.insert((leaf, geom), kmh);
+            self.live.insert((leaf, geom), state);
             for (dirty, span) in self.dirty.iter_mut().zip(&self.root.spans) {
                 dirty.insert(leaf / span);
             }
             leaves.push(leaf);
         }
     }
-    pub fn traffic_cost(&self, leaf: usize, e: &Edge) -> u64 {
-        let base = self.cost(e);
-        match self.live.get(&(leaf, e.geom)) {
-            None => base,
-            Some(kmh) => base.max((f64::from(e.dm) * 3.6 / kmh.max(0.5)).round() as u64),
-        }
+
+    pub fn has_live(&self, leaf: usize, e: &Edge) -> bool {
+        self.live.contains_key(&(leaf, e.geom))
     }
+
+    /// Unified `live_blend.js` cost calculation:
+    /// - Closed road -> `None` (infinite cost / impassable).
+    /// - Confidence weighting with `exp(-ageSeconds / 60)` decay.
+    /// - Allows faster-than-freeflow (`factor < 1`).
+    /// - Clamps blended factor to `[0.25, 10.0]` and adds `penalty_ds`.
+    pub fn traffic_cost(&self, leaf: usize, e: &Edge) -> Option<u64> {
+        let base = self.cost(e);
+        let Some(state) = self.live.get(&(leaf, e.geom)) else {
+            return Some(base);
+        };
+        if state.closed {
+            return None;
+        }
+        let static_seconds = base as f64 / 10.0;
+        let factor = state.factor.or_else(|| {
+            let speed_mps = state.speed_mps?;
+            if static_seconds <= 0.0 {
+                return None;
+            }
+            let meters = state.meters.unwrap_or_else(|| f64::from(e.dm) / 10.0);
+            if !meters.is_finite() || meters <= 0.0 {
+                return None;
+            }
+            Some((meters / speed_mps.max(1.4)) / static_seconds)
+        });
+        let Some(factor) = factor.filter(|f| f.is_finite() && *f > 0.0) else {
+            return Some(base);
+        };
+        let mut confidence = state.confidence.clamp(0.0, 1.0);
+        if let Some(observed_at) = state.observed_at_ms.filter(|t| t.is_finite()) {
+            let age_s = ((self.now_ms - observed_at) / 1000.0).max(0.0);
+            confidence *= (-age_s / 60.0).exp();
+        }
+        let blended = (confidence * factor + (1.0 - confidence)).clamp(0.25, 10.0);
+        let weighted = (base as f64 * blended).round().max(1.0) as u64;
+        Some(weighted.saturating_add(state.penalty_ds))
+    }
+
     fn admits(&self, flags: u32, limit: u32) -> bool {
         if flags & self.mask != 0 {
             return false;
@@ -200,9 +230,11 @@ impl<'a> Rules<'a> {
                         .all(|(&max, v)| max == 0 || v <= max)
                 })
     }
+
     fn allowed(&self, e: &Edge) -> bool {
         self.admits(e.flags, e.limit) && !self.shut.contains(&e.ban)
     }
+
     pub fn cost(&self, e: &Edge) -> u64 {
         let factor = self.root.buckets[self.bucket]
             .factors
@@ -214,6 +246,7 @@ impl<'a> Rules<'a> {
         }
         ((u64::from(e.cost) * u64::from(factor) + 500) / 1000).max(1)
     }
+
     fn restrict(&self, hits: Vec<Snap>, extra: f64) -> Result<Vec<Snap>> {
         let n = hits.iter().take(8).take_while(|s| s.extra <= extra).count();
         let mut allowed = hits
@@ -232,12 +265,58 @@ impl<'a> Rules<'a> {
             .collect())
     }
 }
+
+fn parse_live_entries(
+    root: &Root,
+    json_data: &Value,
+    typed: Option<&FxHashMap<(u64, u64), LiveState>>,
+) -> Vec<(usize, u32, LiveState)> {
+    let mut out = Vec::new();
+    if let Some(map) = typed {
+        out.reserve(map.len());
+        for (&(leaf, geom), &state) in map {
+            let Ok(leaf_u) = usize::try_from(leaf) else {
+                continue;
+            };
+            let Ok(geom_u) = u32::try_from(geom) else {
+                continue;
+            };
+            if leaf_u < root.leaves.len() {
+                out.push((leaf_u, geom_u, state));
+            }
+        }
+    }
+    if let Some(states) = json_data.as_object() {
+        out.reserve(states.len());
+        for (segment, raw) in states {
+            let Some(state) = LiveState::from_json(raw) else {
+                continue;
+            };
+            let mut parts = segment.split('/').map(|s| s.parse::<u32>().ok());
+            let (Some(Some(leaf)), Some(Some(line)), Some(Some(dir @ 0..=1)), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Some(geom) = line.checked_mul(2).and_then(|n| n.checked_add(dir)) else {
+                continue;
+            };
+            let leaf_u = leaf as usize;
+            if leaf_u < root.leaves.len() {
+                out.push((leaf_u, geom, state));
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum Kind {
     Raw(Raw),
     Crossing,
     Shortcut(usize),
 }
+
 #[derive(Clone, Copy)]
 struct Link {
     from: u32,
@@ -245,10 +324,8 @@ struct Link {
     cost: u64,
     kind: Kind,
 }
-// Cache immutable child links, never a route or a live cost. Bucket
-// determines both class factors and bans. All remaining static access
-// restrictions participate in the key. Dirty traffic bypasses this table.
-#[derive(Hash, Eq, PartialEq)]
+
+#[derive(Clone, Hash, Eq, PartialEq)]
 struct ExpansionKey {
     level: usize,
     from: u32,
@@ -258,69 +335,511 @@ struct ExpansionKey {
     mask: u32,
     vehicle: [u32; 4],
 }
+
+/// True LRU shortcut expansion cache (replaces cliff-wipe `clear()`).
 #[derive(Default)]
 pub(super) struct Expansions {
-    paths: HashMap<ExpansionKey, Box<[Link]>>,
+    paths: FxHashMap<ExpansionKey, (Box<[Link]>, u64)>,
+    order: BTreeMap<u64, ExpansionKey>,
+    tick: u64,
     links: usize,
 }
+
 impl Expansions {
+    fn get(&mut self, key: &ExpansionKey) -> Option<Box<[Link]>> {
+        let old = self.paths.get(key)?.1;
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        self.order.remove(&old);
+        self.order.insert(t, key.clone());
+        let entry = self.paths.get_mut(key)?;
+        entry.1 = t;
+        Some(entry.0.clone())
+    }
+
     fn insert(&mut self, key: ExpansionKey, links: Vec<Link>) {
         if links.is_empty() || links.len() > 4096 {
             return;
         }
-        if self.paths.len() >= 1024 || self.links + links.len() > 16384 {
-            self.paths.clear();
-            self.links = 0;
+        if let Some((prev, prev_tick)) = self.paths.remove(&key) {
+            self.order.remove(&prev_tick);
+            self.links = self.links.saturating_sub(prev.len());
         }
+        while self.paths.len() >= 1024 || self.links + links.len() > 16384 {
+            let Some((&oldest_tick, oldest_key)) = self.order.iter().next() else {
+                break;
+            };
+            let k = oldest_key.clone();
+            self.order.remove(&oldest_tick);
+            if let Some((evicted, _)) = self.paths.remove(&k) {
+                self.links = self.links.saturating_sub(evicted.len());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
         self.links += links.len();
-        self.paths.insert(key, links.into_boxed_slice());
+        self.order.insert(t, key.clone());
+        self.paths.insert(key, (links.into_boxed_slice(), t));
     }
 }
 
 #[derive(Default)]
-struct Search {
+struct Frontier {
     queue: BinaryHeap<Reverse<(u64, u32)>>,
-    // Each node retains its original starting snap and best predecessor.
-    visited: HashMap<u32, (u64, usize, Option<Link>)>,
+    // Each node retains its best cost, endpoint index (start or end), and link.
+    visited: FxHashMap<u32, (u64, usize, Option<Link>)>,
 }
-impl Search {
-    fn relax(&mut self, to: u32, cost: u64, origin: usize, link: Option<Link>) {
-        if self.visited.get(&to).is_none_or(|prev| cost < prev.0) {
-            self.visited.insert(to, (cost, origin, link));
-            self.queue.push(Reverse((cost, to)));
+
+impl Frontier {
+    #[inline]
+    fn relax(&mut self, node: u32, cost: u64, endpoint: usize, link: Option<Link>) -> bool {
+        if self.visited.get(&node).is_none_or(|prev| cost < prev.0) {
+            self.visited.insert(node, (cost, endpoint, link));
+            self.queue.push(Reverse((cost, node)));
+            true
+        } else {
+            false
         }
     }
 }
+
 type Pair = (u32, u32);
 type Seed = (u32, u64);
+
 struct Path {
-    cost: u64,
+    unpenalized_cost: u64,
     start: usize,
     end: usize,
     links: Vec<Link>,
     same: bool,
 }
+
 enum Area<'a> {
-    Query(&'a [HashSet<usize>]),
+    Query(&'a [FxHashSet<usize>]),
     Child(usize, usize),
 }
+
 impl Graph {
+    /// Prefetch all raw cells and hierarchy overlays needed by a query area in
+    /// one multiplexed HTTP/2 wave before running Dijkstra.
+    fn prefetch_area(&self, rules: &Rules, area: &Area, cancel: Option<&CancelToken>) -> Result<()> {
+        if !self.remote {
+            return Ok(());
+        }
+        let Area::Query(sets) = area else {
+            return Ok(());
+        };
+        let top = self.root.spans.len();
+        let mut pending = Vec::new();
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            for &leaf in &sets[0] {
+                if !cache.cells.contains_key(&leaf) {
+                    if let Some(l) = self.root.leaves.get(leaf) {
+                        pending.push(l.cell);
+                    }
+                }
+            }
+            for level in 1..top {
+                for &id in &sets[level] {
+                    if !cache.overlays.contains_key(&(level, id, rules.bucket)) {
+                        if let Some(p) = self
+                            .root
+                            .overlays
+                            .get(level - 1)
+                            .and_then(|v| v.get(id))
+                            .and_then(|v| v.get(rules.bucket))
+                        {
+                            pending.push(*p);
+                        }
+                    }
+                }
+            }
+            if !self.root.sliced && !cache.overlays.contains_key(&(top, 0, rules.bucket)) {
+                if let Some(p) = self
+                    .root
+                    .overlays
+                    .get(top - 1)
+                    .and_then(|v| v.first())
+                    .and_then(|v| v.get(rules.bucket))
+                {
+                    pending.push(*p);
+                }
+            }
+        }
+        self.prefetch(pending, cancel)
+    }
+
     fn shortest(
         &self,
         rules: &Rules,
         area: Area,
         starts: &[Seed],
         ends: &[Seed],
-        penalties: &HashSet<Pair>,
+        penalties: &FxHashSet<Pair>,
         bound: u64,
+        cancel: Option<&CancelToken>,
     ) -> Result<Option<Path>> {
-        let mut s = Search::default();
+        self.prefetch_area(rules, &area, cancel)?;
+        let can_bidirectional = matches!(area, Area::Child(..)) || !self.root.sliced;
+        if can_bidirectional {
+            self.shortest_bidirectional(rules, area, starts, ends, penalties, bound, cancel)
+        } else {
+            self.shortest_forward(rules, area, starts, ends, penalties, bound, cancel)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shortest_bidirectional(
+        &self,
+        rules: &Rules,
+        area: Area,
+        starts: &[Seed],
+        ends: &[Seed],
+        penalties: &FxHashSet<Pair>,
+        bound: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Path>> {
+        let mut fwd = Frontier::default();
+        let mut bwd = Frontier::default();
+        let mut best = bound;
+        let mut meeting: Option<(u32, usize, usize)> = None;
+
+        for (i, &(node, cost)) in starts.iter().enumerate() {
+            if cost < best {
+                fwd.relax(node, cost, i, None);
+            }
+        }
+        for (i, &(node, cost)) in ends.iter().enumerate() {
+            if cost < best {
+                bwd.relax(node, cost, i, None);
+                if let Some(&(fc, start_i, _)) = fwd.visited.get(&node) {
+                    let total = fc.saturating_add(cost);
+                    if total < best {
+                        best = total;
+                        meeting = Some((node, start_i, i));
+                    }
+                }
+            }
+        }
+
+        // Precompute incoming edges for active raw cells once (exact coverage).
+        let top = self.root.spans.len();
+        let mut raw_rev: FxHashMap<u32, Vec<(u32, Raw, u64)>> = FxHashMap::default();
+        match area {
+            Area::Child(0, id) => {
+                let cell = self.cell(id)?;
+                for (edge_idx, e) in cell.edges.iter().enumerate() {
+                    if self.root.leaf(e.to) != id || !rules.allowed(e) {
+                        continue;
+                    }
+                    let Some(w) = rules.traffic_cost(id, e) else {
+                        continue;
+                    };
+                    raw_rev
+                        .entry(e.to)
+                        .or_default()
+                        .push((e.from, Raw { leaf: id, edge: edge_idx }, w));
+                }
+            }
+            Area::Query(sets) => {
+                for &leaf in &sets[0] {
+                    let cell = self.cell(leaf)?;
+                    for (edge_idx, e) in cell.edges.iter().enumerate() {
+                        if !rules.allowed(e) {
+                            continue;
+                        }
+                        let Some(w) = rules.traffic_cost(leaf, e) else {
+                            continue;
+                        };
+                        raw_rev.entry(e.to).or_default().push((
+                            e.from,
+                            Raw {
+                                leaf,
+                                edge: edge_idx,
+                            },
+                            w,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Active overlay list for backward search (when `!self.root.sliced`).
+        let mut bwd_overlays: Vec<(usize, Arc<Overlay>)> = Vec::new();
+        match area {
+            Area::Child(level, id) if level > 0 => {
+                bwd_overlays.push((level, self.overlay(level, id, rules.bucket)?));
+            }
+            Area::Query(sets) => {
+                for level in 1..top {
+                    for &id in &sets[level] {
+                        let rep_leaf = id * self.root.spans[level];
+                        bwd_overlays.push((level, self.overlay(level, rep_leaf, rules.bucket)?));
+                    }
+                }
+                if top > 0 {
+                    bwd_overlays.push((top, self.overlay(top, 0, rules.bucket)?));
+                }
+            }
+            _ => {}
+        }
+
+        let mut pops = 0u32;
+        loop {
+            if pops & 255 == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(CANCELLED_ERR.into());
+            }
+            pops = pops.wrapping_add(1);
+            let (Some(&Reverse((fc, _))), Some(&Reverse((bc, _)))) =
+                (fwd.queue.peek(), bwd.queue.peek())
+            else {
+                break;
+            };
+            if fc.saturating_add(bc) >= best {
+                break;
+            }
+            if fc <= bc {
+                let Some(Reverse((cost, node))) = fwd.queue.pop() else {
+                    break;
+                };
+                let (known, origin, _) = fwd.visited[&node];
+                if cost != known || cost >= best {
+                    continue;
+                }
+                let leaf = self.root.leaf(node);
+                let levels = match area {
+                    Area::Child(level, _) => level..=level,
+                    Area::Query(_) => 0..=top,
+                };
+                for level in levels {
+                    if let Area::Query(sets) = area {
+                        if level < top && !sets[level].contains(&(leaf / self.root.spans[level])) {
+                            continue;
+                        }
+                    }
+                    if level == 0 {
+                        let cell = self.cell(leaf)?;
+                        for edge in cell.row(node) {
+                            let e = &cell.edges[edge];
+                            if matches!(area, Area::Child(_, id) if self.root.leaf(e.to) != id)
+                                || !rules.allowed(e)
+                            {
+                                continue;
+                            }
+                            let Some(w) = rules.traffic_cost(leaf, e) else {
+                                continue;
+                            };
+                            let paid = if penalties.contains(&(node, e.to)) {
+                                (w * 13 + 5) / 10
+                            } else {
+                                w
+                            };
+                            let nc = cost.saturating_add(paid);
+                            if nc < best {
+                                let link = Link {
+                                    from: node,
+                                    to: e.to,
+                                    cost: w,
+                                    kind: Kind::Raw(Raw { leaf, edge }),
+                                };
+                                if fwd.relax(e.to, nc, origin, Some(link)) {
+                                    if let Some(&(other_c, end_i, _)) = bwd.visited.get(&e.to) {
+                                        let total = nc.saturating_add(other_c);
+                                        if total < best {
+                                            best = total;
+                                            meeting = Some((e.to, origin, end_i));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let graph = self.overlay(level, leaf, rules.bucket)?;
+                        for e in graph.row(node) {
+                            if e.clique
+                                && rules.dirty[level - 1]
+                                    .contains(&(leaf / self.root.spans[level - 1]))
+                                || !e.clique && rules.dirty[0].contains(&leaf)
+                            {
+                                continue;
+                            }
+                            if !rules.admits(e.flags, e.limit) {
+                                continue;
+                            }
+                            let w = u64::from(e.cost);
+                            let paid = if penalties.contains(&(node, e.to)) {
+                                (w * 13 + 5) / 10
+                            } else {
+                                w
+                            };
+                            let nc = cost.saturating_add(paid);
+                            if nc < best {
+                                let kind = if e.clique {
+                                    Kind::Shortcut(level)
+                                } else {
+                                    Kind::Crossing
+                                };
+                                let link = Link {
+                                    from: node,
+                                    to: e.to,
+                                    cost: w,
+                                    kind,
+                                };
+                                if fwd.relax(e.to, nc, origin, Some(link)) {
+                                    if let Some(&(other_c, end_i, _)) = bwd.visited.get(&e.to) {
+                                        let total = nc.saturating_add(other_c);
+                                        if total < best {
+                                            best = total;
+                                            meeting = Some((e.to, origin, end_i));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let Some(Reverse((cost, node))) = bwd.queue.pop() else {
+                    break;
+                };
+                let (known, end_i, _) = bwd.visited[&node];
+                if cost != known || cost >= best {
+                    continue;
+                }
+                if let Some(incoming) = raw_rev.get(&node) {
+                    for &(from, raw, w) in incoming {
+                        let paid = if penalties.contains(&(from, node)) {
+                            (w * 13 + 5) / 10
+                        } else {
+                            w
+                        };
+                        let nc = cost.saturating_add(paid);
+                        if nc < best {
+                            let link = Link {
+                                from,
+                                to: node,
+                                cost: w,
+                                kind: Kind::Raw(raw),
+                            };
+                            if bwd.relax(from, nc, end_i, Some(link)) {
+                                if let Some(&(other_c, start_i, _)) = fwd.visited.get(&from) {
+                                    let total = other_c.saturating_add(nc);
+                                    if total < best {
+                                        best = total;
+                                        meeting = Some((from, start_i, end_i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &(level, ref graph) in &bwd_overlays {
+                    for e in graph.rev_row(node) {
+                        let from_leaf = self.root.leaf(e.from);
+                        if let Area::Query(sets) = area {
+                            if level < top
+                                && !sets[level].contains(&(from_leaf / self.root.spans[level]))
+                            {
+                                continue;
+                            }
+                        }
+                        if e.clique
+                            && rules.dirty[level - 1]
+                                .contains(&(from_leaf / self.root.spans[level - 1]))
+                            || !e.clique && rules.dirty[0].contains(&from_leaf)
+                        {
+                            continue;
+                        }
+                        if !rules.admits(e.flags, e.limit) {
+                            continue;
+                        }
+                        let w = u64::from(e.cost);
+                        let paid = if penalties.contains(&(e.from, node)) {
+                            (w * 13 + 5) / 10
+                        } else {
+                            w
+                        };
+                        let nc = cost.saturating_add(paid);
+                        if nc < best {
+                            let kind = if e.clique {
+                                Kind::Shortcut(level)
+                            } else {
+                                Kind::Crossing
+                            };
+                            let link = Link {
+                                from: e.from,
+                                to: node,
+                                cost: w,
+                                kind,
+                            };
+                            if bwd.relax(e.from, nc, end_i, Some(link)) {
+                                if let Some(&(other_c, start_i, _)) = fwd.visited.get(&e.from) {
+                                    let total = other_c.saturating_add(nc);
+                                    if total < best {
+                                        best = total;
+                                        meeting = Some((e.from, start_i, end_i));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((meet, start, end)) = meeting else {
+            return Ok(None);
+        };
+        let mut links = Vec::new();
+        let mut cur = meet;
+        while let Some(link) = fwd.visited[&cur].2 {
+            links.push(link);
+            cur = link.from;
+        }
+        links.reverse();
+        cur = meet;
+        while let Some(link) = bwd.visited[&cur].2 {
+            links.push(link);
+            cur = link.to;
+        }
+        let unpenalized_cost = starts[start]
+            .1
+            .saturating_add(ends[end].1)
+            .saturating_add(links.iter().fold(0u64, |acc, l| acc.saturating_add(l.cost)));
+        Ok(Some(Path {
+            unpenalized_cost,
+            start,
+            end,
+            links,
+            same: false,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shortest_forward(
+        &self,
+        rules: &Rules,
+        area: Area,
+        starts: &[Seed],
+        ends: &[Seed],
+        penalties: &FxHashSet<Pair>,
+        bound: u64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Option<Path>> {
+        let mut s = Frontier::default();
         for (i, &(node, cost)) in starts.iter().enumerate() {
             s.relax(node, cost, i, None);
         }
         let mut best = bound;
         let mut winner = None;
+        let mut pops = 0u32;
         while let Some(Reverse((cost, node))) = s.queue.pop() {
+            if pops & 255 == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(CANCELLED_ERR.into());
+            }
+            pops = pops.wrapping_add(1);
             if cost >= best {
                 break;
             }
@@ -338,7 +857,7 @@ impl Graph {
                 continue;
             }
             let leaf = self.root.leaf(node);
-            let push = |s: &mut Search, to, w, kind| {
+            let push = |s: &mut Frontier, to, w, kind| {
                 let paid = if penalties.contains(&(node, to)) {
                     (w * 13 + 5) / 10
                 } else {
@@ -355,7 +874,7 @@ impl Graph {
                             cost: w,
                             kind,
                         }),
-                    )
+                    );
                 }
             };
             let top = self.root.spans.len();
@@ -373,24 +892,19 @@ impl Graph {
                     let cell = self.cell(leaf)?;
                     for edge in cell.row(node) {
                         let e = &cell.edges[edge];
-                        if matches!(area,Area::Child(_,id) if self.root.leaf(e.to)!=id)
+                        if matches!(area, Area::Child(_, id) if self.root.leaf(e.to) != id)
                             || !rules.allowed(e)
                         {
                             continue;
                         }
-                        push(
-                            &mut s,
-                            e.to,
-                            rules.traffic_cost(leaf, e),
-                            Kind::Raw(Raw { leaf, edge }),
-                        );
+                        let Some(w) = rules.traffic_cost(leaf, e) else {
+                            continue;
+                        };
+                        push(&mut s, e.to, w, Kind::Raw(Raw { leaf, edge }));
                     }
                 } else {
                     let graph = self.overlay(level, leaf, rules.bucket)?;
                     for e in graph.row(node) {
-                        // A shortcut priced before a slowdown cannot bypass the
-                        // updated child graph. Crossings from dirty raw cells
-                        // must also use that cell's live metric.
                         if e.clique
                             && rules.dirty[level - 1].contains(&(leaf / self.root.spans[level - 1]))
                             || !e.clique && rules.dirty[0].contains(&leaf)
@@ -419,26 +933,38 @@ impl Graph {
             node = link.from;
         }
         links.reverse();
+        let unpenalized_cost = starts[start]
+            .1
+            .saturating_add(ends[end].1)
+            .saturating_add(links.iter().fold(0u64, |acc, l| acc.saturating_add(l.cost)));
         Ok(Some(Path {
-            cost: best,
+            unpenalized_cost,
             start,
             end,
             links,
             same: false,
         }))
     }
-    /// Expand one hierarchy level at a time. Independent shortcuts
-    /// share a range-fetch wave, with direct graph reads still available
-    /// when the batch's memory budget is exhausted.
-    fn unpack(&self, rules: &Rules, links: &[Link]) -> Result<Vec<Raw>> {
+
+    /// Expand one hierarchy level at a time. Independent shortcuts share an
+    /// async HTTP/2 range-fetch wave.
+    fn unpack(
+        &self,
+        rules: &Rules,
+        links: &[Link],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<Raw>> {
         let mut current = links.to_vec();
         while current
             .iter()
             .any(|link| !matches!(link.kind, Kind::Raw(_)))
         {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(CANCELLED_ERR.into());
+            }
             let mut pending = Vec::new();
             if self.remote {
-                let cache = self.cache.borrow();
+                let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 for edge in &current {
                     let leaf = self.root.leaf(edge.from);
                     match edge.kind {
@@ -461,7 +987,7 @@ impl Graph {
                     }
                 }
             }
-            self.prefetch(pending)?;
+            self.prefetch(pending, cancel)?;
             let mut expanded = Vec::with_capacity(current.len());
             for edge in current {
                 let leaf = self.root.leaf(edge.from);
@@ -492,8 +1018,14 @@ impl Graph {
                             vehicle: rules.vehicle,
                         };
                         if rules.live.is_empty() {
-                            if let Some(saved) = self.cache.borrow().expansions.paths.get(&key) {
-                                expanded.extend_from_slice(saved);
+                            if let Some(saved) = self
+                                .cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .expansions
+                                .get(&key)
+                            {
+                                expanded.extend_from_slice(&saved);
                                 if expanded.len() > 500_000 {
                                     return Err("Too many route segments".into());
                                 }
@@ -506,16 +1038,21 @@ impl Graph {
                                 Area::Child(level - 1, leaf),
                                 &[(edge.from, 0)],
                                 &[(edge.to, 0)],
-                                &HashSet::new(),
+                                &FxHashSet::default(),
                                 edge.cost + 1,
+                                cancel,
                             )?
                             .ok_or("Cannot recover a permitted route shortcut")?;
-                        if path.cost != edge.cost {
+                        if path.unpenalized_cost != edge.cost {
                             return Err("Route shortcut weight mismatch".into());
                         }
                         expanded.extend_from_slice(&path.links);
                         if rules.live.is_empty() {
-                            self.cache.borrow_mut().expansions.insert(key, path.links);
+                            self.cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .expansions
+                                .insert(key, path.links);
                         }
                     }
                 }
@@ -533,13 +1070,31 @@ impl Graph {
             })
             .collect())
     }
-    pub(super) fn route(&self, args: &Value) -> Result<Value> {
+
+    pub(super) fn route(
+        &self,
+        args: &Value,
+        typed_live: Option<&FxHashMap<(u64, u64), LiveState>>,
+        embed_mesh_json: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(Value, Vec<MeshEdge>)> {
         let mut rules = Rules::new(&self.root, args)?;
         let from = Point::parse(&args["from"])?;
         let to = Point::parse(&args["to"])?;
         let mut leaves = self.candidates(from);
         let ends = self.candidates(to);
-        self.prefetch_cells(leaves.iter().chain(&ends).copied(), true)?;
+        let live_entries = parse_live_entries(&self.root, &args["_live"], typed_live);
+        // Prefetch endpoint cells+geom AND all live-referenced leaves (cells only)
+        // BEFORE calling `apply_parsed_traffic` so cold-route live traffic is never dropped.
+        self.prefetch_cells(leaves.iter().chain(&ends).copied(), true, cancel)?;
+        if !live_entries.is_empty() {
+            self.prefetch_cells_ext(
+                live_entries.iter().map(|&(leaf, _, _)| leaf),
+                true,
+                false,
+                cancel,
+            )?;
+        }
         let accuracy = args["accuracyMeters"]
             .as_f64()
             .unwrap_or(0.)
@@ -548,8 +1103,11 @@ impl Graph {
         let end = rules.restrict(self.matches(to, &ends)?, 25.)?;
         leaves.extend(ends);
         leaves.extend(start.iter().map(|s| self.root.leaf(s.edge.to)));
-        rules.apply_traffic(&self.cache.borrow(), &args["_live"], &mut leaves);
-        let contexts: Vec<_> = self
+        {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            rules.apply_parsed_traffic(&cache, live_entries, &mut leaves);
+        }
+        let contexts: Vec<FxHashSet<usize>> = self
             .root
             .spans
             .iter()
@@ -569,23 +1127,22 @@ impl Graph {
         };
         let starts: Vec<_> = start
             .iter()
-            .map(|s| {
-                (
+            .filter_map(|s| {
+                let c = rules.traffic_cost(s.raw.leaf, &s.edge)?;
+                Some((
                     s.edge.to,
-                    (rules.traffic_cost(s.raw.leaf, &s.edge) as f64 * (1. - s.ratio)).round()
-                        as u64
-                        + penalty(s, true),
-                )
+                    (c as f64 * (1. - s.ratio)).round() as u64 + penalty(s, true),
+                ))
             })
             .collect();
         let ends: Vec<_> = end
             .iter()
-            .map(|s| {
-                (
+            .filter_map(|s| {
+                let c = rules.traffic_cost(s.raw.leaf, &s.edge)?;
+                Some((
                     s.edge.from,
-                    (rules.traffic_cost(s.raw.leaf, &s.edge) as f64 * s.ratio).round() as u64
-                        + penalty(s, false),
-                )
+                    (c as f64 * s.ratio).round() as u64 + penalty(s, false),
+                ))
             })
             .collect();
         let mut direct = None;
@@ -593,25 +1150,25 @@ impl Graph {
         for (i, a) in start.iter().enumerate() {
             for (j, b) in end.iter().enumerate() {
                 if a.raw.leaf == b.raw.leaf && a.raw.edge == b.raw.edge && a.ratio <= b.ratio {
-                    let cost = (rules.traffic_cost(a.raw.leaf, &a.edge) as f64
-                        * (b.ratio - a.ratio))
-                        .round() as u64
-                        + penalty(a, true)
-                        + penalty(b, false);
-                    if cost < limit {
-                        direct = Some(Path {
-                            cost,
-                            start: i,
-                            end: j,
-                            links: vec![],
-                            same: true,
-                        });
-                        limit = cost;
+                    if let Some(edge_cost) = rules.traffic_cost(a.raw.leaf, &a.edge) {
+                        let cost = (edge_cost as f64 * (b.ratio - a.ratio)).round() as u64
+                            + penalty(a, true)
+                            + penalty(b, false);
+                        if cost < limit {
+                            direct = Some(Path {
+                                unpenalized_cost: cost,
+                                start: i,
+                                end: j,
+                                links: vec![],
+                                same: true,
+                            });
+                            limit = cost;
+                        }
                     }
                 }
             }
         }
-        let mut penalties = HashSet::new();
+        let mut penalties = FxHashSet::default();
         let best = self
             .shortest(
                 &rules,
@@ -620,15 +1177,25 @@ impl Graph {
                 &ends,
                 &penalties,
                 limit,
+                cancel,
             )?
             .or(direct)
             .ok_or("No route found for this vehicle and avoidance profile")?;
-        let render = |path: &Path| -> Result<Value> {
-            let raw = self.unpack(&rules, &path.links)?;
-            self.prefetch_cells(raw.iter().map(|r| r.leaf), false)?;
-            self.directions(&rules, &start[path.start], &end[path.end], &raw, path.same)
+        let render = |path: &Path, is_primary: bool| -> Result<(Value, Vec<MeshEdge>)> {
+            let raw = self.unpack(&rules, &path.links, cancel)?;
+            self.prefetch_cells(raw.iter().map(|r| r.leaf), false, cancel)?;
+            self.directions(
+                &rules,
+                &start[path.start],
+                &end[path.end],
+                &raw,
+                path.same,
+                is_primary,
+                is_primary && embed_mesh_json,
+                cancel,
+            )
         };
-        let primary = render(&best)?;
+        let (primary, mesh_edges) = render(&best, true)?;
         let mut alternatives = Vec::new();
         if !best.same {
             penalties.extend(best.links.iter().map(|l| (l.from, l.to)));
@@ -640,22 +1207,28 @@ impl Graph {
                     &ends,
                     &penalties,
                     u64::MAX,
+                    cancel,
                 )?
                 else {
                     break;
                 };
+                // Count overlap BEFORE mutating penalties, and compare
+                // unpenalized costs against the 1.6x (8/5) gate.
                 let used = alt
                     .links
                     .iter()
-                    .filter(|l| !penalties.insert((l.from, l.to)))
+                    .filter(|l| penalties.contains(&(l.from, l.to)))
                     .count();
                 if alt.links.is_empty()
                     || used * 5 > alt.links.len() * 4
-                    || alt.cost.saturating_mul(5) > best.cost.saturating_mul(8)
+                    || alt.unpenalized_cost.saturating_mul(5)
+                        > best.unpenalized_cost.saturating_mul(8)
                 {
                     continue;
                 }
-                alternatives.push(render(&alt)?);
+                penalties.extend(alt.links.iter().map(|l| (l.from, l.to)));
+                let (alt_value, _) = render(&alt, false)?;
+                alternatives.push(alt_value);
             }
         }
         let live = if rules.live.is_empty() {
@@ -663,8 +1236,9 @@ impl Graph {
         } else {
             json!({"provider":"pulsemesh","states":rules.live.len(),"applied":primary["liveApplied"],"adjustedSeconds":primary["adjustedSeconds"]})
         };
-        Ok(
+        Ok((
             json!({"profile":self.root.profile,"primary":primary,"alternatives":alternatives,"live":live}),
-        )
+            mesh_edges,
+        ))
     }
 }

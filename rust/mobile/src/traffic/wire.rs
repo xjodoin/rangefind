@@ -42,17 +42,24 @@ pub(super) fn topic(epoch: &[u8; 8], (x, y): Cell, window: u64) -> String {
         shard
     )
 }
-pub(super) fn topics(epoch: &[u8; 8], zones: &BTreeSet<Cell>, now: u64) -> Vec<String> {
-    let mut windows = vec![now / 300];
+pub(super) fn topic_windows(now: u64) -> ([u64; 3], usize) {
+    let mut windows = [0u64; 3];
+    let mut len = 1;
+    windows[0] = now / 300;
     if now % 300 < 30 {
-        windows.push((now / 300).saturating_sub(1))
+        windows[len] = (now / 300).saturating_sub(1);
+        len += 1;
     }
     if now % 300 >= 270 {
-        windows.push(now / 300 + 1)
+        windows[len] = now / 300 + 1;
+        len += 1;
     }
-    let mut topics = vec![];
+    (windows, len)
+}
+pub(super) fn topics_for(epoch: &[u8; 8], zones: &BTreeSet<Cell>, windows: &[u64]) -> Vec<String> {
+    let mut topics = Vec::with_capacity(windows.len() * zones.len() * 16);
     let prefix = hex::encode(epoch);
-    for window in windows {
+    for &window in windows {
         for (x, y) in zones {
             for shard in 0..16 {
                 topics.push(format!(
@@ -62,6 +69,11 @@ pub(super) fn topics(epoch: &[u8; 8], zones: &BTreeSet<Cell>, now: u64) -> Vec<S
         }
     }
     topics
+}
+#[cfg(test)]
+pub(super) fn topics(epoch: &[u8; 8], zones: &BTreeSet<Cell>, now: u64) -> Vec<String> {
+    let (windows, len) = topic_windows(now);
+    topics_for(epoch, zones, &windows[..len])
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Detail {

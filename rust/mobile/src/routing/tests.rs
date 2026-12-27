@@ -196,9 +196,9 @@ fn offline_route_directions_snap_mesh_and_cleanup() -> Result<()> {
     assert_eq!(p["_meshEdges"][1]["segment"], "0/1/0");
     // Simulate a long trip that triggered cache trimming. Local
     // traffic still applies without fetching road segments again.
-    engine.current()?.cache.borrow_mut().decoded_bytes = 17 << 20;
+    engine.current()?.cache.lock().unwrap().decoded_bytes = 17 << 20;
     engine.call("snap", &request()["from"])?;
-    assert_eq!(engine.current()?.cache.borrow().requests, 0);
+    assert_eq!(engine.current()?.cache.lock().unwrap().requests, 0);
     assert!(engine.segment(0, 2).is_some());
     args["_live"] = json!({"0/1/0":10});
     let live = engine.call("route", &args)?;
@@ -257,14 +257,14 @@ fn departure_windows_and_vehicle_exemptions() -> Result<()> {
     let f = Fixture::new();
     let mut engine = Routing::default();
     f.open(&mut engine)?;
-    let graph = engine.graph.as_mut().unwrap();
+    let graph = Arc::get_mut(engine.graph.as_mut().unwrap()).unwrap();
     graph.cell(0)?;
     {
         // One bridge subject to a weekday peak closure and a slower
         // afternoon speed limit on winter Mondays. Day bits in the
         // bucket start on Sunday, speed signs count from Monday.
-        let mut cache = graph.cache.borrow_mut();
-        let cell = Rc::get_mut(cache.cells.get_mut(&0).unwrap()).unwrap();
+        let mut cache = graph.cache.lock().unwrap();
+        let cell = Arc::get_mut(&mut cache.cells.get_mut(&0).unwrap().0).unwrap();
         cell.edges[1].ban = 1;
         cell.edges[1].condition = 1;
     }
@@ -340,7 +340,7 @@ fn shared_members_expose_only_matching_streams() -> Result<()> {
         let geom = Geometry::read(&data, 9, profile)?;
         for (i, lat) in expected.into_iter().enumerate() {
             let line = geom.oriented((i as u32) * 2 + 1)?;
-            assert_eq!((line[0].0, line[1].0), (f64::from(lat + 1), f64::from(lat)));
+            assert_eq!((line[0].0[0], line[1].0[0]), (lat + 1, lat));
         }
         assert!(geom.points(8).is_err());
     }
@@ -384,12 +384,12 @@ fn compact_single_read_survives_geometry_first_lookup_and_trim() -> Result<()> {
     let mut engine = Routing::default();
     fixture.open(&mut engine)?;
     assert_eq!(engine.locate(0, 2, 4095)?, (45.008, -73.));
-    assert_eq!(engine.current()?.cache.borrow().requests, 1);
+    assert_eq!(engine.current()?.cache.lock().unwrap().requests, 1);
     let route = engine.call("route", &request())?;
     assert_eq!(route["primary"]["seconds"], 80.);
-    engine.current()?.cache.borrow_mut().decoded_bytes = 17 << 20;
+    engine.current()?.cache.lock().unwrap().decoded_bytes = 17 << 20;
     assert_eq!(engine.locate(0, 4, 4095)?, (45.012, -73.));
-    assert_eq!(engine.current()?.cache.borrow().requests, 0);
+    assert_eq!(engine.current()?.cache.lock().unwrap().requests, 0);
     let mut limited = request();
     limited["avoid"] = json!({"tolls":true});
     assert!(engine.call("route", &limited).is_err());
@@ -401,7 +401,8 @@ fn predictive_shortcuts_preserve_negative_deltas_and_access() -> Result<()> {
     let data: &[u8] = &[
         82, 70, 82, 79, 4, 1, 0, 2, 0, 1, 3, 2, 2, 20, 7, 3, 1, 9, 0, 1, 0, 3, 1,
     ];
-    let overlay = Overlay::read(data, false, 2)?;
+    let mut pred = Vec::new();
+    let overlay = Overlay::read(data, false, 2, &mut pred)?;
     let e = overlay.row(0)[0];
     assert_eq!(
         (e.to, e.cost, e.clique, e.limit, e.flags),
@@ -409,15 +410,52 @@ fn predictive_shortcuts_preserve_negative_deltas_and_access() -> Result<()> {
     );
     assert_eq!(overlay.row(0)[1].cost, 5);
     assert_eq!(overlay.row(1)[0].cost, 8);
-    assert!(Overlay::read(&data[..data.len() - 1], false, 2).is_err());
+    assert_eq!(overlay.rev_row(1)[0].from, 0);
+    assert!(Overlay::read(&data[..data.len() - 1], false, 2, &mut pred).is_err());
     let slice = Overlay::read(
         &[
             82, 70, 84, 83, 2, 1, 0, 2, 3, 8, 2, 2, 20, 7, 3, 1, 9, 0, 1, 1, 0, 3, 1,
         ],
         true,
         10,
+        &mut pred,
     )?;
     assert_eq!(slice.row(9)[0].cost, 8);
     assert_eq!(slice.row(8)[1].to, 8);
+    Ok(())
+}
+
+#[test]
+fn live_blend_supports_faster_confidence_decay_closure_and_cold_prefetch() -> Result<()> {
+    let f = Fixture::new();
+    let mut engine = Routing::default();
+    f.open(&mut engine)?;
+    let mut args = request();
+    args["_live"] = json!({"0/1/0": {"factor": 0.5, "confidence": 1.0}});
+    let fast = engine.call("route", &args)?;
+    assert_eq!(fast["primary"]["adjustedSeconds"], 60.);
+    assert_eq!(fast["live"]["applied"], 1);
+    args["_live"] = json!({"0/1/0": {"factor": 2.0, "confidence": 0.5}});
+    let blended = engine.call("route", &args)?;
+    assert_eq!(blended["primary"]["adjustedSeconds"], 100.);
+    args["_live"] = json!({"0/1/0": {"factor": 99.0, "confidence": 1.0}});
+    assert_eq!(engine.call("route", &args)?["primary"]["adjustedSeconds"], 440.);
+    args["_live"] = json!({"0/1/0": {"factor": 0.05, "confidence": 1.0}});
+    assert_eq!(engine.call("route", &args)?["primary"]["adjustedSeconds"], 50.);
+    let old_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64
+        - 600_000.0;
+    args["_live"] = json!({"0/1/0": {"factor": 5.0, "confidence": 1.0, "observedAt": old_ms}});
+    let stale = engine.call("route", &args)?;
+    let stale_s = stale["primary"]["adjustedSeconds"]
+        .as_f64()
+        .unwrap_or_else(|| stale["primary"]["seconds"].as_f64().unwrap());
+    assert!(stale_s < 80.5, "expected decay back to ~80s, got {stale_s}");
+    args["_live"] = json!({"0/1/0": {"closed": true}});
+    assert!(engine.call("route", &args).is_err());
+    args["_live"] = json!({"0/1/0": {"factor": 1.0, "penaltySeconds": 15}});
+    assert_eq!(engine.call("route", &args)?["primary"]["adjustedSeconds"], 95.);
     Ok(())
 }
