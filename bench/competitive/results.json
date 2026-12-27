@@ -1,0 +1,178 @@
+{
+  "measuredAt": "2026-12-27T13:29:21.665Z",
+  "corpus": "frwiki",
+  "corpusSHA256": "87fae8115c0f2eb9cfb1fa16e4a205ec1656fc5166df998eb5b324d219f2264c",
+  "docs": 10000,
+  "queries": 300,
+  "mode": "browser",
+  "oramaBoost": {
+    "title": 5,
+    "body": 1
+  },
+  "miniSearchBoost": {
+    "title": 5,
+    "body": 1
+  },
+  "versions": {
+    "rangefind": "1.7.1",
+    "pagefind": "1.5.2",
+    "minisearch": "7.3.0",
+    "flexsearch": "0.8.212",
+    "orama": "3.1.18"
+  },
+  "cpu": "Apple M4 Pro",
+  "node": "v24.10.0",
+  "browsers": {
+    "rangefind_pagefind_orama": "149.0.7827.55",
+    "minisearch_flexsearch": "160.0.8195.19"
+  },
+  "notes": [
+    "Rangefind 2.0 runs zero-WASM via deduplicated single-language FR RFBT v3 compact browser buckets (0 .wasm requests, 1 manifest.min.json request, 0 manifest.json requests).",
+    "Rangefind 2.0 and Pagefind 1.5.2 were measured across all 300 queries in Chromium 149.0.7827.55.",
+    "MiniSearch 7.3.0, FlexSearch 0.8.212, and Orama 3.1.18 were measured on the same 30-query subset due to full-index cold download costs (35.13 MB, 145.19 MB, and 231.15 MB raw per cold page).",
+    "MiniSearch and Orama used fair title:5, body:1 boosts; FlexSearch used its Document index with title and body fields merged title-first.",
+    "Byte size labels in MB/KB use binary MiB/KiB (1024-based) matching bench/competitive/run.mjs output."
+  ],
+  "engines": {
+    "rangefind": {
+      "queryMode": "browser (http-range, browserText zero-WASM)",
+      "queriesMeasured": 300,
+      "measuredAt": "2026-12-27T13:02:03.828Z",
+      "browser": "149.0.7827.55",
+      "buildMs": 1030.4,
+      "indexBytes": {
+        "raw": 23632578,
+        "gzip": 23521575
+      },
+      "indexMB": 22.54,
+      "indexGzipMB": 22.43,
+      "coldMsP50": 21.1,
+      "coldMsP95": 43.3,
+      "warmMsP50": 0.1,
+      "warmMsP95": 0.2,
+      "coldRequestsP50": 11,
+      "coldRequestsP95": 17,
+      "coldBytesRawP50": 193501,
+      "coldBytesRawP95": 230646,
+      "coldBytesGzipP50": 110694,
+      "coldBytesGzipP95": 147742,
+      "coldBytesBrotliP50": 108560,
+      "coldBytesBrotliP95": 145407,
+      "recall10": 1,
+      "mrr10": 0.9928,
+      "ndcg10": 0.9946
+    },
+    "pagefind": {
+      "queryMode": "browser (fragment-wasm)",
+      "queriesMeasured": 300,
+      "measuredAt": "2026-12-27T05:01:42.360Z",
+      "browser": "149.0.7827.55",
+      "buildMs": 35686.6,
+      "indexBytes": {
+        "raw": 44360320,
+        "gzip": 44218401
+      },
+      "indexMB": 42.31,
+      "indexGzipMB": 42.17,
+      "coldMsP50": 98.7,
+      "coldMsP95": 200.8,
+      "warmMsP50": 2.8,
+      "warmMsP95": 24.5,
+      "coldRequestsP50": 17,
+      "coldRequestsP95": 21,
+      "coldBytesRawP50": 377827,
+      "coldBytesRawP95": 1004762,
+      "coldBytesGzipP50": 316101,
+      "coldBytesGzipP95": 943395,
+      "coldBytesBrotliP50": 315149,
+      "coldBytesBrotliP95": 942117,
+      "recall10": 1,
+      "mrr10": 0.9835,
+      "ndcg10": 0.9876
+    },
+    "minisearch": {
+      "queryMode": "browser (full-load, 30q subset)",
+      "queriesMeasured": 30,
+      "measuredAt": "2026-12-27T13:29:21.665Z",
+      "browser": "160.0.8195.19",
+      "buildMs": 7786,
+      "indexBytes": {
+        "raw": 36755460,
+        "gzip": 10586049
+      },
+      "indexMB": 35.05,
+      "indexGzipMB": 10.1,
+      "coldMsP50": 1225.1,
+      "coldMsP95": 2771.5,
+      "warmMsP50": 4.5,
+      "warmMsP95": 23.2,
+      "coldRequestsP50": 2,
+      "coldRequestsP95": 2,
+      "coldBytesRawP50": 36837340,
+      "coldBytesRawP95": 36837340,
+      "coldBytesGzipP50": 10605175,
+      "coldBytesGzipP95": 10605175,
+      "coldBytesBrotliP50": 9363029,
+      "coldBytesBrotliP95": 9363029,
+      "recall10": 1,
+      "mrr10": 1,
+      "ndcg10": 1
+    },
+    "flexsearch": {
+      "queryMode": "browser (full-load, 30q subset)",
+      "queriesMeasured": 30,
+      "measuredAt": "2026-12-27T13:29:21.665Z",
+      "browser": "160.0.8195.19",
+      "buildMs": 14993.4,
+      "indexBytes": {
+        "raw": 152186448,
+        "gzip": 25419179
+      },
+      "indexMB": 145.14,
+      "indexGzipMB": 24.24,
+      "coldMsP50": 1250.3,
+      "coldMsP95": 2378.4,
+      "warmMsP50": 0.4,
+      "warmMsP95": 0.8,
+      "coldRequestsP50": 2,
+      "coldRequestsP95": 2,
+      "coldBytesRawP50": 152237634,
+      "coldBytesRawP95": 152237634,
+      "coldBytesGzipP50": 25436797,
+      "coldBytesGzipP95": 25436797,
+      "coldBytesBrotliP50": 20732350,
+      "coldBytesBrotliP95": 20732350,
+      "recall10": 1,
+      "mrr10": 1,
+      "ndcg10": 1
+    },
+    "orama": {
+      "queryMode": "browser (full-load, 30q subset)",
+      "queriesMeasured": 30,
+      "measuredAt": "2026-12-27T05:03:06.653Z",
+      "browser": "149.0.7827.55",
+      "buildMs": 10896.4,
+      "indexBytes": {
+        "raw": 242151897,
+        "gzip": 61054696
+      },
+      "indexMB": 230.93,
+      "indexGzipMB": 58.23,
+      "coldMsP50": 1627.3,
+      "coldMsP95": 5373.3,
+      "warmMsP50": 5,
+      "warmMsP95": 90.2,
+      "coldRequestsP50": 44,
+      "coldRequestsP95": 44,
+      "coldBytesRawP50": 242373439,
+      "coldBytesRawP95": 242373439,
+      "coldBytesGzipP50": 61111044,
+      "coldBytesGzipP95": 61111044,
+      "coldBytesBrotliP50": 52130228,
+      "coldBytesBrotliP95": 52130228,
+      "recall10": 0.7,
+      "mrr10": 0.4911,
+      "ndcg10": 0.5405
+    }
+  }
+}
