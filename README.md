@@ -78,15 +78,33 @@ Repository-level [`context7.json`](./context7.json) configures Upstash Context7 
 
 ## Build and Search with Rust (No Node)
 
+Install directly from [crates.io](https://crates.io/crates/rangefind):
+
 ```sh
-cargo install --locked --path rust/builder
-cargo install --locked --path rust/rangefind --bin rangefind-rs
+cargo install rangefind-build
+cargo install rangefind --bin rangefind-rs
 rangefind-build --input examples/basic/docs.jsonl --output ./index \
   --config examples/basic/rangefind.config.json
 rangefind-rs search ./index '{"q":"static search","size":5}'
 ```
 
 Use a new or empty output directory and configure a `display` allowlist to avoid publishing private fields. See the [native builder docs](./rust/builder/README.md) for JSONL, HTML crawling, and `geoPolygons`.
+
+## Python (Native PyO3 Bindings)
+
+```sh
+pip install rangefind
+```
+
+```python
+import rangefind
+
+rangefind.build([{"id": "1", "title": "Static Search", "body": "Zero-server HTTP Range"}], "./index")
+with rangefind.open("./index") as idx:
+    print(idx.search("static search")["results"])
+```
+
+See [`python/README.md`](./python/README.md) for `build_html`, `build_polygons`, `vector_search` (`sq6`/`sq4`/`int8`), and remote HTTP-Range queries.
 
 ## Framework Integrations
 

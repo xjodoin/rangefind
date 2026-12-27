@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rangefind"
+version = "2.0.0"
+description = "Zero-server static HTTP-Range search, hybrid IVF vectors, and geo/OSM in Rust for Python."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Xavier Jodoin", email = "xavier@jodoin.me" }]
+keywords = ["search", "static-search", "bm25", "vector-search", "rag", "http-range", "geo"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://rangefind.dev"
+Documentation = "https://rangefind.dev/docs/"
+Repository = "https://github.com/xjodoin/rangefind"
+Issues = "https://github.com/xjodoin/rangefind/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "rangefind._native"
+features = ["pyo3/extension-module", "pyo3/abi3-py39"]
+strip = false

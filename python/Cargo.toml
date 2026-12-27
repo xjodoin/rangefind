@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "rangefind-py"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+rangefind = { path = "../rust/rangefind" }
+rangefind-build = { path = "../rust/builder" }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Rust < 1.98's bundled strip can misalign Mach-O __LINKEDIT on macOS 27+.
+strip = false

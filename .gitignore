@@ -54,6 +54,10 @@ examples/osm-geo/public/osm.mjs
 /mobile/artifacts/
 /mobile/ios/RangefindNative.xcframework/
 /rust/mobile/target/
+/python/target/
+python/python/rangefind/*.so
+python/python/rangefind/*.pyd
+python/dist/
 rust/rangefind/js/rangefind_core.wasm
 bench/competitive/work/
 bench/competitive/node_modules/
