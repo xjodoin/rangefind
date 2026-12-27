@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Assemble @rangefind/cli-<platform> npm packages from CI-built native binaries.
+// Assemble @xjodoin/rangefind-cli-<platform> npm packages from CI-built native binaries.
 //
 // Expected layout inside --artifacts-dir:
 //   <artifacts-dir>/<target.id>/rangefind-build[.exe]

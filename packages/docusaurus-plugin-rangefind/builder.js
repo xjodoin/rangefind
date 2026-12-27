@@ -16,11 +16,11 @@ const { pathToFileURL } = require("node:url");
 const HASH_FILE = ".rangefind-build-hash";
 const BIN_NAME = process.platform === "win32" ? "rangefind-build.exe" : "rangefind-build";
 const PLATFORM_CLI_PKGS = {
-  "darwin-arm64": "@rangefind/cli-darwin-arm64",
-  "darwin-x64": "@rangefind/cli-darwin-x64",
-  "linux-x64": "@rangefind/cli-linux-x64-gnu",
-  "linux-arm64": "@rangefind/cli-linux-arm64-gnu",
-  "win32-x64": "@rangefind/cli-win32-x64-msvc"
+  "darwin-arm64": "@xjodoin/rangefind-cli-darwin-arm64",
+  "darwin-x64": "@xjodoin/rangefind-cli-darwin-x64",
+  "linux-x64": "@xjodoin/rangefind-cli-linux-x64-gnu",
+  "linux-arm64": "@xjodoin/rangefind-cli-linux-arm64-gnu",
+  "win32-x64": "@xjodoin/rangefind-cli-win32-x64-msvc"
 };
 
 function resolvePrebuiltCliBinary(startDir) {

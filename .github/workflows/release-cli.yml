@@ -1,7 +1,7 @@
 name: Release CLI binaries
 
 # Builds prebuilt rangefind-build and rangefind-rs binaries for 5 platforms
-# and publishes @rangefind/cli-* optionalDependencies + rangefind-cli via
+# and publishes @xjodoin/rangefind-cli-* optionalDependencies + rangefind-cli via
 # npm Trusted Publishing (OIDC).
 
 on:
@@ -109,7 +109,7 @@ jobs:
             exit 1
           fi
       - run: npm test --workspace rangefind-cli
-      - name: Publish @rangefind/cli-* and rangefind-cli
+      - name: Publish @xjodoin/rangefind-cli-* and rangefind-cli
         if: github.event_name == 'release' || inputs.dry_run == false
         run: |
           npm install -g npm@latest

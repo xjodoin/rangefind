@@ -19,11 +19,11 @@ const PREP_SCRIPT = join(PKG_DIR, "scripts", "prepare_platform_packages.mjs");
 
 test("PLATFORM_TARGETS covers all 5 release targets", () => {
   assert.equal(PLATFORM_TARGETS.length, 5);
-  assert.equal(platformPackageFor("darwin", "arm64")?.pkg, "@rangefind/cli-darwin-arm64");
-  assert.equal(platformPackageFor("darwin", "x64")?.pkg, "@rangefind/cli-darwin-x64");
-  assert.equal(platformPackageFor("linux", "x64")?.pkg, "@rangefind/cli-linux-x64-gnu");
-  assert.equal(platformPackageFor("linux", "arm64")?.pkg, "@rangefind/cli-linux-arm64-gnu");
-  assert.equal(platformPackageFor("win32", "x64")?.pkg, "@rangefind/cli-win32-x64-msvc");
+  assert.equal(platformPackageFor("darwin", "arm64")?.pkg, "@xjodoin/rangefind-cli-darwin-arm64");
+  assert.equal(platformPackageFor("darwin", "x64")?.pkg, "@xjodoin/rangefind-cli-darwin-x64");
+  assert.equal(platformPackageFor("linux", "x64")?.pkg, "@xjodoin/rangefind-cli-linux-x64-gnu");
+  assert.equal(platformPackageFor("linux", "arm64")?.pkg, "@xjodoin/rangefind-cli-linux-arm64-gnu");
+  assert.equal(platformPackageFor("win32", "x64")?.pkg, "@xjodoin/rangefind-cli-win32-x64-msvc");
   assert.equal(platformPackageFor("freebsd", "x64"), null);
 });
 
@@ -76,15 +76,15 @@ test("resolveBinary honors env > optionalDependency > workspace > PATH priority"
     arch: "x64",
     env: {},
     resolvePkg: s => {
-      assert.equal(s, "@rangefind/cli-linux-x64-gnu/package.json");
-      return "/nm/@rangefind/cli-linux-x64-gnu/package.json";
+      assert.equal(s, "@xjodoin/rangefind-cli-linux-x64-gnu/package.json");
+      return "/nm/@xjodoin/rangefind-cli-linux-x64-gnu/package.json";
     },
-    exists: p => p === "/nm/@rangefind/cli-linux-x64-gnu/bin/rangefind-rs",
+    exists: p => p === "/nm/@xjodoin/rangefind-cli-linux-x64-gnu/bin/rangefind-rs",
     probe: () => false
   });
   assert.deepEqual(pkgHit, {
-    bin: "/nm/@rangefind/cli-linux-x64-gnu/bin/rangefind-rs",
-    source: "package:@rangefind/cli-linux-x64-gnu"
+    bin: "/nm/@xjodoin/rangefind-cli-linux-x64-gnu/bin/rangefind-rs",
+    source: "package:@xjodoin/rangefind-cli-linux-x64-gnu"
   });
 
   const wsHit = resolveBinary("rangefind-build", {
@@ -150,7 +150,7 @@ test("prepare_platform_packages generates valid platform package manifests", () 
     assert.equal(summary.packages.length, 5);
 
     const linuxManifest = JSON.parse(readFileSync(join(out, "linux-x64-gnu", "package.json"), "utf8"));
-    assert.equal(linuxManifest.name, "@rangefind/cli-linux-x64-gnu");
+    assert.equal(linuxManifest.name, "@xjodoin/rangefind-cli-linux-x64-gnu");
     assert.equal(linuxManifest.version, "1.7.1");
     assert.deepEqual(linuxManifest.os, ["linux"]);
     assert.deepEqual(linuxManifest.cpu, ["x64"]);

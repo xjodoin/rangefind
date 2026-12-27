@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 export const PLATFORM_TARGETS = Object.freeze([
   Object.freeze({
     id: "darwin-arm64",
-    pkg: "@rangefind/cli-darwin-arm64",
+    pkg: "@xjodoin/rangefind-cli-darwin-arm64",
     rustTarget: "aarch64-apple-darwin",
     os: "darwin",
     cpu: "arm64",
@@ -18,7 +18,7 @@ export const PLATFORM_TARGETS = Object.freeze([
   }),
   Object.freeze({
     id: "darwin-x64",
-    pkg: "@rangefind/cli-darwin-x64",
+    pkg: "@xjodoin/rangefind-cli-darwin-x64",
     rustTarget: "x86_64-apple-darwin",
     os: "darwin",
     cpu: "x64",
@@ -26,7 +26,7 @@ export const PLATFORM_TARGETS = Object.freeze([
   }),
   Object.freeze({
     id: "linux-x64-gnu",
-    pkg: "@rangefind/cli-linux-x64-gnu",
+    pkg: "@xjodoin/rangefind-cli-linux-x64-gnu",
     rustTarget: "x86_64-unknown-linux-gnu",
     os: "linux",
     cpu: "x64",
@@ -35,7 +35,7 @@ export const PLATFORM_TARGETS = Object.freeze([
   }),
   Object.freeze({
     id: "linux-arm64-gnu",
-    pkg: "@rangefind/cli-linux-arm64-gnu",
+    pkg: "@xjodoin/rangefind-cli-linux-arm64-gnu",
     rustTarget: "aarch64-unknown-linux-gnu",
     os: "linux",
     cpu: "arm64",
@@ -44,7 +44,7 @@ export const PLATFORM_TARGETS = Object.freeze([
   }),
   Object.freeze({
     id: "win32-x64-msvc",
-    pkg: "@rangefind/cli-win32-x64-msvc",
+    pkg: "@xjodoin/rangefind-cli-win32-x64-msvc",
     rustTarget: "x86_64-pc-windows-msvc",
     os: "win32",
     cpu: "x64",
@@ -81,7 +81,7 @@ function probeBinary(candidate) {
 /**
  * Resolve a Rangefind native binary in priority order:
  * 1. Explicit env override (`RANGEFIND_BUILD_BIN` / `RANGEFIND_RS_BIN`)
- * 2. Matching optionalDependencies package (`@rangefind/cli-<target>`)
+ * 2. Matching optionalDependencies package (`@xjodoin/rangefind-cli-<target>`)
  * 3. Local workspace Rust release build (walking up from `startDir`)
  * 4. System `PATH`
  */

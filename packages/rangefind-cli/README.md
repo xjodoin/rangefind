@@ -1,6 +1,6 @@
 # rangefind-cli
 
-Zero-Rust npm wrapper providing prebuilt `rangefind-build` and `rangefind-rs` binaries via platform `optionalDependencies` (`@rangefind/cli-*`).
+Zero-Rust npm wrapper providing prebuilt `rangefind-build` and `rangefind-rs` binaries via platform `optionalDependencies` (`@xjodoin/rangefind-cli-*`).
 
 ## Quickstart
 
@@ -31,15 +31,15 @@ npx rangefind-cli info ./index
 
 ## Supported Prebuilt Platforms
 
-- `@rangefind/cli-darwin-arm64` (`aarch64-apple-darwin`)
-- `@rangefind/cli-darwin-x64` (`x86_64-apple-darwin`)
-- `@rangefind/cli-linux-x64-gnu` (`x86_64-unknown-linux-gnu`)
-- `@rangefind/cli-linux-arm64-gnu` (`aarch64-unknown-linux-gnu`)
-- `@rangefind/cli-win32-x64-msvc` (`x86_64-pc-windows-msvc`)
+- `@xjodoin/rangefind-cli-darwin-arm64` (`aarch64-apple-darwin`)
+- `@xjodoin/rangefind-cli-darwin-x64` (`x86_64-apple-darwin`)
+- `@xjodoin/rangefind-cli-linux-x64-gnu` (`x86_64-unknown-linux-gnu`)
+- `@xjodoin/rangefind-cli-linux-arm64-gnu` (`aarch64-unknown-linux-gnu`)
+- `@xjodoin/rangefind-cli-win32-x64-msvc` (`x86_64-pc-windows-msvc`)
 
 ## Resolution Order
 
 1. `RANGEFIND_BUILD_BIN` / `RANGEFIND_RS_BIN` environment override
-2. Installed `@rangefind/cli-<platform>` optional dependency
+2. Installed `@xjodoin/rangefind-cli-<platform>` optional dependency
 3. Local workspace Rust release build (`rust/builder/target/release` or `rust/target/release`)
 4. System `PATH`

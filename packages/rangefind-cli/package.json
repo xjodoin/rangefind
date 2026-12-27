@@ -39,11 +39,11 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@rangefind/cli-darwin-arm64": "1.7.1",
-    "@rangefind/cli-darwin-x64": "1.7.1",
-    "@rangefind/cli-linux-x64-gnu": "1.7.1",
-    "@rangefind/cli-linux-arm64-gnu": "1.7.1",
-    "@rangefind/cli-win32-x64-msvc": "1.7.1"
+    "@xjodoin/rangefind-cli-darwin-arm64": "1.7.1",
+    "@xjodoin/rangefind-cli-darwin-x64": "1.7.1",
+    "@xjodoin/rangefind-cli-linux-x64-gnu": "1.7.1",
+    "@xjodoin/rangefind-cli-linux-arm64-gnu": "1.7.1",
+    "@xjodoin/rangefind-cli-win32-x64-msvc": "1.7.1"
   },
   "scripts": {
     "test": "node --test test/*.test.js"
