@@ -316,3 +316,382 @@ fn join_all_polls_only_woken_children() {
     assert_eq!(out.peek().unwrap().unwrap(), (0..N).collect::<Vec<_>>());
     assert_eq!(polls.get(), 2 * N, "each child is polled once up front and once when woken");
 }
+
+// ===========================================================================
+// Rangefind 2.0 core engine verification suite
+// ===========================================================================
+
+#[test]
+fn rf2_folding_preserves_hangul_dakuten_and_folds_latin() {
+    use rangefind::util::fold::fold_multi;
+
+    // Hangul syllables MUST stay composed (not decomposed into Jamo).
+    let hangul = "한국어 검색";
+    let folded_hangul = fold_multi(hangul, true);
+    assert_eq!(folded_hangul, hangul);
+    assert!(!folded_hangul.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c)));
+
+    // Japanese dakuten / handakuten preserved (precomposed and combining).
+    let ga = fold_multi("が", true);
+    assert_eq!(ga, "が");
+    let decomposed_ga = fold_multi("か\u{3099}", true);
+    assert!(decomposed_ga.contains('\u{3099}') || decomposed_ga == "が", "got {decomposed_ga:?}");
+    let half_ga = fold_multi("ｶﾞ", true);
+    assert!(half_ga.contains('\u{3099}') || half_ga == "ガ", "got {half_ga:?}");
+
+    // Latin diacritics, sharp s, ligatures, Greek final sigma.
+    assert_eq!(fold_multi("Straße œuvre æther Øresund Łódź İstanbul", true), "strasse oeuvre aether oresund lodz istanbul");
+    assert_eq!(fold_multi("Café", true), "cafe");
+    assert_eq!(fold_multi("Café", false), "café");
+    assert_eq!(fold_multi("λόγος", true), "λογοσ");
+}
+
+#[test]
+fn rf2_stemmers_porter2_french_and_german() {
+    use rangefind::analysis::stemmer_for;
+    let en = stemmer_for("en").expect("en stemmer");
+    assert_eq!(en("foxes"), "fox");
+    assert_eq!(en("boxes"), "box");
+    assert_eq!(en("churches"), "church");
+    assert_eq!(en("making"), "make");
+    assert_eq!(en("studies"), en("studied"));
+
+    let fr = stemmer_for("fr").expect("fr stemmer");
+    assert_eq!(fr("paris"), "paris");
+    assert_eq!(fr("rue"), "rue");
+    assert_eq!(fr("rues"), fr("rue"));
+    assert_eq!(fr("chevaux"), "cheval");
+
+    let de = stemmer_for("de").expect("de stemmer");
+    assert_eq!(de("muenchen"), de(&rangefind::util::fold::fold_multi("münchen", true)));
+    assert_eq!(de("koeln"), de(&rangefind::util::fold::fold_multi("köln", true)));
+}
+
+#[test]
+fn rf2_exact_punctuation_tie_break() {
+    use rangefind::engine::search::{apply_exact_punctuation_tie_break, has_query_punctuation};
+    assert!(has_query_punctuation("Alain-Fournier"));
+    assert!(!has_query_punctuation("Alain Fournier"));
+
+    let mut results = vec![
+        json!({ "index": 1, "title": "Alain Fournier", "score": 10.5 }),
+        json!({ "index": 2, "title": "Alain-Fournier", "score": 10.0 }),
+    ];
+    apply_exact_punctuation_tie_break("Alain-Fournier", &mut results);
+    assert_eq!(results[0]["index"], json!(2));
+
+    let mut alpes = vec![
+        json!({ "index": 10, "name": "Alpes Maritimes", "score": 8.0 }),
+        json!({ "index": 11, "name": "Alpes-Maritimes", "score": 8.0 }),
+    ];
+    apply_exact_punctuation_tie_break("Alpes-Maritimes", &mut alpes);
+    assert_eq!(alpes[0]["index"], json!(11));
+}
+
+#[test]
+fn rf2_unknown_facet_filter_and_dense_facet_column() {
+    use rangefind::codec::doc_values::{DocValue, DocValueColumn, FacetValue};
+    use rangefind::codec::postings::BlockFilters;
+    use rangefind::engine::filters::{block_may_pass, BlockFilterPlan};
+    use std::collections::HashSet;
+
+    // Empty selected set must match nothing (not everything).
+    let empty: HashSet<u32> = HashSet::new();
+    assert!(!DocValue::Missing.facet_matches(&empty));
+    assert!(!DocValue::Facet(FacetValue::Codes(vec![1])).facet_matches(&empty));
+    assert!(!DocValue::Facet(FacetValue::Words(vec![0b11])).facet_matches(&empty));
+
+    // Impossible BlockFilterPlan blocks every block immediately.
+    let plan = BlockFilterPlan { active: true, impossible: true, ..Default::default() };
+    assert!(!block_may_pass(&BlockFilters::empty(), Some(&plan)));
+
+    // DenseFacet column iterates exact set bit codes (including > 32).
+    let col = DocValueColumn::DenseFacet { words: vec![0b1010, 0b1], stride: 2 };
+    let mut codes = Vec::new();
+    col.for_each_facet_code(0, |c| codes.push(c));
+    assert_eq!(codes, vec![1, 3, 32]);
+}
+
+#[test]
+fn rf2_posting_segment_v7_roundtrip_and_bmw_exactness_oracle() {
+    use rangefind::codec::postings::{
+        encode_posting_segment_v7, parse_posting_segment, PostingManifest, PostingTermV7Input, POSTING_SEGMENT_V7_FORMAT,
+    };
+    use rangefind::codec::verify_pointer;
+    use rangefind::codec::xxh3_64;
+    use rangefind::engine::text::execute_bmw;
+    use roaring::RoaringBitmap;
+    use std::collections::HashMap;
+
+    // Build deterministic synthetic corpus with 600 docs across multiple 128-doc BP128 blocks.
+    let mut terms_input = Vec::new();
+    let specs: &[(&str, u32, u16)] = &[
+        ("alpha", 1, 7),
+        ("beta", 3, 19),
+        ("gamma", 5, 29),
+        ("alpha~", 2, 11),
+        ("zeta", 4, 13),
+    ];
+    for (i, &(name, stride, mult)) in specs.iter().enumerate() {
+        let mut docs = Vec::new();
+        let mut imps = Vec::new();
+        let mut d = (i as u32) % 3;
+        while d < 2500 {
+            docs.push(d);
+            imps.push(((d.wrapping_mul(mult as u32) ^ (i as u32 * 97)) % 500 + 1) as u16);
+            d += stride;
+        }
+        terms_input.push(PostingTermV7Input { term: name.to_string(), df: docs.len() as u32, docs, impacts: imps, block_filters: Vec::new() });
+    }
+    let raw_terms = terms_input.clone();
+    let seg_bytes = encode_posting_segment_v7(terms_input, &[]).expect("encode v7");
+
+    // Verify raw 8-byte xxh3_64 checksum via Pointer::with_xxh3.
+    let hash = xxh3_64(&seg_bytes);
+    let ptr = Pointer::new("seg.bin", 0, seg_bytes.len() as u64).with_xxh3(hash);
+    verify_pointer(&seg_bytes, &ptr, "seg.bin").expect("xxh3 verify");
+
+    let manifest = PostingManifest::default();
+    let seg = parse_posting_segment(Bytes::new(seg_bytes), &manifest).expect("parse v7");
+    assert_eq!(seg.format(), POSTING_SEGMENT_V7_FORMAT);
+    assert!(seg.is_v7());
+    assert!(seg.term("nonexistent_term_xyz").is_none());
+
+    // Add 35+ terms in a second segment to exercise front-coded restart binary search.
+    let many: Vec<PostingTermV7Input> = (0..45)
+        .map(|i| PostingTermV7Input {
+            term: format!("word_{i:03}"),
+            df: 2,
+            docs: vec![i, i + 200],
+            impacts: vec![(i + 10) as u16, (i + 5) as u16],
+            block_filters: Vec::new(),
+        })
+        .collect();
+    let many_bytes = encode_posting_segment_v7(many, &[]).unwrap();
+    let many_seg = parse_posting_segment(Bytes::new(many_bytes), &manifest).unwrap();
+    for i in [0u32, 1, 15, 16, 17, 31, 32, 44] {
+        let e = many_seg.term(&format!("word_{i:03}")).expect("restart lookup hit");
+        assert!(e.is_v7);
+        assert_eq!(e.df, 2);
+    }
+    assert!(many_seg.term("word_999").is_none());
+
+    // Compare execute_bmw against brute-force oracle (with ~ bonus term, coord_bonus, and Roaring filter).
+    let alpha = seg.term("alpha").unwrap();
+    let beta = seg.term("beta").unwrap();
+    let gamma = seg.term("gamma").unwrap();
+    let alpha_bonus = seg.term("alpha~").unwrap();
+    let items = vec![
+        (&seg, &*alpha, true, false),
+        (&seg, &*beta, true, false),
+        (&seg, &*gamma, true, false),
+        (&seg, &*alpha_bonus, false, true),
+    ];
+    let coord_bonus = 500i64;
+    let mut filter = RoaringBitmap::new();
+    for d in (0..2500u32).step_by(2) {
+        filter.insert(d);
+    }
+    let mut full_oracle_scores: HashMap<i32, (i64, u32)> = HashMap::new();
+    for t in &raw_terms {
+        let is_base = matches!(t.term.as_str(), "alpha" | "beta" | "gamma");
+        let is_known = is_base || t.term == "alpha~";
+        if !is_known {
+            continue;
+        }
+        for (&d, &imp) in t.docs.iter().zip(&t.impacts) {
+            if !filter.contains(d) {
+                continue;
+            }
+            let e = full_oracle_scores.entry(d as i32).or_insert((0, 0));
+            e.0 += imp as i64;
+            if is_base {
+                e.1 += 1;
+                e.0 += coord_bonus;
+            }
+        }
+    }
+    let mut full_oracle: Vec<(i32, i64)> = full_oracle_scores
+        .into_iter()
+        .filter(|(_, (_, h))| *h > 0)
+        .map(|(d, (s, _))| (d, s))
+        .collect();
+    full_oracle.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    for top_k in [1usize, 5, 15, 50] {
+        let (bmw_top, skipped, decoded) = execute_bmw(&items, top_k, coord_bonus, None, |doc| filter.contains(doc as u32));
+        let expected = &full_oracle[..top_k.min(full_oracle.len())];
+        assert_eq!(bmw_top.len(), expected.len(), "top_k={top_k} skipped={skipped} decoded={decoded}");
+        assert_eq!(bmw_top.as_slice(), expected, "BMW must match brute-force oracle exactly for top_k={top_k}");
+    }
+}
+
+#[test]
+fn rf2_doc_page_v4_selective_and_zstd_roundtrip() {
+    use rangefind::codec::doc_pages::{
+        decode_doc_page_v4, decode_doc_page_v4_rows, encode_doc_page_v4,
+    };
+    let fields = vec!["title".to_string(), "year".to_string(), "active".to_string()];
+    let field_vals: Vec<Value> = fields.iter().map(|s| json!(s)).collect();
+    let docs: Vec<Value> = (0..32)
+        .map(|i| json!({ "title": format!("Document #{i}"), "year": 2000 + i, "active": i % 2 == 0 }))
+        .collect();
+    let raw = encode_doc_page_v4(&docs, &fields).expect("encode v4");
+    let decoded = decode_doc_page_v4(&raw, &field_vals, 100).expect("decode v4");
+    assert_eq!(decoded.len(), 32);
+    assert_eq!(decoded[5]["title"], json!("Document #5"));
+    assert_eq!(decoded[5]["year"], json!(2005));
+    assert_eq!(decoded[5]["active"], json!(false));
+
+    let picked = decode_doc_page_v4_rows(&raw, &field_vals, 100, &[0, 7, 31]).expect("selective decode");
+    assert_eq!(picked.len(), 3);
+    assert_eq!(picked[0].0, 0);
+    assert_eq!(picked[1].1["title"], json!("Document #7"));
+    assert_eq!(picked[2].1["year"], json!(2031));
+
+    #[cfg(feature = "zstd-pages")]
+    {
+        use rangefind::codec::doc_pages::{decode_doc_page_v4_zstd, encode_doc_page_v4_zstd};
+        let comp = encode_doc_page_v4_zstd(&docs, &fields, 3, None).expect("encode v4 zstd");
+        assert!(rangefind::engine::io::is_zstd(&comp));
+        // Transparent inflate_limited supports zstd natively.
+        let inflated = inflate_limited(&comp, 1 << 20).expect("inflate zstd");
+        assert_eq!(&*inflated, &raw[..]);
+        let round = decode_doc_page_v4_zstd(&comp, raw.len(), &field_vals, 100, None).expect("decode v4 zstd");
+        assert_eq!(round[12]["title"], json!("Document #12"));
+    }
+}
+
+#[test]
+fn rf2_filter_bitmap_v3_roaring_and_dvm_v2_roundtrip() {
+    use rangefind::codec::doc_value_manifest::{
+        encode_doc_value_manifest_v2, parse_doc_value_manifest, DocValueChunkMeta, DocValueFieldMeta, DocValuesMeta,
+        DOC_VALUE_MANIFEST_V2_FORMAT,
+    };
+    use rangefind::codec::filter_bitmap::{encode_filter_bitmap_v3, parse_filter_bitmap, FilterBitmapData};
+
+    let raw = encode_filter_bitmap_v3(10_000, [1u32, 42, 777, 9999]).expect("encode rfbm v3");
+    let bm = parse_filter_bitmap(Bytes::new(raw)).expect("parse rfbm v3");
+    assert!(matches!(bm.data, FilterBitmapData::Roaring(_)));
+    assert!(bm.has(1) && bm.has(42) && bm.has(777) && bm.has(9999));
+    assert!(!bm.has(0) && !bm.has(43) && !bm.has(10_000));
+
+    let ptr = Pointer::new("dv0.bin", 128, 64).with_xxh3(0x0123_4567_89ab_cdef);
+    let mut meta = DocValuesMeta::new(
+        "packs".into(),
+        "zstd".into(),
+        DOC_VALUE_MANIFEST_V2_FORMAT.into(),
+        4096,
+        None,
+        Some(100),
+        vec![DocValueFieldMeta {
+            name: "year".into(),
+            kind: "number".into(),
+            type_: "int".into(),
+            words: 0,
+            chunks: vec![Some(DocValueChunkMeta {
+                start: 0,
+                count: 100,
+                pointer: Pointer { logical_length: Some(256), ..ptr },
+                pack_index: Some(0),
+                width: 4,
+                min: Some(1990.0),
+                max: Some(2026.0),
+                words: None,
+            })],
+            lookup_chunks: Vec::new(),
+        }],
+        vec!["dv0.bin".into()],
+        None,
+    );
+    let encoded = encode_doc_value_manifest_v2(&meta);
+    let parsed = parse_doc_value_manifest(&encoded).expect("parse rfdvm-v2");
+    assert_eq!(parsed.format, DOC_VALUE_MANIFEST_V2_FORMAT);
+    let chunk = parsed.field("year").unwrap().chunks[0].as_ref().unwrap();
+    assert_eq!(chunk.pointer.xxh3_64(), Some(0x0123_4567_89ab_cdef));
+    assert_eq!(chunk.pointer.logical_length, Some(256));
+    assert_eq!(chunk.min, Some(1990.0));
+    meta.total = Some(100);
+}
+
+#[test]
+fn rf2_vector_simd_sq4_fwht_and_v2_roundtrip() {
+    use rangefind::vector::*;
+
+    // SIMD dot_int8_slice matches scalar oracle across odd and wide lengths.
+    for len in [1usize, 7, 15, 16, 31, 32, 63, 128, 384, 513] {
+        let a: Vec<i8> = (0..len).map(|i| ((i * 37) % 251) as i8).collect();
+        let b: Vec<i8> = (0..len).map(|i| ((i * 53) % 241) as i8).collect();
+        let expected: i32 = a.iter().zip(&b).map(|(&x, &y)| x as i32 * y as i32).sum();
+        assert_eq!(dot_int8_slice(&a, &b), expected, "len={len}");
+    }
+
+    // SQ4 pack + dot reconstruction stays accurate.
+    let v: Vec<f32> = (0..128).map(|i| ((i as f32) - 64.0) / 64.0).collect();
+    let (packed, scale, min) = pack_sq4(&v);
+    let approx = dot_f32_sq4_slice(&v, &packed, scale, min);
+    let exact: f32 = v.iter().map(|x| x * x).sum();
+    assert!((approx - exact).abs() / exact < 0.05, "approx={approx} exact={exact}");
+
+    // FWHT preserves L2 norm (orthogonal rotation).
+    let mut r = v.clone();
+    let norm_before: f32 = r.iter().map(|x| x * x).sum::<f32>().sqrt();
+    sign_flip_fwht(&mut r, 0x4242);
+    let norm_after: f32 = r.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm_before - norm_after).abs() < 1e-3);
+
+    // rfveccluster-v2 with coalesced inline refine round-trip.
+    let docs = vec![10u32, 20u32];
+    let ords = vec![0u32, 1u32];
+    let scales = vec![0.1f32, 0.2f32];
+    let codes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+    let inline_refine = vec![0u8; 2 * (4 + 4)];
+    let page_bytes = encode_vector_cluster_page_v2(
+        "emb", 0, VectorEncoding::Int8, 4, 4, &docs, &ords, &scales, &[], &codes, Some(&inline_refine),
+    ).expect("encode cluster v2");
+    let page = decode_vector_cluster_page_bytes(Bytes::new(page_bytes), Some("emb")).expect("decode cluster v2");
+    assert_eq!(page.docs, docs);
+    assert_eq!(page.codes(), &[1i8, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(page.inline_refine_row(0).is_some());
+    assert!(page.inline_refine_row(1).is_some());
+}
+
+#[test]
+fn rf2_symspell_typo_index_v2_roundtrip_and_recall() {
+    use rangefind::typo::{encode_typo_index_v2, parse_typo_index_v2};
+
+    let vocab = vec![
+        ("bille".to_string(), 120u32),
+        ("bernard".to_string(), 450u32),
+        ("bastet".to_string(), 300u32),
+        ("bat".to_string(), 10u32),
+        ("restaurant".to_string(), 900u32),
+    ];
+    let bytes = encode_typo_index_v2(&vocab, 2);
+    let idx = parse_typo_index_v2(Bytes::new(bytes)).expect("parse rftypo-v2");
+
+    let h_bille = idx.lookup("iblle", 1, 5);
+    assert_eq!(h_bille.first().map(|h| h.term.as_str()), Some("bille"), "hits={h_bille:?}");
+
+    let h_bernard = idx.lookup("brnard", 1, 5);
+    assert_eq!(h_bernard.first().map(|h| h.term.as_str()), Some("bernard"), "hits={h_bernard:?}");
+
+    let h_bastet = idx.lookup("batet", 2, 5);
+    assert_eq!(h_bastet.first().map(|h| h.term.as_str()), Some("bastet"), "hits={h_bastet:?}");
+
+    let h_rest = idx.lookup("restuarnt", 2, 5);
+    assert_eq!(h_rest.first().map(|h| h.term.as_str()), Some("restaurant"), "hits={h_rest:?}");
+}
+
+#[test]
+fn rf2_utf8_highlight_sliding_window_and_cjk_boundaries() {
+    use rangefind::highlight::{find_match_ranges, highlight_term_set, highlight_text};
+
+    let text = "Café Montréal — 東京都中央区で美術館を見る — Alain-Fournier";
+    let terms = highlight_term_set("cafe alain 東京", "", None);
+    let ranges = find_match_ranges(text, &terms, None);
+    assert!(ranges.len() >= 2, "expected matches in {text:?}, got {ranges:?}");
+
+    let snippet = highlight_text(text, &terms, Some(24.0), None).expect("highlight");
+    assert!(!snippet.text.is_empty() && !snippet.ranges.is_empty(), "snippet={snippet:?}");
+}

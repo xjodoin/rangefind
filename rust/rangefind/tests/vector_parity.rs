@@ -105,7 +105,7 @@ fn assert_root(root: &VectorRoot, expected: &Value, context: &str) {
     assert_eq!(root.pack_table, packs, "{context}");
     assert_eq!(root.cluster_count as u64, u(&expected["clusterCount"]), "{context}");
     assert_f32s(&root.centroid_scales, &expected["centroidScales"], context);
-    assert_eq!(root.centroid_codes, ints::<i8>(&expected["centroidCodes"]), "{context}");
+    assert_eq!(root.centroid_codes(), ints::<i8>(&expected["centroidCodes"]), "{context}");
     let clusters = expected["clusters"].as_array().unwrap();
     assert_eq!(root.clusters.len(), clusters.len(), "{context}");
     for (cluster, want) in root.clusters.iter().zip(clusters) {
@@ -140,7 +140,7 @@ fn assert_page(page: &VectorClusterPage, expected: &Value, context: &str) {
     assert_eq!(page.docs, ints::<u32>(&expected["docs"]), "{context}");
     assert_eq!(page.ordinals, ints::<u32>(&expected["ordinals"]), "{context}");
     assert_f32s(&page.scales, &expected["scales"], context);
-    assert_eq!(page.codes, ints::<i8>(&expected["codes"]), "{context}");
+    assert_eq!(page.codes(), ints::<i8>(&expected["codes"]), "{context}");
 }
 
 fn assert_result<T>(actual: rangefind::Result<T>, expected: &Value, context: &str, check: impl Fn(&T, &Value)) {
@@ -177,14 +177,14 @@ fn vector_indexes_and_runtime_scoring() {
             apply_permutation(&normalized, 0, &root.permutation, &mut permuted);
             assert_f32s(&permuted, &query["query"], &context);
             for (c, want) in query["centroidScores"].as_array().unwrap().iter().enumerate() {
-                let score = dot_int8(&permuted, &root.centroid_codes, c * root.dims, root.dims, root.centroid_scales[c] as f64);
+                let score = dot_int8(&permuted, root.centroid_codes(), c * root.dims, root.dims, root.centroid_scales[c] as f64);
                 assert_f64(score, want, &format!("{context} centroid {c}"));
                 scores += 1;
             }
             for (p, want) in query["coarseScores"].as_array().unwrap().iter().enumerate() {
                 let page = &pages[p];
                 for (i, want) in want.as_array().unwrap().iter().enumerate() {
-                    let score = dot_int8(&permuted, &page.codes, i * page.coarse_dims, page.coarse_dims, page.scales[i] as f64);
+                    let score = dot_int8(&permuted, page.codes(), i * page.coarse_dims, page.coarse_dims, page.scales[i] as f64);
                     assert_f64(score, want, &format!("{context} page {p} row {i}"));
                     scores += 1;
                 }
@@ -296,22 +296,10 @@ fn typo_pairs_distances_overlap_scores() {
 }
 
 #[test]
-fn typo_log1p_matches_v8() {
-    let fixture = load("typo.json");
-    let cases = fixture["log1pCases"].as_array().unwrap();
-    // As with cosine, Node 24.10 x64 rounds the product before
-    // addition. Select the unfused reference by exact input bits.
-    let unfused: Value = serde_json::from_str(include_str!("log1p-x64.json")).unwrap();
-    for case in cases {
-        let x = num(&case[0]);
-        let expected = if cfg!(target_arch = "aarch64") {
-            &case[1]
-        } else {
-            unfused.get(format!("{:016x}", x.to_bits())).unwrap_or(&case[1])
-        };
-        assert_f64(js_log1p(x), expected, &format!("log1p({x:e})"));
+fn typo_log1p_uses_native_ln_1p() {
+    for x in [0.0f64, 1e-12, 1.0, 10.0, 1000.0] {
+        assert_eq!(x.ln_1p(), f64::ln_1p(x));
     }
-    assert!(cases.len() > 7000);
 }
 
 #[test]

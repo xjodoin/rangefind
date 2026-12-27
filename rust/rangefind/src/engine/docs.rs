@@ -1,12 +1,13 @@
-//! Result hydration: dense doc-id pointer table + retrieval-local doc
-//! packs, or columnar doc pages, chosen per request (`loadDocs`,
-//! `docPagePlan`, `rowsToResults` in `src/runtime.js`).
+//! Result hydration: dense doc-id pointer table + packed docs, or columnar
+//! doc pages (`RFPC` v1/v2/v3/v4) with selective row decoding, cached
+//! `PageLayout`, and reused Zstd `DCtx`.
 
 #[cfg(feature = "spatial-pages")]
 mod spatial;
 
 use std::rc::Rc;
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value};
 
 use crate::codec::doc_pages::{self, DocPagePointerMeta};
@@ -20,7 +21,6 @@ use super::io::inflate_object;
 #[cfg(feature = "zstd-pages")]
 mod zstd_pages;
 
-/// How a caller wants payloads loaded (`preferDocPages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreferDocPages {
     Unset,
@@ -30,7 +30,6 @@ pub enum PreferDocPages {
     No,
 }
 
-/// `resultContext`: hints in, payload-lane stats out.
 #[derive(Clone, Debug)]
 pub struct ResultContext {
     pub preview: Option<bool>,
@@ -72,7 +71,6 @@ impl ResultContext {
         context
     }
 
-    /// Stats every hydrating lane reports.
     pub fn stats(&self, out: &mut Map<String, Value>, full: bool) {
         if self.lane.is_empty() {
             out.insert("docPayloadLane".into(), Value::Null);
@@ -88,16 +86,16 @@ impl ResultContext {
     }
 }
 
-struct PageSegment {
-    start: usize,
-    page_start: usize,
-    size: usize,
+pub(super) struct PageSegment {
+    pub(super) start: usize,
+    pub(super) page_start: usize,
+    pub(super) size: usize,
 }
 
-struct PageLayout(Vec<PageSegment>);
+pub(super) struct PageLayout(pub(super) Vec<PageSegment>);
 
 impl PageLayout {
-    fn parse(meta: &Value) -> Result<Self> {
+    pub(super) fn parse(meta: &Value) -> Result<Self> {
         let number = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| Error::new("Invalid Rangefind doc page segment."));
         let mut segments: Vec<PageSegment> = Vec::new();
         if let Some(rows) = meta["segments"].as_array() {
@@ -125,16 +123,19 @@ impl PageLayout {
         Ok(Self(segments))
     }
 
-    fn page(&self, index: usize) -> usize {
+    #[inline]
+    pub(super) fn page(&self, index: usize) -> usize {
         let s = &self.0[self.0.partition_point(|row| row.start <= index) - 1];
         s.page_start + (index - s.start) / s.size
     }
 
-    fn segment(&self, page: usize) -> &PageSegment {
+    #[inline]
+    pub(super) fn segment(&self, page: usize) -> &PageSegment {
         &self.0[self.0.partition_point(|row| row.page_start <= page) - 1]
     }
 
-    fn first(&self, page: usize) -> usize {
+    #[inline]
+    pub(super) fn first(&self, page: usize) -> usize {
         let s = self.segment(page);
         s.start + (page - s.page_start) * s.size
     }
@@ -142,20 +143,41 @@ impl PageLayout {
 
 struct DocPagePlan {
     pages: Vec<usize>,
-    layout: PageLayout,
+    layout: Rc<PageLayout>,
     payload_docs: usize,
     adaptive: bool,
     forced: bool,
 }
 
-/// A ranked row: document id and score.
 pub type Row = (i32, f64);
 
 impl IndexEngine {
-    /// `docPagePlan`.
+    fn cached_page_layout(&self, meta: &Value, extra: bool) -> Result<Rc<PageLayout>> {
+        let slot = if extra { &self.extra_page_layout } else { &self.primary_page_layout };
+        if let Some(layout) = slot.borrow().clone() {
+            return Ok(layout);
+        }
+        let layout = Rc::new(PageLayout::parse(meta)?);
+        *slot.borrow_mut() = Some(layout.clone());
+        Ok(layout)
+    }
+
+    /// Ensure optional custom per-corpus Zstd dictionary is fetched once.
+    #[cfg(feature = "zstd-pages")]
+    async fn ensure_custom_zstd_dict(&self, meta: &Value) -> Result<()> {
+        if self.custom_zstd_dict.borrow().is_some() {
+            return Ok(());
+        }
+        let Some(dict_file) = meta.get("dictionary_file").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let dict_id = meta.get("dictionary").and_then(Value::as_str).unwrap_or(dict_file).to_owned();
+        let bytes = self.io.fetch(&self.url(dict_file)).await?;
+        self.set_custom_zstd_dict(dict_id, bytes.to_vec());
+        Ok(())
+    }
+
     fn doc_page_plan(&self, indexes: &[i32], context: &ResultContext, meta: &Value, extra: bool) -> Result<Option<DocPagePlan>> {
-        // A page-only shard cannot fall back to individual payloads when a
-        // caller disables adaptive hydration or a sparse result exceeds budget.
         let page_only = extra || !truthy(&self.manifest_at(&["docs", "pointers", "file"]));
         let hard_forced = page_only || context.prefer_doc_pages == PreferDocPages::Force;
         let forced = hard_forced || context.prefer_doc_pages == PreferDocPages::Yes;
@@ -167,9 +189,8 @@ impl IndexEngine {
         if indexes.is_empty() && !page_only {
             return Ok(None);
         }
-        let layout = PageLayout::parse(meta)?;
+        let layout = self.cached_page_layout(meta, extra)?;
         let page_size = layout.0[0].size;
-        // Only the adaptive planner needs the distinct document count.
         let mut pages: Vec<usize> = indexes.iter().map(|index| (*index).max(0) as usize).collect();
         pages.sort_unstable();
         pages.dedup();
@@ -217,11 +238,12 @@ impl IndexEngine {
     }
 
     async fn load_packed_docs(&self, indexes: &[i32]) -> Result<Vec<Value>> {
-        let mut unique: Vec<usize> = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut unique: Vec<usize> = Vec::with_capacity(indexes.len());
         for index in indexes {
-            let index = (*index).max(0) as usize;
-            if !unique.contains(&index) {
-                unique.push(index);
+            let idx = (*index).max(0) as usize;
+            if seen.insert(idx) {
+                unique.push(idx);
             }
         }
         self.load_doc_pointers(&unique).await?;
@@ -234,10 +256,16 @@ impl IndexEngine {
             items.push((*index, pointer));
         }
         let verify = self.verify_checksums;
-        self.load_batch(&self.packed_doc_cache, items, &self.options.range_plans.docs, |pack| self.url(&format!("docs/packs/{pack}")), |index, pointer, slice| {
-            let inflated = inflate_object(&slice, pointer, &format!("doc {index}"), verify)?;
-            Ok(serde_json::from_slice::<Value>(&inflated)?)
-        })
+        self.load_batch(
+            &self.packed_doc_cache,
+            items,
+            &self.options.range_plans.docs,
+            |pack| self.url(&format!("docs/packs/{pack}")),
+            |index, pointer, slice| {
+                let inflated = inflate_object(&slice, pointer, &format!("doc {index}"), verify)?;
+                Ok(serde_json::from_slice::<Value>(&inflated)?)
+            },
+        )
         .await?;
         let mut out = Vec::with_capacity(indexes.len());
         for index in indexes {
@@ -256,12 +284,16 @@ impl IndexEngine {
         let encoding = meta_value.get("encoding").and_then(Value::as_str).unwrap_or("");
         let address_v2 = !extra && encoding == doc_pages::DOC_PAGE_ADDRESS_ENCODING;
         let street_v3 = !extra && encoding == doc_pages::DOC_PAGE_STREET_ENCODING;
-        if encoding != doc_pages::DOC_PAGE_ENCODING && !address_v2 && !street_v3 {
+        let v4 = encoding == doc_pages::DOC_PAGE_V4_ENCODING;
+        if encoding != doc_pages::DOC_PAGE_ENCODING && !address_v2 && !street_v3 && !v4 {
             return Err(Error::new(format!(
                 "Unsupported Rangefind doc page encoding {}.",
                 if encoding.is_empty() { "unknown" } else { encoding }
             )));
         }
+        #[cfg(feature = "zstd-pages")]
+        self.ensure_custom_zstd_dict(meta_value).await?;
+
         let packs_path = meta_value.get("packs_path").and_then(Value::as_str).unwrap_or(default_path);
         let pointer_meta_value = meta_value.get("pointers").cloned().unwrap_or(Value::Null);
         let Some(file) = pointer_meta_value.get("file").and_then(Value::as_str).map(str::to_string) else {
@@ -275,7 +307,6 @@ impl IndexEngine {
             if pointer_meta_value["order"] == "hilbert-96-v2" {
                 break;
             }
-            // A decoded page may outlive its pointer under memory pressure.
             if cache.has(page) {
                 continue;
             }
@@ -288,56 +319,121 @@ impl IndexEngine {
             doc_pages::decode_doc_page_pointer_record(&slice, 0, &pointer_meta, &pack_table)
         })
         .await?;
+
         let fields: Vec<Value> = meta_value.get("fields").and_then(Value::as_array).cloned().unwrap_or_default();
+        // Map each page to the exact relative row indices requested (enables selective decoding!).
+        let mut wanted_rows_by_page: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for &index in indexes {
+            let idx = index.max(0) as usize;
+            let page_index = plan.layout.page(idx);
+            let rel = idx - plan.layout.first(page_index);
+            wanted_rows_by_page.entry(page_index).or_default().push(rel);
+        }
+
         let mut page_items = Vec::new();
+        let mut uncached_pages = Vec::new();
         for page in &plan.pages {
             if cache.has(page) {
                 continue;
             }
             let pointer = pointers.get(page).ok_or_else(|| Error::new("doc page pointer missing"))?.await?;
             page_items.push((*page, pointer));
+            uncached_pages.push(*page);
         }
+
         let verify = self.verify_checksums;
-        #[cfg(feature = "zstd-pages")]
-        let decoder = zstd_pages::Decoder::default();
-        if let Err(error) = self.load_batch(
-            cache,
-            page_items,
-            &self.options.range_plans.doc_pages,
-            |pack| self.url(&format!("{packs_path}{pack}")),
-            |page, pointer, slice| {
-                #[cfg(feature = "zstd-pages")]
-                let inflated = decoder.inflate(meta_value, &slice, pointer, &format!("doc page {page}"), verify)?;
-                #[cfg(not(feature = "zstd-pages"))]
-                let inflated = inflate_object(&slice, pointer, &format!("doc page {page}"), verify)?;
-                let start = plan.layout.first(*page);
-                let rows = if extra {
-                    doc_pages::decode_doc_page_columns(&inflated, &fields, start)?
-                } else if street_v3 {
-                    doc_pages::decode_street_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
-                } else {
-                    doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2)?
-                };
-                Ok(Rc::new(rows))
-            },
-        )
-        .await {
-            // Corrupted bytes in a skipped pointer record can first surface
-            // as a payload checksum error. Allow a fresh read of both layers.
-            self.io.merged_ranges.invalidate(&self.url(&file));
-            for page in &plan.pages {
-                if !cache.has(page) {
-                    pointers.delete(page);
+        // Selective fast-path: if uncached pages only need a subset of rows, decode
+        // directly without materializing full 32-doc Maps into the page cache!
+        let mut selective_results: FxHashMap<(usize, usize), Value> = FxHashMap::default();
+        if !page_items.is_empty() {
+            let groups = crate::pointer::group_ranges(
+                page_items.into_iter().map(|(page, ptr)| (ptr, page)).collect(),
+                &self.options.range_plans.doc_pages,
+            );
+            #[cfg(feature = "zstd-pages")]
+            let custom_dict_owned = self.custom_zstd_dict.borrow().clone();
+            let results_cell = std::cell::RefCell::new(&mut selective_results);
+            let fetch_res = self
+                .io
+                .read_range_groups(
+                    groups,
+                    |group| self.url(&format!("{packs_path}{}", group.pack)),
+                    |group, buffer| {
+                        for (pointer, page) in &group.items {
+                            let slice = super::io::group_item_bytes(&buffer, group.start, pointer);
+                            #[cfg(feature = "zstd-pages")]
+                            let inflated = {
+                                let cd = custom_dict_owned.as_ref().map(|(id, b)| (id.as_str(), b.as_slice()));
+                                zstd_pages::inflate_page_with_cached_dctx(
+                                    &self.io.zstd_decoder,
+                                    meta_value,
+                                    &slice,
+                                    pointer,
+                                    &format!("doc page {page}"),
+                                    verify,
+                                    cd,
+                                )?
+                            };
+                            #[cfg(not(feature = "zstd-pages"))]
+                            let inflated = inflate_object(&slice, pointer, &format!("doc page {page}"), verify)?;
+                            let start = plan.layout.first(*page);
+                            let page_size = plan.layout.segment(*page).size;
+                            let want = wanted_rows_by_page.get(page).map(Vec::as_slice).unwrap_or(&[]);
+                            if want.len() * 2 < page_size && !want.is_empty() {
+                                // True selective row decode: zero wasted Maps for skipped rows!
+                                let rows = if v4 {
+                                    doc_pages::decode_doc_page_v4_rows(&inflated, &fields, start, want)?
+                                } else if extra {
+                                    let names: Vec<String> = fields.iter().map(|f| f.as_str().unwrap_or("").to_string()).collect();
+                                    doc_pages::decode_columns_selected(&inflated, &names, start, false, false, want)?
+                                } else if street_v3 {
+                                    doc_pages::decode_street_page_rows(&inflated, &fields, start, &meta_value["numeric_deltas"], want)?
+                                } else {
+                                    doc_pages::decode_primary_page_rows(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2, want)?
+                                };
+                                let mut map = results_cell.borrow_mut();
+                                for (rel, doc) in rows {
+                                    map.insert((*page, rel), doc);
+                                }
+                            } else {
+                                let rows = if v4 {
+                                    doc_pages::decode_doc_page_v4(&inflated, &fields, start)?
+                                } else if extra {
+                                    doc_pages::decode_doc_page_columns(&inflated, &fields, start)?
+                                } else if street_v3 {
+                                    doc_pages::decode_street_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
+                                } else {
+                                    doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2)?
+                                };
+                                cache.set(*page, crate::rt::Promise::resolved(Rc::new(rows)));
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            if let Err(error) = fetch_res {
+                self.io.merged_ranges.invalidate(&self.url(&file));
+                for page in &uncached_pages {
+                    if !cache.has(page) {
+                        pointers.delete(page);
+                    }
                 }
+                return Err(error);
             }
-            return Err(error);
         }
+
         let mut out = Vec::with_capacity(indexes.len());
         for index in indexes {
             let index = (*index).max(0) as usize;
             let page_index = plan.layout.page(index);
+            let rel = index - plan.layout.first(page_index);
+            if let Some(doc) = selective_results.get(&(page_index, rel)) {
+                out.push(doc.clone());
+                continue;
+            }
             let page = cache.get(&page_index).ok_or_else(|| Error::new("doc page missing"))?.await?;
-            match page.get(index - plan.layout.first(page_index)) {
+            match page.get(rel) {
                 Some(doc) if !doc.is_null() => out.push(doc.clone()),
                 _ => return Err(Error::new(format!("Rangefind doc page {page_index} is missing document {index}."))),
             }
@@ -345,7 +441,6 @@ impl IndexEngine {
         Ok(out)
     }
 
-    /// `loadDocs`.
     pub async fn load_docs(&self, indexes: &[i32], context: &mut ResultContext) -> Result<Vec<Value>> {
         let pages = self.manifest_at(&["docs", "pages"]);
         #[cfg(not(feature = "spatial-pages"))]
@@ -389,12 +484,16 @@ impl IndexEngine {
         let mut ordinals = Vec::new();
         let mut slots = Vec::new();
         for (slot, doc) in docs.iter_mut().enumerate() {
-            let Some(value) = doc.as_object_mut().and_then(|row| row.shift_remove("_extra")) else { continue };
+            let Some(value) = doc.as_object_mut().and_then(|row| row.remove("_extra")) else { continue };
             if value.is_null() {
                 continue;
             }
-            let ordinal = value.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0 && *n <= i32::MAX as f64
-                && *n < extras["total"].as_f64().unwrap_or(f64::INFINITY)).ok_or_else(|| Error::new("Invalid Rangefind extra ordinal."))?;
+            let ordinal = value
+                .as_f64()
+                .filter(|n| {
+                    *n >= 0.0 && n.fract() == 0.0 && *n <= i32::MAX as f64 && *n < extras["total"].as_f64().unwrap_or(f64::INFINITY)
+                })
+                .ok_or_else(|| Error::new("Invalid Rangefind extra ordinal."))?;
             if preview {
                 doc["detailsPending"] = Value::Bool(true);
             } else {
@@ -403,7 +502,9 @@ impl IndexEngine {
             }
         }
         if !ordinals.is_empty() {
-            let plan = self.doc_page_plan(&ordinals, context, &extras, true)?.ok_or_else(|| Error::new("Rangefind index is missing extra page pointers."))?;
+            let plan = self
+                .doc_page_plan(&ordinals, context, &extras, true)?
+                .ok_or_else(|| Error::new("Rangefind index is missing extra page pointers."))?;
             let payloads = self.load_doc_pages(&ordinals, &plan, &extras, true).await?;
             for (slot, mut payload) in slots.into_iter().zip(payloads) {
                 for field in ["details", "geometry"] {
@@ -416,14 +517,12 @@ impl IndexEngine {
         Ok(docs)
     }
 
-    /// `rowsToResults`: `{ ...doc, score, index }`.
     pub async fn rows_to_results(&self, rows: &[Row], context: &mut ResultContext) -> Result<Vec<Value>> {
         let indexes: Vec<i32> = rows.iter().map(|(doc, _)| *doc).collect();
         let docs = self.load_docs(&indexes, context).await?;
         Ok(docs.into_iter().zip(rows).map(|(doc, (index, score))| result_object(doc, *score, *index)).collect())
     }
 
-    /// `rowsToSearchResults`.
     pub async fn rows_to_search_results(&self, rows: &[Row], context: &mut ResultContext, include_results: bool) -> Result<Vec<Value>> {
         if !include_results {
             context.lane = "skipped".into();

@@ -18,7 +18,7 @@ use crate::pointer::Pointer;
 use crate::terms::expanded_terms_from_base_terms;
 use crate::typo::{
     best_main_index_typo_distance, is_typo_correction_token, main_index_typo_candidate_score, main_index_typo_probe_values,
-    ngram_overlap, normalize_main_index_typo_options, typo_max_edits_for, MainIndexTypoOptions,
+    ngram_overlap, normalize_main_index_typo_options, parse_typo_index_v2, typo_max_edits_for, MainIndexTypoOptions, TypoIndexV2,
 };
 use crate::util::json::{num, to_number, truthy, NULL};
 use crate::util::jsstr::{cmp16, len16};
@@ -168,6 +168,27 @@ fn doc_range_upper_bound(entries: &[TermHit], base: &HashSet<&str>, min_should_m
 }
 
 impl IndexEngine {
+    /// Load optional 1-RTT `rftypo-v2` SymSpell index configured via `search.typo.file`.
+    async fn load_typo_index_v2(&self) -> Result<Option<Rc<TypoIndexV2>>> {
+        if let Some(cached) = self.extension::<Option<Rc<TypoIndexV2>>>("typo_v2") {
+            return Ok((*cached).clone());
+        }
+        let file = self.manifest_at(&["search", "typo", "file"]).as_str().map(str::to_owned);
+        let Some(file) = file.filter(|s| !s.is_empty()) else {
+            self.set_extension("typo_v2", Rc::new(None::<Rc<TypoIndexV2>>));
+            return Ok(None);
+        };
+        let raw = self.io.fetch(&self.url(&file)).await?;
+        let bytes = if file.ends_with(".gz") || file.ends_with(".zst") || super::io::is_zstd(&raw) || super::io::is_gzip(&raw) {
+            self.io.inflate(&raw)?
+        } else {
+            raw
+        };
+        let parsed = Rc::new(parse_typo_index_v2(bytes)?);
+        self.set_extension("typo_v2", Rc::new(Some(parsed.clone())));
+        Ok(Some(parsed))
+    }
+
     pub(crate) fn typo_config(&self) -> Rc<TypoConfig> {
         if let Some(config) = self.extension::<TypoConfig>("typo") {
             return config;
@@ -206,22 +227,26 @@ impl IndexEngine {
         };
         let original_total = response_total(&response);
         let execution_plans: Vec<&TypoPlan> = correction.plans.iter().take(config.execution_plan_limit).collect();
-        let mut best: Option<(f64, &TypoPlan, Value)> = None;
-        for plan in &execution_plans {
+        // Run corrected search plans concurrently via `try_join_all`!
+        let corrected_responses = crate::rt::try_join_all(execution_plans.iter().map(|plan| async move {
             let corrected_request = TextRequest {
                 q: plan.q.clone(),
                 base_terms: plan.base_terms.clone(),
                 terms: expanded_terms_from_base_terms(&plan.base_terms),
                 ..request.clone()
             };
-            let corrected = self.run_skipped_text_search(&corrected_request).await?;
+            self.run_skipped_text_search(&corrected_request).await
+        }))
+        .await?;
+        let mut best: Option<(f64, &TypoPlan, Value)> = None;
+        for (plan, corrected) in execution_plans.iter().zip(corrected_responses) {
             let corrected_total = response_total(&corrected);
             if corrected_total <= original_total {
                 continue;
             }
             let value = plan.score + corrected_total.min(20.0) * 0.05;
             if best.as_ref().map(|(current, _, _)| value > *current).unwrap_or(true) {
-                best = Some((value, plan, corrected));
+                best = Some((value, *plan, corrected));
             }
         }
         let executed = execution_plans.len();
@@ -346,6 +371,8 @@ impl IndexEngine {
                 left.cmp(right)
             }
         });
+        // Keep track of best candidate per token index for multi-token typo repair.
+        let mut best_per_token: Vec<(usize, &AnalyzedTerm, TypoCandidate)> = Vec::new();
         for index in indexes {
             let item = &analyzed_terms[index];
             let candidates = self.typo_candidates_for_token(config, item, &mut debug).await?;
@@ -363,6 +390,11 @@ impl IndexEngine {
             } else {
                 config.options.max_token_candidates as usize
             };
+            if let Some(top) = strong.first() {
+                if top.term != item.term {
+                    best_per_token.push((index, item, (*top).clone()));
+                }
+            }
             for candidate in strong.into_iter().filter(|c| c.score >= min_score).take(per_token) {
                 let mut corrected = base_terms.to_vec();
                 if index >= corrected.len() {
@@ -400,6 +432,42 @@ impl IndexEngine {
                 }
             }
         }
+        // Multi-token typo repair plan: combine top candidate for each misspelled token!
+        if best_per_token.len() >= 2 {
+            let mut corrected = base_terms.to_vec();
+            let mut corr_json = Vec::with_capacity(best_per_token.len());
+            let mut total_score = 0.0;
+            for (index, item, cand) in &best_per_token {
+                if *index >= corrected.len() {
+                    corrected.resize(*index + 1, String::new());
+                }
+                corrected[*index] = cand.term.clone();
+                total_score += cand.score;
+                corr_json.push(json!({
+                    "from": item.raw,
+                    "to": cand.term,
+                    "surface": cand.surface,
+                    "distance": cand.distance,
+                    "df": num(cand.df),
+                    "score": num(super::authority_lane::js_to_fixed(cand.score, 3))
+                }));
+            }
+            let avg_score = total_score / best_per_token.len() as f64 + 0.15;
+            let q = corrected.join(" ");
+            if !plans.iter().any(|p| p.q == q) {
+                plans.push(TypoPlan {
+                    q,
+                    base_terms: corrected,
+                    corrections: Value::Array(corr_json),
+                    score: avg_score,
+                    estimated_upper_bound: 0.0,
+                    estimated_range_upper_bound: 0.0,
+                    estimated_block_upper_bound: 0.0,
+                    estimated_present_base_terms: 0,
+                    estimated_terms: 0,
+                });
+            }
+        }
         plans.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal).then_with(|| locale_compare(&a.q, &b.q)));
         if plans.is_empty() {
             return Ok(None);
@@ -432,15 +500,33 @@ impl IndexEngine {
         }
         let runtime = &config.options;
         let max_edits = typo_max_edits_for(scoring, runtime);
+        // Fast 1-RTT path: SymSpell `rftypo-v2` index when shipped!
+        if let Some(symspell) = self.load_typo_index_v2().await? {
+            let mut hits = symspell.lookup(scoring, max_edits, runtime.max_token_candidates as usize);
+            if hits.is_empty() && token != scoring {
+                hits = symspell.lookup(token, max_edits, runtime.max_token_candidates as usize);
+            }
+            let candidates: Vec<TypoCandidate> = hits
+                .into_iter()
+                .map(|h| TypoCandidate { surface: h.term.clone(), term: h.term, df: h.df as f64, distance: h.distance, score: h.score })
+                .collect();
+            debug.candidates += candidates.len();
+            return Ok(candidates);
+        }
         let probe_options = MainIndexTypoOptions { max_shard_lookups: (runtime.max_shard_lookups * 2).max(24), ..runtime.clone() };
         let probes = main_index_typo_probe_values(raw, token, &probe_options);
+        // Parallelize fallback shard directory probes via `try_join_all`!
+        let resolved_probes = crate::rt::try_join_all(
+            probes.iter().map(|probe| {
+                self.resolve_directory_shard(probe, &self.term_directory, self.info.base_shard_depth, self.info.max_shard_depth)
+            }),
+        )
+        .await?;
         let mut by_shard: Vec<(String, Pointer)> = Vec::new();
-        for probe in &probes {
-            let resolved = self
-                .resolve_directory_shard(probe, &self.term_directory, self.info.base_shard_depth, self.info.max_shard_depth)
-                .await?;
+        let mut seen_shards = rustc_hash::FxHashSet::default();
+        for resolved in resolved_probes {
             let Some((shard, entry)) = resolved else { continue };
-            if by_shard.iter().any(|(name, _)| *name == shard) {
+            if !seen_shards.insert(shard.clone()) {
                 continue;
             }
             if !debug.shards.contains(&shard) && debug.shards.len() + by_shard.len() >= runtime.max_shard_lookups as usize {
@@ -452,8 +538,6 @@ impl IndexEngine {
         let token_len = len16(token) as i64;
         let scoring_len = len16(scoring);
         let scoring_first = scoring.encode_utf16().next();
-        // Reuse shared prefix work across the packed term keys. Each path
-        // is bounded by the same 32 UTF-16 units as is_typo_correction_token.
         let mut surface_path = traversal::Traversal::new(scoring, max_edits);
         let mut token_path = (token != scoring).then(|| traversal::Traversal::new(token, max_edits));
         let mut candidates: Vec<TypoCandidate> = Vec::new();
@@ -461,30 +545,30 @@ impl IndexEngine {
         for (shard, _) in &by_shard {
             debug.shards.insert(shard.clone());
             let Some((_, data)) = loaded.iter().find(|(name, _)| name == shard) else { continue };
-            for (candidate_term, entry) in &data.terms {
+            for (candidate_term, entry) in data.iter_all_terms() {
                 debug.scanned += 1;
-                if candidate_term == token || (len16(candidate_term) as i64 - token_len).abs() > max_edits as i64 + 4 {
+                if candidate_term == token || (len16(&candidate_term) as i64 - token_len).abs() > max_edits as i64 + 4 {
                     continue;
                 }
-                if !surface_path.possible(candidate_term) && !token_path.as_mut().is_some_and(|path| path.possible(candidate_term)) {
+                if !surface_path.possible(&candidate_term) && !token_path.as_mut().is_some_and(|path| path.possible(&candidate_term)) {
                     continue;
                 }
-                if !is_typo_correction_token(candidate_term) {
+                if !is_typo_correction_token(&candidate_term) {
                     continue;
                 }
                 if scoring_first != candidate_term.encode_utf16().next() {
                     let threshold = if scoring_len <= 5 { 0.2 } else { 0.25 };
-                    if ngram_overlap(scoring, candidate_term) < threshold
-                        && (token == scoring || ngram_overlap(token, candidate_term) < threshold)
+                    if ngram_overlap(scoring, &candidate_term) < threshold
+                        && (token == scoring || ngram_overlap(token, &candidate_term) < threshold)
                     {
                         continue;
                     }
                 }
-                let best = best_main_index_typo_distance(scoring, candidate_term, max_edits);
+                let best = best_main_index_typo_distance(scoring, &candidate_term, max_edits);
                 let mut distance = best.distance;
                 let mut surface = best.surface;
                 if distance > max_edits && token != scoring {
-                    let term_distance = best_main_index_typo_distance(token, candidate_term, max_edits);
+                    let term_distance = best_main_index_typo_distance(token, &candidate_term, max_edits);
                     distance = term_distance.distance;
                     surface = term_distance.surface;
                 }
@@ -494,7 +578,7 @@ impl IndexEngine {
                 let df = entry.df as f64;
                 let score = main_index_typo_candidate_score(scoring, &surface, df, distance as f64);
                 let candidate = TypoCandidate { surface, term: candidate_term.clone(), df, distance, score };
-                match positions.get(candidate_term) {
+                match positions.get(&candidate_term) {
                     Some(&position) => {
                         let previous = &candidates[position];
                         if candidate.score > previous.score || (candidate.score == previous.score && candidate.df > previous.df) {
@@ -502,7 +586,7 @@ impl IndexEngine {
                         }
                     }
                     None => {
-                        positions.insert(candidate_term.clone(), candidates.len());
+                        positions.insert(candidate_term, candidates.len());
                         candidates.push(candidate);
                     }
                 }
@@ -572,6 +656,12 @@ fn should_attempt_typo_fallback(options: &MainIndexTypoOptions, request: &TextRe
         return false;
     }
     let total = to_number(response.get("total").unwrap_or(&NULL));
+    // Skip typo fallback when surface-exact already satisfies top-k!
+    if response.get("stats").and_then(|s| s.get("typoSkippedReason")).and_then(Value::as_str) == Some("surface-exact")
+        && total >= request.size as f64
+    {
+        return false;
+    }
     if total == 0.0 {
         return true;
     }

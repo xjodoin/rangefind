@@ -22,7 +22,9 @@ use crate::util::bytes::Reader;
 use crate::util::json;
 
 pub const DOC_VALUE_MANIFEST_FORMAT: &str = "rfdvm-v1";
+pub const DOC_VALUE_MANIFEST_V2_FORMAT: &str = "rfdvm-v2";
 const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION_V2: u64 = 2;
 pub const CHECKSUM_ROW_BYTES: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,12 +78,39 @@ pub struct DocValuesMeta {
 }
 
 impl DocValuesMeta {
+    pub fn new(
+        storage: String,
+        compression: String,
+        format: String,
+        chunk_size: usize,
+        lookup_chunk_size: Option<usize>,
+        total: Option<u64>,
+        fields: Vec<DocValueFieldMeta>,
+        packs: Vec<String>,
+        checksum_rows: Option<ChecksumRowsMeta>,
+    ) -> Self {
+        let mut meta = DocValuesMeta {
+            storage,
+            compression,
+            format,
+            chunk_size,
+            lookup_chunk_size,
+            total,
+            fields,
+            packs,
+            checksum_rows,
+            index: HashMap::new(),
+        };
+        meta.build_index();
+        meta
+    }
+
     /// `docValues.fields[field]`
     pub fn field(&self, name: &str) -> Option<&DocValueFieldMeta> {
         self.index.get(name).map(|&i| &self.fields[i])
     }
 
-    fn build_index(&mut self) {
+    pub fn build_index(&mut self) {
         self.index = self.fields.iter().enumerate().map(|(i, field)| (field.name.clone(), i)).collect();
     }
 
@@ -116,7 +145,14 @@ fn view_f64(r: &Reader, pos: usize) -> Result<f64> {
     Ok(f64::from_le_bytes(r.bytes[pos..pos + 8].try_into().expect("8 bytes")))
 }
 
-fn decode_chunk_section(r: &mut Reader, chunk_size: u64, total: u64, packs: &[String], next_row: &mut Option<u64>) -> Result<Vec<Option<DocValueChunkMeta>>> {
+fn decode_chunk_section(
+    r: &mut Reader,
+    chunk_size: u64,
+    total: u64,
+    packs: &[String],
+    next_row: &mut Option<u64>,
+    inline_xxh3: bool,
+) -> Result<Vec<Option<DocValueChunkMeta>>> {
     let count = r.varint_usize();
     let mut chunks = Vec::with_capacity(count.min(1 << 20));
     let mut pack_index = 0f64;
@@ -131,7 +167,20 @@ fn decode_chunk_section(r: &mut Reader, chunk_size: u64, total: u64, packs: &[St
         let index = if pack_index >= 0.0 { Some(pack_index as usize) } else { None };
         let pack = index.and_then(|i| packs.get(i)).cloned().unwrap_or_default();
         let mut pointer = Pointer::new(pack, offset.max(0.0) as u64, length);
-        if let Some(row) = next_row.as_mut() {
+        if inline_xxh3 {
+            let logical = r.varint();
+            if logical > 0 {
+                pointer.logical_length = Some(logical);
+            }
+            if r.pos + 8 > r.bytes.len() {
+                return Err(data_view_error());
+            }
+            let hash = u64::from_le_bytes(r.bytes[r.pos..r.pos + 8].try_into().expect("8 bytes"));
+            r.pos += 8;
+            if hash != 0 {
+                pointer = pointer.with_xxh3(hash);
+            }
+        } else if let Some(row) = next_row.as_mut() {
             pointer.checksum_row = Some(*row);
             *row += 1;
         }
@@ -185,14 +234,16 @@ fn decode_chunk_section(r: &mut Reader, chunk_size: u64, total: u64, packs: &[St
     Ok(chunks)
 }
 
-/// `parseDocValueManifest(buffer)` (binary `rfdvm-v1`).
+/// `parseDocValueManifest(buffer)` — reads both `rfdvm-v1` (checksum sidecar)
+/// and `rfdvm-v2` (inline raw 8-byte `xxh3_64` checksums, zero extra RTT).
 pub fn parse_doc_value_manifest(bytes: &[u8]) -> Result<DocValuesMeta> {
     check_magic(bytes, DOC_VALUE_MANIFEST_MAGIC, "Unsupported Rangefind doc-value manifest")?;
     let mut r = Reader::at(bytes, DOC_VALUE_MANIFEST_MAGIC.len());
     let version = r.varint();
-    if version != FORMAT_VERSION {
+    if version != FORMAT_VERSION && version != FORMAT_VERSION_V2 {
         return Err(Error::new(format!("Unsupported Rangefind doc-value manifest version {version}")));
     }
+    let inline_xxh3 = version == FORMAT_VERSION_V2;
     let chunk_size = r.varint();
     let lookup_chunk_size = r.varint();
     let total = r.varint();
@@ -206,7 +257,7 @@ pub fn parse_doc_value_manifest(bytes: &[u8]) -> Result<DocValuesMeta> {
     for _ in 0..pack_count {
         packs.push(read_utf8(&mut r));
     }
-    let mut next_row = if checksums_file.is_empty() { None } else { Some(0u64) };
+    let mut next_row = if inline_xxh3 || checksums_file.is_empty() { None } else { Some(0u64) };
     let field_count = r.varint_usize();
     let mut meta = DocValuesMeta {
         storage,
@@ -227,19 +278,140 @@ pub fn parse_doc_value_manifest(bytes: &[u8]) -> Result<DocValuesMeta> {
         let words = r.varint();
         let has_lookup = r.bytes.get(r.pos).copied() == Some(1);
         r.pos += 1;
-        let chunks = decode_chunk_section(&mut r, chunk_size, total, &packs, &mut next_row)?;
-        let lookup_chunks = if has_lookup { decode_chunk_section(&mut r, lookup_chunk_size, total, &packs, &mut next_row)? } else { Vec::new() };
+        let chunks = decode_chunk_section(&mut r, chunk_size, total, &packs, &mut next_row, inline_xxh3)?;
+        let lookup_chunks = if has_lookup {
+            decode_chunk_section(&mut r, lookup_chunk_size, total, &packs, &mut next_row, inline_xxh3)?
+        } else {
+            Vec::new()
+        };
         meta.set_field(DocValueFieldMeta { name, kind, type_, words, chunks, lookup_chunks });
     }
     if r.pos != bytes.len() {
         return Err(Error::new("Rangefind doc-value manifest has trailing bytes."));
     }
     meta.packs = packs;
-    if !checksums_file.is_empty() {
+    if !inline_xxh3 && !checksums_file.is_empty() {
         meta.checksum_rows = Some(ChecksumRowsMeta { file: checksums_file, algorithm: checksum_algorithm, row_bytes: CHECKSUM_ROW_BYTES });
     }
     meta.build_index();
     Ok(meta)
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn push_zigzag_i64(out: &mut Vec<u8>, value: i64) {
+    let z = ((value << 1) ^ (value >> 63)) as u64;
+    push_varint(out, z);
+}
+
+fn push_utf8(out: &mut Vec<u8>, text: &str) {
+    push_varint(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn encode_chunk_section_v2(out: &mut Vec<u8>, chunks: &[Option<DocValueChunkMeta>]) {
+    push_varint(out, chunks.len() as u64);
+    let mut prev_pack = 0i64;
+    let mut prev_offset = 0i64;
+    for chunk in chunks {
+        let Some(c) = chunk else {
+            push_zigzag_i64(out, -prev_pack - 1);
+            prev_pack = -1;
+            push_zigzag_i64(out, -prev_offset);
+            prev_offset = 0;
+            push_varint(out, 0);
+            out.push(0);
+            push_varint(out, 0);
+            out.extend_from_slice(&0u64.to_le_bytes());
+            continue;
+        };
+        let pack_idx = c.pack_index.map(|p| p as i64).unwrap_or(-1);
+        let offset = c.pointer.offset as i64;
+        push_zigzag_i64(out, pack_idx - prev_pack);
+        push_zigzag_i64(out, offset - prev_offset);
+        prev_pack = pack_idx;
+        prev_offset = offset;
+        push_varint(out, c.pointer.length);
+        out.push(c.width as u8);
+        push_varint(out, c.pointer.logical_length.unwrap_or(0));
+        out.extend_from_slice(&c.pointer.xxh3_64().unwrap_or(0).to_le_bytes());
+    }
+    let has_minmax = chunks.iter().any(|c| c.as_ref().is_some_and(|m| m.min.is_some() && m.max.is_some()));
+    let words_len = chunks.iter().filter_map(|c| c.as_ref()?.words.as_ref().map(Vec::len)).max().unwrap_or(0);
+    let flags = (u8::from(has_minmax)) | (u8::from(words_len > 0) << 1);
+    out.push(flags);
+    if flags & 1 != 0 {
+        let mut bitmap = vec![0u8; chunks.len().div_ceil(8)];
+        for (i, c) in chunks.iter().enumerate() {
+            if c.as_ref().is_some_and(|m| m.min.is_some() && m.max.is_some()) {
+                bitmap[i >> 3] |= 1 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&bitmap);
+        for c in chunks.iter().flatten() {
+            if let (Some(min), Some(max)) = (c.min, c.max) {
+                out.extend_from_slice(&min.to_le_bytes());
+                out.extend_from_slice(&max.to_le_bytes());
+            }
+        }
+    }
+    if flags & 2 != 0 {
+        push_varint(out, words_len as u64);
+        let mut bitmap = vec![0u8; chunks.len().div_ceil(8)];
+        for (i, c) in chunks.iter().enumerate() {
+            if c.as_ref().is_some_and(|m| m.words.is_some()) {
+                bitmap[i >> 3] |= 1 << (i & 7);
+            }
+        }
+        out.extend_from_slice(&bitmap);
+        for c in chunks.iter().flatten() {
+            if let Some(words) = &c.words {
+                for w in 0..words_len {
+                    out.extend_from_slice(&(words.get(w).copied().unwrap_or(0) as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Encode [`DocValuesMeta`] as `rfdvm-v2` with inline raw 8-byte `xxh3_64`
+/// checksums (eliminates the separate checksum sidecar RTT on Wave 2 indexes).
+pub fn encode_doc_value_manifest_v2(meta: &DocValuesMeta) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(DOC_VALUE_MANIFEST_MAGIC);
+    push_varint(&mut out, FORMAT_VERSION_V2);
+    push_varint(&mut out, meta.chunk_size as u64);
+    push_varint(&mut out, meta.lookup_chunk_size.unwrap_or(meta.chunk_size) as u64);
+    push_varint(&mut out, meta.total.unwrap_or(0));
+    push_utf8(&mut out, &meta.storage);
+    push_utf8(&mut out, &meta.compression);
+    push_utf8(&mut out, &meta.format);
+    push_utf8(&mut out, "");
+    push_utf8(&mut out, "xxh3-64");
+    push_varint(&mut out, meta.packs.len() as u64);
+    for pack in &meta.packs {
+        push_utf8(&mut out, pack);
+    }
+    push_varint(&mut out, meta.fields.len() as u64);
+    for field in &meta.fields {
+        push_utf8(&mut out, &field.name);
+        push_utf8(&mut out, &field.kind);
+        push_utf8(&mut out, &field.type_);
+        push_varint(&mut out, field.words);
+        let has_lookup = !field.lookup_chunks.is_empty();
+        out.push(u8::from(has_lookup));
+        encode_chunk_section_v2(&mut out, &field.chunks);
+        if has_lookup {
+            encode_chunk_section_v2(&mut out, &field.lookup_chunks);
+        }
+    }
+    out
 }
 
 fn opt_num(value: &Value) -> Option<f64> {

@@ -34,6 +34,8 @@ pub mod query_bundle;
 pub mod segment;
 pub mod text_routing;
 
+pub use object_store::xxh3_64;
+
 pub use object_store::verify_pointer;
 
 use std::cmp::Ordering;
@@ -319,12 +321,6 @@ impl doc_values::FacetValue {
             doc_values::FacetValue::Codes(codes) => Some(codes.iter().map(|c| *c as u32).collect()),
             doc_values::FacetValue::Words(_) => None,
         }
-    }
-}
-
-impl doc_values::DocValueChunk {
-    pub fn value_at(&self, doc: usize) -> doc_values::DocValue {
-        self.value(doc).clone()
     }
 }
 

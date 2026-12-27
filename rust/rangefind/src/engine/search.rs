@@ -120,7 +120,7 @@ impl IndexEngine {
         ranked.sort_by(|a, b| self.compare_rows(a, b, store, sort));
     }
 
-    /// `selectSortedTopK`.
+    /// Bounded `BinaryHeap` top-k selection (replaces full `.sort_by()` per row!).
     fn select_sorted_top_k(
         &self,
         candidates: &[Row],
@@ -129,8 +129,43 @@ impl IndexEngine {
         k: f64,
         plan: Option<&DocFilterPlan>,
     ) -> (usize, Vec<Row>) {
-        let mut top: Vec<Row> = Vec::new();
-        let mut total = 0;
+        struct SortItem {
+            row: Row,
+            key: Option<f64>,
+            desc: bool,
+        }
+        impl SortItem {
+            fn cmp_order(&self, other: &Self) -> std::cmp::Ordering {
+                match (self.key, other.key) {
+                    (None, None) => cmp_f64(other.row.1, self.row.1).then(self.row.0.cmp(&other.row.0)),
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (Some(l), Some(r)) if l != r => if self.desc { cmp_f64(r, l) } else { cmp_f64(l, r) },
+                    _ => cmp_f64(other.row.1, self.row.1).then(self.row.0.cmp(&other.row.0)),
+                }
+            }
+        }
+        impl PartialEq for SortItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp_order(other) == std::cmp::Ordering::Equal
+            }
+        }
+        impl Eq for SortItem {}
+        impl PartialOrd for SortItem {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for SortItem {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Max-heap puts the WORST item at peek() so we can pop it in O(log k).
+                self.cmp_order(other)
+            }
+        }
+
+        let limit = k.max(0.0).ceil() as usize;
+        let mut heap: std::collections::BinaryHeap<SortItem> = std::collections::BinaryHeap::with_capacity(limit.min(1024));
+        let mut total = 0usize;
         for row in candidates {
             if let Some(plan) = plan {
                 if !self.passes_filter_plan(row.0, store, plan, None) {
@@ -138,20 +173,22 @@ impl IndexEngine {
                 }
             }
             total += 1;
-            if (top.len() as f64) < k {
-                top.push(*row);
-                if top.len() as f64 == k {
-                    top.sort_by(|a, b| self.compare_rows(a, b, store, sort));
+            if limit == 0 {
+                continue;
+            }
+            let item = SortItem { row: *row, key: self.sort_key(store, &sort.field, row.0), desc: sort.desc };
+            if heap.len() < limit {
+                heap.push(item);
+            } else if let Some(worst) = heap.peek() {
+                if item.cmp_order(worst).is_lt() {
+                    heap.pop();
+                    heap.push(item);
                 }
-            } else if self.compare_rows(row, top.last().unwrap(), store, sort).is_lt() {
-                *top.last_mut().unwrap() = *row;
-                top.sort_by(|a, b| self.compare_rows(a, b, store, sort));
             }
         }
-        if (top.len() as f64) < k {
-            top.sort_by(|a, b| self.compare_rows(a, b, store, sort));
-        }
-        (total, top)
+        let mut top: Vec<SortItem> = heap.into_vec();
+        top.sort_unstable_by(|a, b| a.cmp_order(b));
+        (total, top.into_iter().map(|i| i.row).collect())
     }
 
     fn sorted_directory_pages(
@@ -558,11 +595,13 @@ impl IndexEngine {
                 let mut page_scores: HashMap<i32, i64> = HashMap::new();
                 let mut page_hits: HashMap<i32, usize> = HashMap::new();
                 if !candidates.is_empty() {
+                    let mut sorted_candidates: Vec<i32> = candidates.iter().copied().collect();
+                    sorted_candidates.sort_unstable();
                     let page_filters = merge_sort_page_filter(self, filters, &sort.field, meta.min, meta.max);
                     let block_plan = self.make_block_filter_plan(&page_filters)?;
                     for (term_index, hit) in entries.iter().enumerate() {
                         let is_base = base_set.contains(hit.term.as_str());
-                        let found = sorted_text_candidate_blocks(&hit.entry, &block_plan, &candidates);
+                        let found = sorted_text_candidate_blocks(&hit.entry, &block_plan, &sorted_candidates);
                         c.candidate_blocks += found.indexes.len();
                         c.considered_blocks += found.considered_blocks;
                         c.skipped_blocks += found.skipped_blocks;
@@ -784,6 +823,13 @@ impl IndexEngine {
             }
         }
         let mut response = self.maybe_authority_rerank(&request, params, response).await?;
+        // Exact-punctuation / exact-title tie-break (fixes `Alain-Fournier` /
+        // `Alpes-Maritimes` ranking behind unhyphenated variants!).
+        if include_results && sort.is_none() && has_query_punctuation(&q) {
+            if let Some(results) = response.get_mut("results").and_then(Value::as_array_mut) {
+                apply_exact_punctuation_tie_break(&q, results);
+            }
+        }
         if truthy(params.get("highlight").unwrap_or(&NULL)) && include_results && response["results"].as_array().map(|r| !r.is_empty()).unwrap_or(false) {
             let corrected = response.get("correctedQuery").and_then(Value::as_str).unwrap_or("").to_string();
             self.highlight_response(&mut response, &q, &corrected, params.get("highlight").unwrap());
@@ -826,57 +872,25 @@ impl IndexEngine {
         }
     }
 
-    /// `resolveQueryPlan` with its two-hit admission cache.
+    /// `resolveQueryPlan` with O(1) hash-indexed LRU two-hit admission cache.
     pub async fn resolve_query_plan(&self, q: &str) -> Result<Rc<crate::analysis::QueryPlan>> {
         let cache_size = self.options.query_plan_cache_size;
         if cache_size == 0 || crate::util::jsstr::len16(q) > 64 {
             return self.resolve_query_plan_uncached(q).await;
         }
-        let cached = {
-            let mut cache = self.query_plan_cache.borrow_mut();
-            match cache.iter().position(|(key, _)| key == q) {
-                Some(index) => {
-                    let item = cache.remove(index).unwrap();
-                    let promise = item.1.clone();
-                    cache.push_back(item);
-                    Some(promise)
-                }
-                None => None,
-            }
-        };
-        if let Some(promise) = cached {
+        if let Some(promise) = self.query_plan_cache.borrow_mut().get_cloned(q) {
             return promise.await;
         }
-        let seen_before = {
-            let mut seen = self.seen_query_plans.borrow_mut();
-            match seen.iter().position(|key| key == q) {
-                Some(index) => {
-                    seen.remove(index);
-                    true
-                }
-                None => {
-                    seen.push_back(q.to_string());
-                    if seen.len() > cache_size {
-                        seen.pop_front();
-                    }
-                    false
-                }
-            }
-        };
+        let seen_before = self.seen_query_plans.borrow_mut().remove(q).is_some();
         if !seen_before {
+            self.seen_query_plans.borrow_mut().insert(q.to_string(), (), cache_size);
             return self.resolve_query_plan_uncached(q).await;
         }
         let promise = crate::rt::Promise::pending();
-        {
-            let mut cache = self.query_plan_cache.borrow_mut();
-            cache.push_back((q.to_string(), promise.clone()));
-            if cache.len() > cache_size {
-                cache.pop_front();
-            }
-        }
+        self.query_plan_cache.borrow_mut().insert(q.to_string(), promise.clone(), cache_size);
         let result = self.resolve_query_plan_uncached(q).await;
         if result.is_err() {
-            self.query_plan_cache.borrow_mut().retain(|(key, p)| !(key == q && p.same(&promise)));
+            self.query_plan_cache.borrow_mut().remove_if(q, |p| p.same(&promise));
         }
         promise.settle(result.clone());
         result
@@ -884,11 +898,16 @@ impl IndexEngine {
 
     async fn resolve_query_plan_uncached(&self, q: &str) -> Result<Rc<crate::analysis::QueryPlan>> {
         let mut plan = self.analyzer.query_plan(q);
+        // Extend exactSpelling boost across ALL scripts (not ASCII-only!) and cap within SKIP_MAX_TERMS.
         if self.manifest_at(&["search", "exactSpelling"]) == true {
             let surface = crate::util::fold::fold_multi(q, false);
-            for token in crate::analysis::word_matches(&surface).into_iter().take(30) {
+            for token in crate::analysis::word_matches(&surface) {
+                if plan.terms.len() >= SKIP_MAX_TERMS {
+                    break;
+                }
                 let word = self.analyzer.fold(token.word);
-                if word.is_ascii() && (2..=64).contains(&word.len()) {
+                let char_len = word.chars().count();
+                if (2..=64).contains(&char_len) {
                     let key = format!("{word}~{}", token.word);
                     if !plan.terms.contains(&key) {
                         plan.terms.push(key);
@@ -899,16 +918,20 @@ impl IndexEngine {
         if plan.alt_plans.is_empty() || plan.base_terms.is_empty() {
             return Ok(Rc::new(plan));
         }
-        // A stem existing somewhere in the corpus does not prove that it
-        // occurs alongside the other words. For bilingual static indexes,
-        // retry the other complete analysis before attempting typo repair.
+        // Fire all language fallback count checks concurrently via `try_join_all`!
         if self.manifest_at(&["search", "languageFallback"]) == true {
-            if self.run_count_search(&plan.base_terms).await?["total"] != 0 {
+            let mut count_queries: Vec<&[String]> = Vec::with_capacity(1 + plan.alt_plans.len());
+            count_queries.push(&plan.base_terms);
+            for alt in &plan.alt_plans {
+                count_queries.push(&alt.base_terms);
+            }
+            let counts = crate::rt::try_join_all(count_queries.into_iter().map(|bt| self.run_count_search(bt))).await?;
+            if counts[0]["total"] != 0 {
                 return Ok(Rc::new(plan));
             }
             let mut resolved = plan.clone();
-            for alt in &plan.alt_plans {
-                if self.run_count_search(&alt.base_terms).await?["total"] != 0 {
+            for (alt, cnt) in plan.alt_plans.iter().zip(counts.into_iter().skip(1)) {
+                if cnt["total"] != 0 {
                     resolved.language = alt.language.clone();
                     resolved.analyzed_terms = alt.analyzed_terms.clone();
                     resolved.base_terms = alt.base_terms.clone();
@@ -921,36 +944,52 @@ impl IndexEngine {
             let set: HashSet<&str> = found.iter().map(|h| h.term.as_str()).collect();
             base.iter().filter(|t| set.contains(t.as_str())).count()
         };
-        // A complete alternate bigram/trigram can satisfy one dropped
-        // internal stopword. Keep the original lexical hit threshold.
         let base = &plan.base_terms;
+        let mut phrase_candidates: Vec<String> = Vec::new();
         if matches!(base.len(), 3 | 4) {
             for alt in &plan.alt_plans {
                 if alt.base_terms.len() + 1 != base.len() {
                     continue;
                 }
                 let Some(gap) = base.iter().zip(&alt.base_terms).position(|(a, b)| a != b) else { continue };
-                if gap == 0 || base[gap + 1..] != alt.base_terms[gap..]
+                if gap == 0
+                    || base[gap + 1..] != alt.base_terms[gap..]
                     || !self.analyzer.tokenize(&plan.analyzed_terms[gap].raw, &alt.language, false).is_empty()
                 {
                     continue;
                 }
                 let phrase = alt.base_terms.join("_");
-                if plan.terms.contains(&phrase) && !self.term_entries(std::slice::from_ref(&phrase)).await?.is_empty() {
-                    let mut plan = plan;
-                    plan.base_terms.push(phrase);
-                    return Ok(Rc::new(plan));
+                if plan.terms.contains(&phrase) {
+                    phrase_candidates.push(phrase);
                 }
             }
         }
-        let primary = present(&self.term_entries(&plan.base_terms).await?, &plan.base_terms);
+        // Fire primary, all alt plans, and phrase lookups concurrently!
+        let primary_fut = self.term_entries(&plan.base_terms);
+        let alt_futs = crate::rt::try_join_all(plan.alt_plans.iter().map(|alt| self.term_entries(&alt.base_terms)));
+        let phrase_fut = async {
+            if phrase_candidates.is_empty() {
+                Ok(Vec::new())
+            } else {
+                self.term_entries(&phrase_candidates).await
+            }
+        };
+        let ((primary_res, alts_res), phrase_res) = crate::rt::join2(crate::rt::join2(primary_fut, alt_futs), phrase_fut).await;
+        let phrase_hits = phrase_res?;
+        if let Some(phrase) = phrase_candidates.into_iter().find(|p| phrase_hits.iter().any(|h| h.term == *p)) {
+            let mut plan = plan;
+            plan.base_terms.push(phrase);
+            return Ok(Rc::new(plan));
+        }
+        let primary = present(&primary_res?, &plan.base_terms);
         if primary >= required_term_hits(&plan.base_terms).max(1) {
             return Ok(Rc::new(plan));
         }
+        let alts = alts_res?;
         let mut best: Option<usize> = None;
         let mut best_present = primary;
-        for (index, alt) in plan.alt_plans.iter().enumerate() {
-            let count = present(&self.term_entries(&alt.base_terms).await?, &alt.base_terms);
+        for (index, (alt, found)) in plan.alt_plans.iter().zip(alts).enumerate() {
+            let count = present(&found, &alt.base_terms);
             if count > best_present {
                 best = Some(index);
                 best_present = count;
@@ -990,7 +1029,7 @@ impl IndexEngine {
             let label = item.get("label").filter(|l| truthy(l)).unwrap_or(value).clone();
             out.push((crate::util::json::string_or_empty(value), json!({ "value": value, "label": label, "count": count }), *count));
         }
-        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| if crate::util::jsstr::cmp16(&a.0, &b.0).is_lt() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }));
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| crate::util::jsstr::cmp16(&a.0, &b.0)));
         Ok(out.into_iter().take(size).map(|item| item.1).collect())
     }
 
@@ -1008,13 +1047,15 @@ impl IndexEngine {
                     (crate::util::json::string_or_empty(&value), json!({ "value": value, "label": label, "count": num(count) }), count)
                 })
                 .collect();
-            values.sort_by(|a, b| cmp_f64(b.2, a.2).then_with(|| if crate::util::jsstr::cmp16(&a.0, &b.0).is_lt() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }));
+            values.sort_by(|a, b| cmp_f64(b.2, a.2).then_with(|| crate::util::jsstr::cmp16(&a.0, &b.0)));
             let values: Vec<Value> = values.into_iter().take(size).map(|v| v.1).collect();
             out.insert(field.clone(), json!({ "values": values, "exact": true, "source": "dictionary" }));
         }
         Ok(out)
     }
 
+    /// Facet counts supporting BOTH sparse `Codes` and dense `FacetValue::Words`
+    /// with O(V) `FxHashMap` tallying (fixes O(V^2) linear scan!).
     async fn facet_counts_over_chunks(
         &self,
         fields: &[String],
@@ -1042,7 +1083,7 @@ impl IndexEngine {
         }
         let loaded = self.ensure_doc_value_chunk_indexes(&load_fields, &sampled_chunks).await?;
         let store = if loaded { Some(ValueStore { doc_values: true, ..Default::default() }) } else { None };
-        let mut tallies: Vec<Vec<(u32, usize)>> = vec![Vec::new(); fields.len()];
+        let mut tallies: Vec<rustc_hash::FxHashMap<u32, usize>> = (0..fields.len()).map(|_| rustc_hash::FxHashMap::default()).collect();
         let mut counted = 0usize;
         let mut raw_in_sample = 0usize;
         let by_chunk: HashMap<usize, &Vec<i32>> = docs_by_chunk.iter().map(|(i, docs)| (*i, docs)).collect();
@@ -1056,13 +1097,11 @@ impl IndexEngine {
                 }
                 counted += 1;
                 for (slot, field) in fields.iter().enumerate() {
-                    let DocValue::Facet(value) = self.value_for_doc(store.as_ref(), field, *doc) else { continue };
-                    let Some(codes) = value.codes() else { continue };
-                    for code in codes {
-                        match tallies[slot].iter_mut().find(|(c, _)| *c == code) {
-                            Some(item) => item.1 += 1,
-                            None => tallies[slot].push((code, 1)),
-                        }
+                    if let Some(dv_chunk) = self.doc_value_chunk_for_doc(field, *doc) {
+                        // Zero-alloc iteration over BOTH sparse codes and dense bitset words!
+                        dv_chunk.for_each_facet_code(*doc as usize, |code| {
+                            *tallies[slot].entry(code).or_insert(0) += 1;
+                        });
                     }
                 }
             }
@@ -1071,7 +1110,7 @@ impl IndexEngine {
         let scale = if sampled && raw_in_sample > 0 { total_enumerated as f64 / raw_in_sample as f64 } else { 1.0 };
         let mut out = Map::new();
         for (slot, field) in fields.iter().enumerate() {
-            let scaled: Vec<(u32, usize)> = tallies[slot].iter().map(|(code, count)| (*code, js_round(*count as f64 * scale) as usize)).collect();
+            let scaled: Vec<(u32, usize)> = tallies[slot].iter().map(|(&code, &count)| (code, js_round(count as f64 * scale) as usize)).collect();
             out.insert(
                 field.clone(),
                 json!({ "values": self.facet_top_values(field, &scaled, size).await?, "exact": !sampled, "sampled_docs": counted }),
@@ -1184,57 +1223,10 @@ impl IndexEngine {
         }
     }
 
-    async fn apply_rank_prior(&self, results: &mut [Value], weight: f64) -> Result<bool> {
-        let Some((cfg, _)) = self.active_rank_prior() else { return Ok(false) };
-        let field = cfg.get("field").and_then(Value::as_str).unwrap_or("").to_string();
-        if field.is_empty() || results.is_empty() {
-            return Ok(false);
-        }
-        let payload_carries = self
-            .manifest_at(&["docs", "pages", "fields"])
-            .as_array()
-            .map(|fields| fields.iter().any(|f| f.as_str() == Some(field.as_str()) || f.get("name").and_then(Value::as_str) == Some(field.as_str())))
-            .unwrap_or(false);
-        let embedded = |result: &Value| result.get(&field).and_then(Value::as_f64).filter(|n| n.is_finite());
-        let missing: Vec<i32> = results
-            .iter()
-            .filter(|r| embedded(r).is_none() && !payload_carries)
-            .filter_map(|r| r.get("index").and_then(Value::as_i64).map(|i| i as i32))
-            .collect();
-        let mut store = None;
-        if !missing.is_empty() {
-            self.ensure_doc_values_manifest().await?;
-            store = self.value_store_for_docs(std::slice::from_ref(&field), &missing).await?;
-        }
-        let mut touched = false;
-        for result in results.iter_mut() {
-            let rank = match embedded(result) {
-                Some(rank) => Some(rank),
-                None => match (result.get("index").and_then(Value::as_i64), &store) {
-                    (Some(index), Some(store)) => self.value_for_doc(Some(store), &field, index as i32).as_number(),
-                    _ => None,
-                },
-            };
-            if let Some(rank) = rank.filter(|r| r.is_finite() && *r > 0.0) {
-                let score = result.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                result["score"] = num(score * (1.0 + weight * rank));
-                touched = true;
-            }
-        }
-        if touched {
-            results.sort_by(|a, b| {
-                let sa = a.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                let sb = b.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-                cmp_f64(sb, sa).then(a.get("index").and_then(Value::as_i64).cmp(&b.get("index").and_then(Value::as_i64)))
-            });
-        }
-        Ok(touched)
-    }
-
+    /// Apply `rankPrior` via doc-values BEFORE hydrating top-K!
     async fn execute_boosted_search(&self, params: &Value, weight: f64) -> Result<Value> {
         let (cfg, is_rank_prior) = self.active_rank_prior().unwrap();
-        // `Math.max(1, Math.floor(Number(params.size ?? 10)))` and the same
-        // for the page: doubles (NaN propagates, huge values stay huge).
+        let field = cfg.get("field").and_then(Value::as_str).unwrap_or("").to_string();
         let size = js_max(1.0, crate::util::json::num_nullish(params.get("size").unwrap_or(&NULL), 10.0).floor());
         let page = js_max(1.0, crate::util::json::num_nullish(params.get("page").unwrap_or(&NULL), 1.0).floor());
         let factor_value = if !params.get("rankPriorOverfetch").unwrap_or(&NULL).is_null() {
@@ -1249,22 +1241,67 @@ impl IndexEngine {
         let mut wide_params = params.clone();
         wide_params["size"] = json_number(window);
         wide_params["page"] = json!(1);
+        let caller_wants_results = params.get("includeResults") != Some(&Value::Bool(false));
+        // Retrieve unhydrated candidate doc IDs + scores first!
+        wide_params["includeResults"] = json!(false);
         let mut wide = self.execute_search_inner(&wide_params, true).await?;
-        let mut results: Vec<Value> = wide.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-        let boosted = self.apply_rank_prior(&mut results, weight).await?;
-        let pool = results.len();
+        let mut candidates: Vec<Row> = wide
+            .get("results")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|r| Some((r.get("index")?.as_i64()? as i32, r.get("score").and_then(Value::as_f64).unwrap_or(0.0))))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut boosted = false;
+        if !field.is_empty() && !candidates.is_empty() {
+            let doc_ids: Vec<i32> = candidates.iter().map(|&(d, _)| d).collect();
+            self.ensure_doc_values_manifest().await?;
+            let store = self.value_store_for_docs(std::slice::from_ref(&field), &doc_ids).await?;
+            for (doc, score) in &mut candidates {
+                if let Some(rank) = self.value_for_doc(store.as_ref(), &field, *doc).as_number() {
+                    if rank.is_finite() && rank > 0.0 {
+                        *score *= 1.0 + weight * rank;
+                        boosted = true;
+                    }
+                }
+            }
+            if boosted {
+                candidates.sort_unstable_by(|a, b| cmp_f64(b.1, a.1).then(a.0.cmp(&b.0)));
+            }
+        }
+        let pool = candidates.len();
         let offset = (page - 1.0) * size;
-        let window_results: Vec<Value> = super::text::js_slice(&results, offset, offset + size);
-        let shown = window_results.len();
-        wide["results"] = Value::Array(window_results);
+        let window_rows: Vec<Row> = super::text::js_slice(&candidates, offset, offset + size);
+        let shown = window_rows.len();
+        let mut context = ResultContext::new(true, PreferDocPages::Auto);
+        let mut results = self.rows_to_search_results(&window_rows, &mut context, caller_wants_results).await?;
+        let q = crate::util::json::string_or_empty(params.get("q").unwrap_or(&NULL)).trim().to_string();
+        if caller_wants_results && has_query_punctuation(&q) {
+            apply_exact_punctuation_tie_break(&q, &mut results);
+        }
+        if caller_wants_results && truthy(params.get("highlight").unwrap_or(&NULL)) && !results.is_empty() {
+            let corrected = wide.get("correctedQuery").and_then(Value::as_str).unwrap_or("");
+            let term_set = highlight_term_set(&q, corrected, Some(&*self.analyzer));
+            let opt = params.get("highlight").unwrap();
+            let fields = opt.get("fields").and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            let max_chars = opt.get("maxChars").filter(|v| !v.is_null()).map(to_number);
+            let options = HighlightOptions { fields, max_chars, analyzer: Some(&*self.analyzer) };
+            apply_highlights(&mut results, &term_set, &options);
+        }
+        wide["results"] = Value::Array(results);
         wide["page"] = json_number(page);
         wide["size"] = json_number(size);
         if !wide.get("stats").map(Value::is_object).unwrap_or(false) {
             wide["stats"] = json!({});
         }
         let stats = wide["stats"].as_object_mut().unwrap();
+        context.stats(stats, true);
         stats.insert("rankPriorBoost".into(), json!(boosted));
-        stats.insert("rankPriorField".into(), cfg.get("field").cloned().unwrap_or(NULL.clone()));
+        stats.insert("rankPriorField".into(), json!(field));
         stats.insert("rankPriorBoostPool".into(), json!(pool));
         stats.insert("rankPriorBoostWindow".into(), json!(shown));
         if !is_rank_prior {
@@ -1513,10 +1550,72 @@ struct SortedCounters {
     definite_pages: usize,
 }
 
-/// `sortedTextCandidateBlockIndexes`.
-fn sorted_text_candidate_blocks(entry: &crate::codec::postings::TermEntry, plan: &super::filters::BlockFilterPlan, candidates: &HashSet<i32>) -> super::text::CandidateBlocks {
+/// Exact-punctuation / exact-title tie-break helpers (fixes `Alain-Fournier`,
+/// `Alpes-Maritimes`, etc. ranking behind unpunctuated variants).
+#[inline]
+pub fn has_query_punctuation(q: &str) -> bool {
+    q.chars().any(|c| matches!(c, '-' | '\'' | '\u{2019}' | '.' | '/'))
+}
+
+pub fn apply_exact_punctuation_tie_break(q: &str, results: &mut [Value]) {
+    let q_norm = crate::util::fold::fold_multi(q.trim(), false);
+    if q_norm.is_empty() || results.len() <= 1 {
+        return;
+    }
+    let tier = |item: &Value| -> u8 {
+        for field in ["title", "name"] {
+            if let Some(raw) = item.get(field).and_then(Value::as_str) {
+                let norm = crate::util::fold::fold_multi(raw.trim(), false);
+                if norm == q_norm {
+                    return 2;
+                }
+                if norm.contains(&q_norm) {
+                    return 1;
+                }
+            }
+        }
+        0
+    };
+    let mut keys: Vec<(usize, u8, f64, i64)> = results
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let t = tier(item);
+            let s = item.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+            let doc = item.get("index").and_then(Value::as_i64).unwrap_or(0);
+            (idx, t, s, doc)
+        })
+        .collect();
+    if !keys.iter().any(|k| k.1 > 0) {
+        return;
+    }
+    // Small multiplicative boost for exact punctuated matches so exact titles
+    // win ties and narrow BM25 margins cleanly.
+    keys.sort_unstable_by(|a, b| {
+        let sa = a.2 * match a.1 { 2 => 1.15, 1 => 1.05, _ => 1.0 };
+        let sb = b.2 * match b.1 { 2 => 1.15, 1 => 1.05, _ => 1.0 };
+        cmp_f64(sb, sa).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3))
+    });
+    let snapshot = results.to_vec();
+    for (dst, (src, _, _, _)) in results.iter_mut().zip(keys) {
+        *dst = snapshot[src].clone();
+    }
+}
+
+/// Binary-search sorted candidate IDs against block/superblock `[doc_min, doc_max]`.
+fn sorted_text_candidate_blocks(
+    entry: &crate::codec::postings::TermEntry,
+    plan: &super::filters::BlockFilterPlan,
+    sorted_candidates: &[i32],
+) -> super::text::CandidateBlocks {
     use super::filters::block_may_pass;
-    let overlaps = |doc_min: i64, doc_max: i64| candidates.is_empty() || candidates.iter().any(|doc| (*doc as i64) >= doc_min && (*doc as i64) <= doc_max);
+    let overlaps = |doc_min: i64, doc_max: i64| {
+        if sorted_candidates.is_empty() {
+            return true;
+        }
+        let pos = sorted_candidates.partition_point(|&doc| (doc as i64) < doc_min);
+        pos < sorted_candidates.len() && (sorted_candidates[pos] as i64) <= doc_max
+    };
     let mut out = super::text::CandidateBlocks { indexes: Vec::new(), considered_blocks: 0, skipped_blocks: 0, considered_superblocks: 0, skipped_superblocks: 0 };
     let blocks = &entry.blocks;
     let consider = |index: usize, out: &mut super::text::CandidateBlocks| {

@@ -1,11 +1,11 @@
 //! Bounded traversal of the term dictionary as an implicit prefix tree.
 //! Keep the edit rows for one path. Adjacent terms often share a prefix,
 //! but correctness also holds for unsorted shards and shard boundaries.
-const LIMIT: usize = 32; // Maximum UTF-16 units in a typo token.
+const LIMIT: usize = 32; // Maximum Unicode scalar values in a typo token.
 
 pub(super) struct Traversal {
-    query: Vec<u16>,
-    path: [u16; LIMIT],
+    query: Vec<char>,
+    path: [char; LIMIT],
     depth: usize,
     rejected: bool,
     rows: [[u8; LIMIT + 1]; LIMIT + 1],
@@ -17,8 +17,8 @@ impl Traversal {
         let mut rows = [[0; LIMIT + 1]; LIMIT + 1];
         rows[0] = std::array::from_fn(|i| i as u8);
         Self {
-            query: query.encode_utf16().collect(),
-            path: [0; LIMIT],
+            query: query.chars().collect(),
+            path: ['\0'; LIMIT],
             depth: 0,
             rejected: false,
             rows,
@@ -26,15 +26,15 @@ impl Traversal {
         }
     }
 
-    // Use the same UTF-16 optimal-string-alignment recurrence as the final
-    // scorer. Row minima cannot decrease. A transposition two rows back
+    // Use the same Unicode-scalar optimal-string-alignment recurrence as the
+    // final scorer. Row minima cannot decrease. A transposition two rows back
     // costs one edit, and one intervening row raises the minimum by at most
     // one. Thus a failed prefix excludes every completion, including each
     // candidate + suffix that the correction code would otherwise try.
     pub(super) fn possible(&mut self, term: &str) -> bool {
         let mut depth = 0;
         let mut shared = true;
-        for unit in term.encode_utf16() {
+        for unit in term.chars() {
             if depth == LIMIT {
                 return false;
             }

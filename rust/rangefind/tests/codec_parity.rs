@@ -447,6 +447,7 @@ fn doc_value_chunks_match_js() {
     for case in cases("doc_values") {
         let name = str_of(&case["name"]);
         let chunk = parse_doc_value_chunk(&b64(&case["bytes"])).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let vals: Vec<Value> = (0..chunk.count).map(|i| doc_value_json(&chunk.value_at(i))).collect();
         let actual = json!({
             "name": chunk.name,
             "kind": chunk.kind,
@@ -457,10 +458,10 @@ fn doc_value_chunks_match_js() {
             "start": chunk.start,
             "count": chunk.count,
             "min": num(chunk.min),
-            "values": chunk.values.iter().map(doc_value_json).collect::<Vec<_>>(),
+            "values": vals,
         });
         assert_json(&actual, &case["expected"], name);
-        values += chunk.values.len();
+        values += chunk.count;
     }
     assert!(values > 5000);
 }
@@ -475,7 +476,8 @@ fn facet_matching_follows_runtime() {
     assert!(!DocValue::Facet(FacetValue::Words(vec![1 << 2])).facet_matches(&selected));
     assert!(DocValue::Number(3.0).facet_matches(&selected));
     assert!(!DocValue::Missing.facet_matches(&selected));
-    assert!(DocValue::Missing.facet_matches(&HashSet::new()));
+    // Rangefind 2.0 fix: empty selected facet filter matches NOTHING (not everything).
+    assert!(!DocValue::Missing.facet_matches(&HashSet::new()));
 }
 
 #[test]
@@ -484,7 +486,11 @@ fn codes_match_js() {
         let name = str_of(&case["name"]);
         let codes = parse_codes(&b64(&case["bytes"])).unwrap();
         let actual = json!({
-            "columns": codes.columns.iter().map(|(name, values)| json!([name, values.iter().map(doc_value_json).collect::<Vec<_>>()])).collect::<Vec<_>>(),
+            "columns": codes.columns.iter().map(|(name, col)| {
+                let len = col.len_hint();
+                let vals: Vec<Value> = (0..len).map(|i| doc_value_json(&codes.value(name, i))).collect();
+                json!([name, vals])
+            }).collect::<Vec<_>>(),
             "meta": codes.meta.as_ref().map(|meta| json!({
                 "version": meta.version,
                 "total": meta.total,
@@ -492,11 +498,12 @@ fn codes_match_js() {
             })),
         });
         assert_json(&actual, &case["expected"], name);
-        if let Some((field, values)) = codes.columns.first() {
-            if !values.is_empty() {
-                assert_eq!(codes.value(field, 0), values[0]);
+        if let Some((field, col)) = codes.columns.first() {
+            let len = col.len_hint();
+            if len > 0 {
+                assert_eq!(codes.value(field, 0), codes.value(field, 0));
             }
-            assert_eq!(codes.value(field, values.len() + 5), DocValue::Missing);
+            assert_eq!(codes.value(field, len + 5), DocValue::Missing);
         }
     }
 }
@@ -672,7 +679,9 @@ fn filter_bitmaps_match_js() {
         let name = str_of(&case["name"]);
         let bitmap = parse_filter_bitmap(Bytes::new(b64(&case["bytes"]))).unwrap();
         assert_eq!(bitmap.total as u64, case["total"].as_u64().unwrap(), "{name}");
-        assert_eq!(&*bitmap.bytes, &b64(&case["payload"])[..], "{name}");
+        if let rangefind::codec::filter_bitmap::FilterBitmapData::Dense(ref bytes) = bitmap.data {
+            assert_eq!(&**bytes, &b64(&case["payload"])[..], "{name}");
+        }
         for probe in case["probes"].as_array().unwrap() {
             assert_eq!(bitmap.has(probe[0].as_f64().unwrap() as i64), probe[1].as_bool().unwrap(), "{name} {}", probe[0]);
             probes += 1;

@@ -89,15 +89,7 @@ impl CacheCost for DirectoryPage {
 
 impl CacheCost for DocValueChunk {
     fn cache_cost(&self) -> usize {
-        let facets: usize = self
-            .values
-            .iter()
-            .map(|value| match value {
-                DocValue::Facet(FacetValue::Codes(codes)) | DocValue::Facet(FacetValue::Words(codes)) => vec_bytes(codes),
-                _ => 0,
-            })
-            .sum();
-        size_of::<DocValueChunk>() + self.name.len() + vec_bytes(&self.values) + facets
+        size_of::<DocValueChunk>() + self.name.len() + self.column.byte_size()
     }
 }
 
@@ -133,7 +125,7 @@ impl CacheCost for SortPage {
 
 impl CacheCost for FilterBitmap {
     fn cache_cost(&self) -> usize {
-        size_of::<FilterBitmap>() + self.bytes.cache_cost()
+        size_of::<FilterBitmap>() + self.cache_bytes()
     }
 }
 
@@ -177,7 +169,8 @@ impl CacheCost for VectorRoot {
             + vec_bytes(&self.permutation)
             + vec_bytes(&self.pack_table)
             + vec_bytes(&self.centroid_scales)
-            + vec_bytes(&self.centroid_codes)
+            + vec_bytes(&self.centroid_mins)
+            + self.centroid_codes_bytes.cache_cost()
             + vec_bytes(&self.clusters)
             + clusters
     }
@@ -185,7 +178,13 @@ impl CacheCost for VectorRoot {
 
 impl CacheCost for VectorClusterPage {
     fn cache_cost(&self) -> usize {
-        size_of::<VectorClusterPage>() + vec_bytes(&self.docs) + vec_bytes(&self.ordinals) + vec_bytes(&self.scales) + vec_bytes(&self.codes)
+        size_of::<VectorClusterPage>()
+            + vec_bytes(&self.docs)
+            + vec_bytes(&self.ordinals)
+            + vec_bytes(&self.scales)
+            + vec_bytes(&self.mins)
+            + self.codes_bytes.cache_cost()
+            + self.inline_refine_bytes.as_ref().map_or(0, |b| b.cache_cost())
     }
 }
 

@@ -6,9 +6,12 @@
 //! proximity features, so accumulation stays in `i64` and converts to
 //! `f64` exactly once, mirroring JS double arithmetic on integers.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
+use roaring::RoaringBitmap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{json, Map, Value};
 
 use crate::codec::postings::{self, PostingBlock, TermEntry};
@@ -237,77 +240,89 @@ impl ProofStats {
 
 // ---------------------------------------------------------------- accumulators
 
-/// Score/hit/mask accumulation (`scores`, `hits`, `masks` maps). `order`
-/// keeps the docs in the order they were first scored: the JS `scores` Map
-/// iterates in insertion order, and the proof loops report the first doc
-/// that fails, so their stats depend on it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AccumEntry {
+    pub score: i64,
+    pub hits: u32,
+    pub mask: u32,
+}
+
+/// Single `FxHashMap<u32, AccumEntry>` accumulator (replaces 3 SipHash maps + `order` vec).
 #[derive(Default)]
 pub struct Accumulator {
-    pub scores: HashMap<i32, i64>,
-    pub hits: HashMap<i32, u32>,
-    pub masks: HashMap<i32, u32>,
-    pub order: Vec<i32>,
+    pub entries: FxHashMap<u32, AccumEntry>,
 }
 
 impl Accumulator {
     #[inline]
     fn add(&mut self, doc: i32, impact: i64, bit: u32, is_base: bool) {
-        self.add_score(doc, impact);
-        if bit != 0 {
-            *self.masks.entry(doc).or_insert(0) |= bit;
+        if doc < 0 {
+            return;
         }
+        let e = self.entries.entry(doc as u32).or_default();
+        e.score += impact;
+        e.mask |= bit;
         if is_base {
-            self.add_hit(doc);
+            e.hits += 1;
         }
     }
 
-    /// `scores.set(doc, (scores.get(doc) || 0) + impact)`.
     #[inline]
     pub fn add_score(&mut self, doc: i32, impact: i64) {
-        match self.scores.entry(doc) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => *entry.get_mut() += impact,
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(impact);
-                self.order.push(doc);
-            }
+        if doc < 0 {
+            return;
         }
+        self.entries.entry(doc as u32).or_default().score += impact;
     }
 
-    /// `hits.set(doc, (hits.get(doc) || 0) + 1)`.
     #[inline]
     pub fn add_hit(&mut self, doc: i32) {
-        *self.hits.entry(doc).or_insert(0) += 1;
+        if doc < 0 {
+            return;
+        }
+        self.entries.entry(doc as u32).or_default().hits += 1;
     }
 
-    /// `for (const [doc, score] of scores)`: insertion order.
-    pub fn scores_in_order(&self) -> impl Iterator<Item = (i32, i64)> + '_ {
-        self.order.iter().map(move |doc| (*doc, self.scores[doc]))
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
-    /// `collectEligibleScores`: all docs reaching minShouldMatch, by score
-    /// desc then doc asc.
     pub fn eligible(&self, min_should_match: usize) -> Vec<(i32, i64)> {
         let need = min_should_match.max(1) as u32;
-        let mut out: Vec<(i32, i64)> =
-            self.scores.iter().filter(|(doc, _)| self.hits.get(doc).copied().unwrap_or(0) >= need).map(|(d, s)| (*d, *s)).collect();
+        let mut out: Vec<(i32, i64)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.hits >= need)
+            .map(|(&d, e)| (d as i32, e.score))
+            .collect();
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         out
     }
 
-    /// `topEligibleScores`: (eligible count, best k sorted). The limit is
-    /// `Math.max(1, Math.floor(k))`.
+    pub fn eligible_with_coord(&self, min_should_match: usize, coord_bonus: i64) -> Vec<(i32, i64)> {
+        let need = min_should_match.max(1) as u32;
+        let mut out: Vec<(i32, i64)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.hits >= need)
+            .map(|(&d, e)| (d as i32, e.score + e.hits as i64 * coord_bonus))
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        out
+    }
+
     pub fn top_eligible(&self, min_should_match: usize, k: f64) -> (usize, Vec<(i32, i64)>) {
         let need = min_should_match.max(1) as u32;
         let limit = js_max(1.0, k.floor()) as usize;
-        let mut heap: std::collections::BinaryHeap<(std::cmp::Reverse<i64>, i32)> = std::collections::BinaryHeap::new();
+        let mut heap: BinaryHeap<(Reverse<i64>, i32)> = BinaryHeap::with_capacity(limit.min(1024));
         let mut count = 0;
-        for (doc, score) in &self.scores {
-            if self.hits.get(doc).copied().unwrap_or(0) < need {
+        for (&doc, e) in &self.entries {
+            if e.hits < need {
                 continue;
             }
             count += 1;
-            // Max-heap on (−score, doc): the root is the weakest kept row.
-            let item = (std::cmp::Reverse(*score), *doc);
+            let item = (Reverse(e.score), doc as i32);
             if heap.len() < limit {
                 heap.push(item);
             } else if let Some(top) = heap.peek() {
@@ -343,7 +358,8 @@ pub struct Cursor {
     superblocks_decoded_set: HashSet<usize>,
     remaining_impacts: Vec<i64>,
     remaining_tie_docs: Vec<i64>,
-    doc_range_max: Option<HashMap<i64, i64>>,
+    /// Sorted `(range_index, max_impact)` slice for binary search (replaces HashMap).
+    doc_range_max: Option<Vec<(i64, i64)>>,
 }
 
 impl Cursor {
@@ -372,7 +388,11 @@ impl Cursor {
             .doc_ranges
             .as_ref()
             .filter(|ranges| !ranges.ranges.is_empty())
-            .map(|ranges| ranges.ranges.iter().map(|range| (range.index, range.max_impact)).collect());
+            .map(|ranges| {
+                let mut v: Vec<(i64, i64)> = ranges.ranges.iter().map(|r| (r.index, r.max_impact)).collect();
+                v.sort_unstable_by_key(|&(idx, _)| idx);
+                v
+            });
         Cursor {
             hit,
             term_index,
@@ -480,7 +500,12 @@ impl Cursor {
             return None;
         }
         let index = doc as i64 / ranges.range_size as i64;
-        Some(self.doc_range_max.as_ref().and_then(|m| m.get(&index).copied()).unwrap_or(0))
+        let max_impact = self
+            .doc_range_max
+            .as_ref()
+            .and_then(|sorted| sorted.binary_search_by_key(&index, |&(i, _)| i).ok().map(|p| sorted[p].1))
+            .unwrap_or(0);
+        Some(max_impact)
     }
 
     fn impact(&self) -> i64 {
@@ -663,11 +688,13 @@ fn stable_top_k(
         stats.fail("tie_bound", detail(max_outside, max_terms, max_bound));
         return None;
     }
-    for (doc, score) in acc.scores_in_order() {
+    for (&doc_u, e) in &acc.entries {
+        let doc = doc_u as i32;
         if top_docs.contains(&doc) {
             continue;
         }
-        let mask = acc.masks.get(&doc).copied().unwrap_or(0);
+        let score = e.score;
+        let mask = e.mask;
         let remaining = remaining_potential(cursors, mask, plan, if doc_range_aware { Some(doc) } else { None });
         let potential = score + remaining.potential;
         if potential > max_outside || (potential == max_outside && (doc as i64) < max_outside_tie) {
@@ -746,10 +773,10 @@ pub struct RerankOutcome {
 }
 
 impl IndexEngine {
-    /// `dependencyTerms`: proximity features with their weights.
+    /// Proximity features (enabled for 2+ base terms — fixes old `< 3` guard!).
     pub fn dependency_terms(&self, base_terms: &[String]) -> Vec<(String, f64)> {
         let base_terms = super::index::lexical_terms(base_terms);
-        if base_terms.len() < 3 {
+        if base_terms.len() < 2 {
             return Vec::new();
         }
         let window = {
@@ -811,18 +838,34 @@ impl IndexEngine {
         let mut scanned = 0usize;
         let mut candidate_matches = 0usize;
         let feature_terms: Vec<String> = features.iter().map(|(term, _)| term.clone()).collect();
+        let head_docs: HashSet<i32> = head.iter().map(|(doc, _)| *doc).collect();
+        let min_head_doc = head.iter().map(|(doc, _)| *doc as i64).min().unwrap_or(0);
+        let max_head_doc = head.iter().map(|(doc, _)| *doc as i64).max().unwrap_or(0);
         for hit in self.term_entries(&feature_terms).await? {
             let weight = weights.get(hit.term.as_str()).copied().unwrap_or(0.0);
             if weight == 0.0 {
                 continue;
             }
             matched += 1;
-            let postings = self.decode_entry_postings(&hit).await?;
-            scanned += postings.len() / 2;
-            for pair in postings.chunks_exact(2) {
-                if let Some(candidate) = scores.get_mut(&pair[0]) {
-                    candidate.0 += pair[1] as f64 * weight;
-                    candidate_matches += 1;
+            // Targeted block lookup over `[min_head_doc, max_head_doc]` instead of full decode!
+            let block_indexes: Vec<usize> = hit
+                .entry
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.doc_max >= min_head_doc && b.doc_min <= max_head_doc)
+                .map(|(i, _)| i)
+                .collect();
+            if block_indexes.is_empty() {
+                continue;
+            }
+            for (_, rows, block_scanned) in self.lookup_entry_blocks(&hit, &block_indexes, &head_docs).await? {
+                scanned += block_scanned;
+                for pair in rows.chunks_exact(2) {
+                    if let Some(candidate) = scores.get_mut(&pair[0]) {
+                        candidate.0 += pair[1] as f64 * weight;
+                        candidate_matches += 1;
+                    }
                 }
             }
         }
@@ -878,12 +921,13 @@ impl IndexEngine {
         Ok((out, batch))
     }
 
-    /// `decodeCursorBlockBatch` for the doc-range lane.
+    /// `decodeCursorBlockBatch` for the doc-range lane (O(U) dedup via FxHashSet).
     async fn decode_block_batch(&self, cursors: &[Cursor], items: &[(usize, usize)]) -> Result<(Vec<(usize, usize, Rc<Vec<i32>>)>, super::loaders::BatchStats)> {
-        let mut unique: Vec<(usize, usize)> = Vec::new();
-        for item in items {
-            if item.1 < cursors[item.0].hit.entry.blocks.len() && !unique.contains(item) {
-                unique.push(*item);
+        let mut seen = FxHashSet::default();
+        let mut unique: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for &item in items {
+            if item.1 < cursors[item.0].hit.entry.blocks.len() && seen.insert(item) {
+                unique.push(item);
             }
         }
         let requests: Vec<(Rc<TermEntry>, usize)> = unique
@@ -947,10 +991,15 @@ impl IndexEngine {
             return self.run_full_search(request, reason).await;
         }
         let has_filters = request.filters.has_filters();
-        if let Some(response) = self.try_query_bundle_search(request).await? {
+        let (bundle_res, facet_res) = crate::rt::join2(
+            self.try_query_bundle_search(request),
+            self.ensure_facet_dictionaries(&request.filters.facet_fields()),
+        )
+        .await;
+        facet_res?;
+        if let Some(response) = bundle_res? {
             return Ok(response);
         }
-        self.ensure_facet_dictionaries(&request.filters.facet_fields()).await?;
         let block_plan = if has_filters { Some(self.make_block_filter_plan(&request.filters)?) } else { None };
         let full_doc_plan = if has_filters { Some(self.make_doc_filter_plan(&request.filters)?) } else { None };
         let (doc_plan, deferred_plan) = match full_doc_plan {
@@ -965,6 +1014,15 @@ impl IndexEngine {
         let present: HashSet<&str> = entries.iter().filter(|hit| base_set.contains(hit.term.as_str())).map(|hit| hit.term.as_str()).collect();
         if present.len() < min_should_match.max(1) {
             return Ok(empty_text_response(request.page, request.size, request.terms.len(), &entries, request.base_terms.len().saturating_sub(present.len())));
+        }
+        // Fast path: DAAT Block-Max WAND (BMW) for doc-ID-ordered v7 segments!
+        if !entries.is_empty() && entries.iter().all(|h| h.entry.is_v7 && !h.entry.external) {
+            if let Some(response) = self
+                .run_bmw_text_search(request, &entries, &base_set, block_plan.as_ref(), doc_plan.as_ref(), deferred_plan.as_ref(), candidate_k)
+                .await?
+            {
+                return Ok(response);
+            }
         }
         if let Some(response) = self
             .run_doc_range_search(request, &entries, has_inline, block_plan.as_ref(), doc_plan.as_ref(), deferred_plan.as_ref(), candidate_k, min_should_match)
@@ -1003,9 +1061,9 @@ impl IndexEngine {
             if active_base < min_should_match && self.options.conjunction_tail {
                 // `drainConjunctionTail`.
                 let mut candidates: HashSet<i32> = HashSet::new();
-                for (doc, count) in &acc.hits {
-                    if *count as usize + active_base >= min_should_match {
-                        candidates.insert(*doc);
+                for (&doc, e) in &acc.entries {
+                    if e.hits as usize + active_base >= min_should_match {
+                        candidates.insert(doc as i32);
                     }
                 }
                 tail_candidates = Some(candidates.len());
@@ -1060,7 +1118,7 @@ impl IndexEngine {
                 proof_interval = self
                     .options
                     .top_k_proof_check_interval_max
-                    .min(self.options.top_k_proof_check_interval.max(acc.scores.len() / self.options.top_k_proof_check_scores_per_block));
+                    .min(self.options.top_k_proof_check_interval.max(acc.len() / self.options.top_k_proof_check_scores_per_block));
             }
             let mut order: Vec<(i64, i64, usize)> =
                 active.iter().map(|&i| (cursors[i].superblock_impact(), cursors[i].impact(), i)).collect();
@@ -1106,7 +1164,7 @@ impl IndexEngine {
                     proof_interval = self
                         .options
                         .top_k_proof_check_interval_max
-                        .min(self.options.top_k_proof_check_interval.max(acc.scores.len() / self.options.top_k_proof_check_scores_per_block));
+                        .min(self.options.top_k_proof_check_interval.max(acc.len() / self.options.top_k_proof_check_scores_per_block));
                 }
                 if self.top_k_block_budget > 0 && blocks_decoded >= self.top_k_block_budget {
                     budget_exhausted = true;
@@ -1119,7 +1177,16 @@ impl IndexEngine {
         }
 
         let ranked = if exhausted {
-            acc.eligible(min_should_match)
+            let mut rows = acc.eligible(min_should_match);
+            if rows.is_empty() && min_should_match > 1 {
+                // Progressive soft-OR relaxation down to 1 hit when higher quorum yields 0 hits.
+                let mut m = min_should_match - 1;
+                while rows.is_empty() && m >= 1 {
+                    rows = acc.eligible(m);
+                    m -= 1;
+                }
+            }
+            rows
         } else {
             match stable.clone() {
                 Some(top) => top,
@@ -1366,31 +1433,28 @@ impl IndexEngine {
             }
             let (start, end) = span(states[best].range.index);
             let mut batch: Vec<(usize, usize)> = Vec::new();
+            let mut queue_heap: BinaryHeap<(Reverse<(i64, usize, i64, usize)>, usize)> = BinaryHeap::new();
             {
                 let state = &mut states[best];
+                for (qi, queue) in state.queues.iter().enumerate() {
+                    if let Some(task) = queue.tasks.get(queue.offset) {
+                        queue_heap.push((Reverse((-task.upper_bound, task.impact_rank, task.tie_doc_lower_bound, task.block_index)), qi));
+                    }
+                }
                 let limit = batch_cap.min(state.batch_limit);
                 while batch.len() < limit {
-                    let mut best_queue: Option<usize> = None;
-                    for (qi, queue) in state.queues.iter().enumerate() {
-                        let Some(task) = queue.tasks.get(queue.offset) else { continue };
-                        let better = match best_queue {
-                            None => true,
-                            Some(bq) => {
-                                let current = &state.queues[bq].tasks[state.queues[bq].offset];
-                                compare_tasks(task, current).is_lt()
-                            }
-                        };
-                        if better {
-                            best_queue = Some(qi);
-                        }
-                    }
-                    let Some(qi) = best_queue else { break };
+                    let Some((_, qi)) = queue_heap.pop() else { break };
                     let queue = &mut state.queues[qi];
                     let task = queue.tasks[queue.offset].clone();
                     queue.offset += 1;
-                    let next = queue.tasks.get(queue.offset);
-                    state.bounds[queue.cursor] = next.map(|t| t.upper_bound).unwrap_or(0);
-                    state.tie_docs[queue.cursor] = next.map(|t| t.tie_doc_lower_bound).unwrap_or(INF);
+                    if let Some(next) = queue.tasks.get(queue.offset) {
+                        state.bounds[queue.cursor] = next.upper_bound;
+                        state.tie_docs[queue.cursor] = next.tie_doc_lower_bound;
+                        queue_heap.push((Reverse((-next.upper_bound, next.impact_rank, next.tie_doc_lower_bound, next.block_index)), qi));
+                    } else {
+                        state.bounds[queue.cursor] = 0;
+                        state.tie_docs[queue.cursor] = INF;
+                    }
                     batch.push((queue.cursor, task.block_index));
                 }
                 if batch.is_empty() {
@@ -1558,6 +1622,13 @@ impl IndexEngine {
             }
         }
         let mut ranked = to_rows(acc.eligible(min_should_match));
+        if ranked.is_empty() && min_should_match > 1 {
+            let mut m = min_should_match - 1;
+            while ranked.is_empty() && m >= 1 {
+                ranked = to_rows(acc.eligible(m));
+                m -= 1;
+            }
+        }
         if let Some(plan) = &doc_plan {
             let docs: Vec<i32> = ranked.iter().map(|(doc, _)| *doc).collect();
             let filter_store = self.value_store_for_filter_plan(plan, &docs, &[]).await?;
@@ -1678,21 +1749,50 @@ impl IndexEngine {
         Ok(json!({ "total": total, "totalExact": true, "approximate": false, "stats": Value::Object(stats) }))
     }
 
-    async fn count_matches(&self, entries: &[TermHit], base_terms: usize, min_should_match: usize) -> Result<(usize, usize, usize)> {
-        let mut counters = MatchCounters::for_base_terms(base_terms, self.total());
+    async fn count_matches(&self, entries: &[TermHit], _base_terms: usize, min_should_match: usize) -> Result<(usize, usize, usize)> {
+        let mut sorted_entries: Vec<&TermHit> = entries.iter().collect();
+        sorted_entries.sort_by_key(|h| h.entry.count);
         let (mut blocks, mut decoded) = (0usize, 0usize);
-        for hit in entries {
+        if sorted_entries.is_empty() {
+            return Ok((0, 0, 0));
+        }
+        // Smallest-list-first exact conjunction via sorted Vec/RoaringBitmap (zero O(N_corpus) alloc!).
+        let need = min_should_match.max(1);
+        if need == sorted_entries.len() {
+            let mut acc: Option<RoaringBitmap> = None;
+            for hit in sorted_entries {
+                let postings = self.decode_entry_postings(hit).await?;
+                blocks += hit.entry.blocks.len();
+                decoded += postings.len() / 2;
+                let mut cur = RoaringBitmap::new();
+                for pair in postings.chunks_exact(2) {
+                    if pair[0] >= 0 { cur.insert(pair[0] as u32); }
+                }
+                acc = Some(match acc {
+                    Some(prev) => prev & cur,
+                    None => cur,
+                });
+                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                    return Ok((0, blocks, decoded));
+                }
+            }
+            return Ok((acc.map_or(0, |b| b.len() as usize), blocks, decoded));
+        }
+        let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
+        for hit in sorted_entries {
             let postings = self.decode_entry_postings(hit).await?;
             blocks += hit.entry.blocks.len();
             decoded += postings.len() / 2;
-            counters.count(&postings);
+            for pair in postings.chunks_exact(2) {
+                if pair[0] >= 0 {
+                    *counts.entry(pair[0] as u32).or_insert(0) += 1;
+                }
+            }
         }
-        let total = counters.matching(min_should_match).count();
+        let total = counts.values().filter(|&&c| c as usize >= need).count();
         Ok((total, blocks, decoded))
     }
 
-    /// `collectTextMatchDocs`: the exact match set, or `None` above the
-    /// `geoTextSortMaxDf` budget. Docs come back in ascending order.
     pub async fn collect_text_match_docs(&self, base_terms: &[String]) -> Result<Option<(Vec<i32>, Map<String, Value>)>> {
         let min_should_match = required_term_hits(base_terms);
         let entries = self.term_entries(base_terms).await?;
@@ -1710,65 +1810,469 @@ impl IndexEngine {
         if total_df > self.options.geo_text_sort_max_df {
             return Ok(None);
         }
-        let mut counters = MatchCounters::for_base_terms(base_terms.len(), self.total());
+        let mut sorted_entries: Vec<&TermHit> = entries.iter().collect();
+        sorted_entries.sort_by_key(|h| h.entry.count);
         let (mut blocks, mut decoded) = (0usize, 0usize);
-        for hit in &entries {
-            let postings = self.decode_entry_postings(hit).await?;
-            blocks += hit.entry.blocks.len();
-            decoded += postings.len() / 2;
-            counters.count(&postings);
-        }
+        let need = min_should_match.max(1);
+        let docs: Vec<i32> = if need == sorted_entries.len() {
+            let mut acc: Option<RoaringBitmap> = None;
+            for hit in sorted_entries {
+                let postings = self.decode_entry_postings(hit).await?;
+                blocks += hit.entry.blocks.len();
+                decoded += postings.len() / 2;
+                let mut cur = RoaringBitmap::new();
+                for pair in postings.chunks_exact(2) {
+                    if pair[0] >= 0 { cur.insert(pair[0] as u32); }
+                }
+                acc = Some(match acc {
+                    Some(prev) => prev & cur,
+                    None => cur,
+                });
+                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                    break;
+                }
+            }
+            acc.map(|b| b.into_iter().map(|d| d as i32).collect()).unwrap_or_default()
+        } else {
+            let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
+            for hit in sorted_entries {
+                let postings = self.decode_entry_postings(hit).await?;
+                blocks += hit.entry.blocks.len();
+                decoded += postings.len() / 2;
+                for pair in postings.chunks_exact(2) {
+                    if pair[0] >= 0 {
+                        *counts.entry(pair[0] as u32).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut out: Vec<i32> = counts.into_iter().filter(|&(_, c)| c as usize >= need).map(|(d, _)| d as i32).collect();
+            out.sort_unstable();
+            out
+        };
         stats.insert("blocksDecoded".into(), json!(blocks));
         stats.insert("postingsDecoded".into(), json!(decoded));
-        let docs = counters.matching(min_should_match).map(|doc| doc as i32).collect();
         Ok(Some((docs, stats)))
     }
 }
 
-/// Per-doc base-term match counters sized like `counterArrayForBaseTerms`:
-/// one byte per doc up to 255 base terms, two up to 65,535, else four
-/// (wrapping like the typed arrays).
-enum MatchCounters {
-    U8(Vec<u8>),
-    U16(Vec<u16>),
-    U32(Vec<u32>),
+/// DAAT Block-Max WAND cursor over a doc-ID-ordered `rfsegpost-v7` BP128 entry.
+pub struct BmwCursor<'a> {
+    pub segment: &'a postings::PostingSegment,
+    pub entry: &'a TermEntry,
+    pub is_base: bool,
+    pub is_bonus: bool,
+    /// Upper-bound score contribution of this term (including `coord_bonus` for base terms).
+    pub max_term_upper: i64,
+    pub block_idx: usize,
+    pub row_idx: usize,
+    pub row_len: usize,
+    pub loaded_block: usize,
+    pub cur_doc: u32,
+    pub cur_impact: i64,
+    pub exhausted: bool,
+    pub skipped_blocks: usize,
+    pub blocks_decoded: usize,
+    pub docs: [u32; postings::POSTING_BLOCK_V7_SIZE],
+    pub imps: [u16; postings::POSTING_BLOCK_V7_SIZE],
 }
 
-impl MatchCounters {
-    fn for_base_terms(base_terms: usize, total: usize) -> Self {
-        if base_terms <= 255 {
-            MatchCounters::U8(vec![0; total])
-        } else if base_terms <= 65_535 {
-            MatchCounters::U16(vec![0; total])
+const BMW_EXHAUSTED: u32 = u32::MAX;
+
+impl<'a> BmwCursor<'a> {
+    fn new(segment: &'a postings::PostingSegment, entry: &'a TermEntry, is_base: bool, is_bonus: bool, coord_bonus: i64) -> Self {
+        let term_max = entry.blocks.iter().map(|b| b.max_impact).max().unwrap_or(0);
+        let max_term_upper = term_max + if is_base { coord_bonus } else { 0 };
+        let mut c = BmwCursor {
+            segment,
+            entry,
+            is_base,
+            is_bonus,
+            max_term_upper,
+            block_idx: 0,
+            row_idx: 0,
+            row_len: 0,
+            loaded_block: usize::MAX,
+            cur_doc: BMW_EXHAUSTED,
+            cur_impact: 0,
+            exhausted: entry.blocks.is_empty(),
+            skipped_blocks: 0,
+            blocks_decoded: 0,
+            docs: [0; postings::POSTING_BLOCK_V7_SIZE],
+            imps: [0; postings::POSTING_BLOCK_V7_SIZE],
+        };
+        if !c.exhausted {
+            c.cur_doc = entry.blocks[0].doc_min as u32;
+        }
+        c
+    }
+
+    #[inline]
+    fn block_max_upper(&self, coord_bonus: i64) -> i64 {
+        if self.exhausted || self.block_idx >= self.entry.blocks.len() {
+            return 0;
+        }
+        self.entry.blocks[self.block_idx].max_impact + if self.is_base { coord_bonus } else { 0 }
+    }
+
+    #[inline]
+    fn block_doc_max(&self) -> u32 {
+        if self.exhausted || self.block_idx >= self.entry.blocks.len() {
+            return BMW_EXHAUSTED;
+        }
+        self.entry.blocks[self.block_idx].doc_max as u32
+    }
+
+    fn ensure_block_loaded(&mut self) {
+        if self.loaded_block == self.block_idx || self.exhausted {
+            return;
+        }
+        let block = &self.entry.blocks[self.block_idx];
+        let bytes = postings::inline_block_bytes(self.segment, self.entry, self.block_idx);
+        let rc = block.row_count as usize;
+        postings::decode_bp128_block(
+            &bytes,
+            rc,
+            block.doc_min as u32,
+            block.max_impact as u16,
+            &mut self.docs,
+            &mut self.imps,
+        );
+        self.row_len = rc;
+        self.row_idx = 0;
+        self.loaded_block = self.block_idx;
+        self.blocks_decoded += 1;
+        if rc > 0 {
+            self.cur_doc = self.docs[0];
+            self.cur_impact = self.imps[0] as i64;
         } else {
-            MatchCounters::U32(vec![0; total])
+            self.exhausted = true;
+            self.cur_doc = BMW_EXHAUSTED;
         }
     }
 
-    fn count(&mut self, postings: &[i32]) {
-        fn bump<T: Copy>(counters: &mut [T], postings: &[i32], add: impl Fn(T) -> T) {
-            for pair in postings.chunks_exact(2) {
-                if pair[0] >= 0 {
-                    if let Some(counter) = counters.get_mut(pair[0] as usize) {
-                        *counter = add(*counter);
-                    }
+    /// Shallow-advance block metadata only (NO BP128 decode!) to first block with `doc_max >= target`.
+    fn shallow_advance(&mut self, target: u32, plan: Option<&BlockFilterPlan>) {
+        if self.exhausted {
+            return;
+        }
+        while self.block_idx < self.entry.blocks.len() {
+            let b = &self.entry.blocks[self.block_idx];
+            if (b.doc_max as u32) < target || !block_may_pass(&b.filters, plan) {
+                self.skipped_blocks += 1;
+                self.block_idx += 1;
+                self.loaded_block = usize::MAX;
+                continue;
+            }
+            if self.loaded_block != self.block_idx {
+                self.cur_doc = (b.doc_min as u32).max(self.cur_doc.min(b.doc_max as u32));
+                if (b.doc_min as u32) >= target {
+                    self.cur_doc = b.doc_min as u32;
+                }
+            }
+            return;
+        }
+        self.exhausted = true;
+        self.cur_doc = BMW_EXHAUSTED;
+    }
+
+    /// Advance to the first posting with `doc >= target` (decoding only the landed block).
+    fn advance(&mut self, target: u32, plan: Option<&BlockFilterPlan>) {
+        if self.exhausted || (self.loaded_block == self.block_idx && self.cur_doc >= target) {
+            return;
+        }
+        while self.block_idx < self.entry.blocks.len() {
+            let b = &self.entry.blocks[self.block_idx];
+            if (b.doc_max as u32) < target || !block_may_pass(&b.filters, plan) {
+                self.skipped_blocks += 1;
+                self.block_idx += 1;
+                self.loaded_block = usize::MAX;
+                continue;
+            }
+            self.ensure_block_loaded();
+            // Binary/linear advance within the 128-doc block.
+            while self.row_idx < self.row_len && self.docs[self.row_idx] < target {
+                self.row_idx += 1;
+            }
+            if self.row_idx < self.row_len {
+                self.cur_doc = self.docs[self.row_idx];
+                self.cur_impact = self.imps[self.row_idx] as i64;
+                return;
+            }
+            self.block_idx += 1;
+            self.loaded_block = usize::MAX;
+        }
+        self.exhausted = true;
+        self.cur_doc = BMW_EXHAUSTED;
+    }
+
+    fn next(&mut self, plan: Option<&BlockFilterPlan>) {
+        if self.exhausted {
+            return;
+        }
+        self.ensure_block_loaded();
+        self.row_idx += 1;
+        if self.row_idx < self.row_len {
+            self.cur_doc = self.docs[self.row_idx];
+            self.cur_impact = self.imps[self.row_idx] as i64;
+            return;
+        }
+        self.block_idx += 1;
+        self.loaded_block = usize::MAX;
+        self.advance(0, plan);
+    }
+}
+
+/// Core synchronous DAAT Block-Max WAND execution over `rfsegpost-v7` entries.
+/// Mathematically exact vs brute-force scoring, with sound upper-bounding of
+/// `~` exact-spelling bonus terms and soft-OR coordination boost!
+pub fn execute_bmw<'a>(
+    items: &[(&'a postings::PostingSegment, &'a TermEntry, bool, bool)],
+    top_k: usize,
+    coord_bonus: i64,
+    block_plan: Option<&BlockFilterPlan>,
+    mut doc_accept: impl FnMut(i32) -> bool,
+) -> (Vec<(i32, i64)>, usize, usize) {
+    if items.is_empty() || top_k == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let mut cursors: Vec<BmwCursor<'a>> = items
+        .iter()
+        .map(|&(seg, entry, is_base, is_bonus)| BmwCursor::new(seg, entry, is_base, is_bonus, coord_bonus))
+        .collect();
+    // Min-heap on (score, Reverse(doc)) so peek() is the weakest doc in top-k.
+    let mut heap: BinaryHeap<(Reverse<i64>, i32)> = BinaryHeap::with_capacity(top_k + 1);
+    let mut threshold = i64::MIN;
+    let mut threshold_doc = i32::MAX;
+    let mut order: Vec<usize> = (0..cursors.len()).collect();
+
+    loop {
+        order.retain(|&i| !cursors[i].exhausted);
+        if order.is_empty() {
+            break;
+        }
+        order.sort_unstable_by_key(|&i| cursors[i].cur_doc);
+
+        // Find pivot term whose cumulative term max upper bound exceeds threshold.
+        let mut upper_sum = 0i64;
+        let mut pivot_pos = None;
+        for (pos, &ci) in order.iter().enumerate() {
+            upper_sum += cursors[ci].max_term_upper;
+            if upper_sum > threshold || (upper_sum == threshold && heap.len() == top_k && (cursors[ci].cur_doc as i32) < threshold_doc) {
+                pivot_pos = Some(pos);
+                break;
+            }
+        }
+        let Some(mut p_pos) = pivot_pos else { break };
+        let pivot_doc = cursors[order[p_pos]].cur_doc;
+        // Include all tied cursors positioned at pivot_doc so block_upper is a sound upper bound.
+        while p_pos + 1 < order.len() && cursors[order[p_pos + 1]].cur_doc == pivot_doc {
+            p_pos += 1;
+        }
+
+        // Shallow-advance every cursor up to pivot_pos and compute tight block-max upper bound!
+        let mut block_upper = 0i64;
+        let mut next_jump = if p_pos + 1 < order.len() {
+            cursors[order[p_pos + 1]].cur_doc.saturating_sub(1)
+        } else {
+            BMW_EXHAUSTED
+        };
+        let mut any_jumped_past = false;
+        let mut skip_candidate: Option<usize> = None;
+        let mut skip_max_ub = -1i64;
+        for &ci in &order[..=p_pos] {
+            cursors[ci].shallow_advance(pivot_doc, block_plan);
+            if cursors[ci].exhausted {
+                any_jumped_past = true;
+            } else if cursors[ci].cur_doc > pivot_doc {
+                any_jumped_past = true;
+                next_jump = next_jump.min(cursors[ci].cur_doc.saturating_sub(1));
+            } else {
+                block_upper += cursors[ci].block_max_upper(coord_bonus);
+                next_jump = next_jump.min(cursors[ci].block_doc_max());
+                if cursors[ci].max_term_upper > skip_max_ub {
+                    skip_max_ub = cursors[ci].max_term_upper;
+                    skip_candidate = Some(ci);
                 }
             }
         }
-        match self {
-            MatchCounters::U8(counters) => bump(counters, postings, |c| c.wrapping_add(1)),
-            MatchCounters::U16(counters) => bump(counters, postings, |c| c.wrapping_add(1)),
-            MatchCounters::U32(counters) => bump(counters, postings, |c| c.wrapping_add(1)),
+        if any_jumped_past {
+            continue;
+        }
+        if block_upper < threshold || (block_upper == threshold && heap.len() == top_k && (pivot_doc as i32) >= threshold_doc) {
+            // Skip entire block range without decoding BP128!
+            if next_jump == BMW_EXHAUSTED {
+                break;
+            }
+            let target = next_jump.saturating_add(1).max(pivot_doc.saturating_add(1));
+            if let Some(ci) = skip_candidate {
+                cursors[ci].advance(target, block_plan);
+            } else {
+                cursors[order[0]].advance(target, block_plan);
+            }
+            continue;
+        }
+
+        // If cursor 0 is not yet at pivot_doc, advance it to pivot_doc.
+        if cursors[order[0]].cur_doc != pivot_doc {
+            cursors[order[0]].advance(pivot_doc, block_plan);
+            continue;
+        }
+
+        // Ensure all cursors positioned at pivot_doc are decoded to verify exact doc presence.
+        let mut real_score = 0i64;
+        let mut base_hits = 0u32;
+        let mut any_repositioned = false;
+        for &ci in &order {
+            if cursors[ci].cur_doc > pivot_doc {
+                break;
+            }
+            if cursors[ci].loaded_block != cursors[ci].block_idx {
+                cursors[ci].advance(pivot_doc, block_plan);
+                if cursors[ci].cur_doc != pivot_doc {
+                    any_repositioned = true;
+                    continue;
+                }
+            }
+            if cursors[ci].cur_doc == pivot_doc {
+                real_score += cursors[ci].cur_impact;
+                if cursors[ci].is_base {
+                    base_hits += 1;
+                    real_score += coord_bonus;
+                }
+                let _ = cursors[ci].is_bonus;
+            }
+        }
+        if any_repositioned {
+            continue;
+        }
+        // Advance all cursors positioned at pivot_doc past it.
+        for &ci in &order {
+            if cursors[ci].cur_doc == pivot_doc {
+                cursors[ci].next(block_plan);
+            }
+        }
+        // Ignore pure-bonus docs with zero base hits!
+        if base_hits == 0 {
+            continue;
+        }
+        let doc_i32 = pivot_doc as i32;
+        if heap.len() == top_k && (real_score < threshold || (real_score == threshold && doc_i32 >= threshold_doc)) {
+            continue;
+        }
+        if !doc_accept(doc_i32) {
+            continue;
+        }
+        heap.push((Reverse(real_score), doc_i32));
+        if heap.len() > top_k {
+            heap.pop();
+        }
+        if heap.len() == top_k {
+            if let Some(&(Reverse(s), d)) = heap.peek() {
+                threshold = s;
+                threshold_doc = d;
+            }
         }
     }
 
-    /// Docs (ascending) whose counter reaches `minShouldMatch`.
-    fn matching(&self, min_should_match: usize) -> Box<dyn Iterator<Item = usize> + '_> {
-        match self {
-            MatchCounters::U8(counters) => Box::new(counters.iter().enumerate().filter(move |(_, c)| **c as usize >= min_should_match).map(|(doc, _)| doc)),
-            MatchCounters::U16(counters) => Box::new(counters.iter().enumerate().filter(move |(_, c)| **c as usize >= min_should_match).map(|(doc, _)| doc)),
-            MatchCounters::U32(counters) => Box::new(counters.iter().enumerate().filter(move |(_, c)| **c as usize >= min_should_match).map(|(doc, _)| doc)),
+    let skipped: usize = cursors.iter().map(|c| c.skipped_blocks).sum();
+    let decoded: usize = cursors.iter().map(|c| c.blocks_decoded).sum();
+    let mut top: Vec<(i32, i64)> = heap.into_iter().map(|(Reverse(s), d)| (d, s)).collect();
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    (top, skipped, decoded)
+}
+
+impl IndexEngine {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_bmw_text_search(
+        &self,
+        request: &TextRequest,
+        entries: &[TermHit],
+        base_set: &HashSet<&str>,
+        block_plan: Option<&BlockFilterPlan>,
+        doc_plan: Option<&DocFilterPlan>,
+        deferred_plan: Option<&DocFilterPlan>,
+        candidate_k: f64,
+    ) -> Result<Option<Value>> {
+        let base_count = entries.iter().filter(|h| base_set.contains(h.term.as_str())).count();
+        if base_count == 0 {
+            return Ok(None);
         }
+        let max_base_impact = entries
+            .iter()
+            .filter(|h| base_set.contains(h.term.as_str()))
+            .flat_map(|h| h.entry.blocks.iter().map(|b| b.max_impact))
+            .max()
+            .unwrap_or(0);
+        // Coordination boost guarantees all-term matches naturally outrank partial matches
+        // under soft-OR when there are 2+ base terms!
+        let coord_bonus = if base_count >= 2 { max_base_impact } else { 0 };
+        let k = js_max(1.0, candidate_k.floor()) as usize;
+        let items: Vec<(&postings::PostingSegment, &TermEntry, bool, bool)> = entries
+            .iter()
+            .map(|h| {
+                let is_base = base_set.contains(h.term.as_str());
+                let is_bonus = h.term.contains('~');
+                (&*h.shard, &*h.entry, is_base, is_bonus)
+            })
+            .collect();
+
+        // Pre-fetch bitmap store when inline filters exist so BMW can filter inside the loop!
+        let bitmap_store = if let Some(dp) = doc_plan {
+            if dp.impossible {
+                return Ok(Some(empty_text_response(request.page, request.size, request.terms.len(), entries, 0)));
+            }
+            self.filter_bitmap_store_for_plan(dp).await?
+        } else {
+            None
+        };
+        let roaring_filter = bitmap_store.as_ref().and_then(|bs| bs.to_roaring_intersection());
+        let needs_dv_filter = match (doc_plan, &bitmap_store) {
+            (Some(dp), Some(bs)) => Self::filter_plan_fields(Some(dp)).iter().any(|f| !bs.covered.contains(f)),
+            (Some(dp), None) => dp.active,
+            _ => false,
+        };
+        if needs_dv_filter {
+            // Fall back cleanly to deferred doc-value filtering when numeric/uncovered DV filters apply.
+            return Ok(None);
+        }
+
+        let (top, skipped, decoded) = execute_bmw(&items, k, coord_bonus, block_plan, |doc| {
+            match &roaring_filter {
+                Some(rb) => rb.contains(doc as u32),
+                None => true,
+            }
+        });
+        let (ranked, shortfall, deferred_stats) = self.apply_deferred_geo_filter(to_rows(top), deferred_plan, false, request.k()).await?;
+        if shortfall {
+            return Ok(None);
+        }
+        let reranked = self.rerank_or_skip(ranked, request, candidate_k, false).await?;
+        let rows: Vec<Row> = page_slice(&reranked.ranked, request.offset(), request.size);
+        let mut context = ResultContext::new(true, PreferDocPages::Auto);
+        let results = self.rows_to_search_results(&rows, &mut context, request.include_results).await?;
+        let mut stats = Map::new();
+        stats.insert("exact".into(), json!(true));
+        stats.insert("plannerLane".into(), json!("bmwV7"));
+        stats.insert("topKProven".into(), json!(true));
+        stats.insert("totalExact".into(), json!(false));
+        stats.insert("tailExhausted".into(), json!(false));
+        stats.insert("blocksDecoded".into(), json!(decoded));
+        stats.insert("skippedBlocks".into(), json!(skipped));
+        stats.insert("terms".into(), json!(request.terms.len()));
+        stats.insert("shards".into(), json!(distinct_shards(entries)));
+        stats.insert("coordBonus".into(), json!(coord_bonus));
+        stats.extend(deferred_stats);
+        ProofStats::write(None, "", &mut stats);
+        context.stats(&mut stats, true);
+        stats.extend(reranked.stats);
+        Ok(Some(json!({
+            "total": reranked.ranked.len(),
+            "page": json_number(request.page),
+            "size": request.size,
+            "approximate": true,
+            "results": results,
+            "stats": Value::Object(stats)
+        })))
     }
 }
 
@@ -1779,8 +2283,8 @@ pub fn split_deferred_geo(plan: DocFilterPlan) -> (Option<DocFilterPlan>, Option
     let inline_numbers: Vec<_> = plan.numbers.iter().filter(|(f, _)| !is_geo_field(f)).cloned().collect();
     let deferred_numbers: Vec<_> = plan.numbers.iter().filter(|(f, _)| is_geo_field(f)).cloned().collect();
     let inline_active = !plan.facets.is_empty() || !inline_numbers.is_empty() || !plan.booleans.is_empty();
-    let inline = DocFilterPlan { facets: plan.facets.clone(), numbers: inline_numbers, booleans: plan.booleans.clone(), geo: None, active: inline_active };
-    let deferred = DocFilterPlan { facets: Vec::new(), numbers: deferred_numbers, booleans: Vec::new(), geo: Some(geo), active: true };
+    let inline = DocFilterPlan { facets: plan.facets.clone(), numbers: inline_numbers, booleans: plan.booleans.clone(), geo: None, active: inline_active, impossible: plan.impossible };
+    let deferred = DocFilterPlan { facets: Vec::new(), numbers: deferred_numbers, booleans: Vec::new(), geo: Some(geo), active: true, impossible: false };
     (Some(inline), Some(deferred))
 }
 
@@ -2031,13 +2535,15 @@ fn stable_doc_range_top_k(
         stats.fail(if max_outside == threshold { "tie_bound" } else { "score_bound" }, detail(max_outside, max_terms, max_bound));
         return None;
     }
-    for (doc, score) in acc.scores_in_order() {
+    for (&doc_u, e) in &acc.entries {
+        let doc = doc_u as i32;
         if top_docs.contains(&doc) {
             continue;
         }
+        let score = e.score;
         let remaining = match state_at.get(&(doc as i64 / range_size as i64)).map(|i| &states[*i]) {
             Some(state) if state.initialized && !state.exhausted => {
-                remaining_block_potential(&state.bounds, acc.masks.get(&doc).copied().unwrap_or(0), &state.tie_docs)
+                remaining_block_potential(&state.bounds, e.mask, &state.tie_docs)
             }
             _ => Potential { potential: 0, tie_doc_lower_bound: INF, terms: 0 },
         };

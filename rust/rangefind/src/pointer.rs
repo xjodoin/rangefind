@@ -1,7 +1,9 @@
-//! Object pointers (`rfbp-v1`) and the range-merge planner
-//! (`groupRanges` in `src/shards.js`).
+//! Object pointers (`rfbp-v1` / v2 with inline raw 8-byte `xxh3_64` checksums)
+//! and the range-merge planner (`group_ranges`).
 
 use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checksum {
@@ -12,6 +14,10 @@ pub struct Checksum {
 impl Checksum {
     pub fn sha256(value: impl AsRef<str>) -> Self {
         Checksum { algorithm: Rc::from("sha256"), value: Rc::from(value.as_ref()) }
+    }
+
+    pub fn xxh3(hash: u64) -> Self {
+        Checksum { algorithm: Rc::from("xxh3-64"), value: Rc::from(format!("{hash:016x}")) }
     }
 }
 
@@ -31,6 +37,26 @@ pub struct Pointer {
 impl Pointer {
     pub fn new(pack: impl AsRef<str>, offset: u64, length: u64) -> Self {
         Pointer { pack: Rc::from(pack.as_ref()), offset, length, ..Default::default() }
+    }
+
+    /// Attach an inline XXH3-64 checksum (decoded from raw 8-byte wire format
+    /// in Rangefind 2.0 manifests/headers, keeping `Pointer` ABI-compatible).
+    pub fn with_xxh3(mut self, hash: u64) -> Self {
+        self.checksum = Some(Checksum::xxh3(hash));
+        self
+    }
+
+    pub fn xxh3_64(&self) -> Option<u64> {
+        let cs = self.checksum.as_ref()?;
+        if cs.algorithm.as_ref() == "xxh3-64" {
+            u64::from_str_radix(&cs.value, 16).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn has_checksum(&self) -> bool {
+        self.checksum.as_ref().is_some_and(|c| !c.value.is_empty())
     }
 }
 
@@ -62,13 +88,17 @@ pub struct RangeGroup<T> {
 
 /// Merge nearby byte ranges of the same pack into single requests when the
 /// extra transfer stays inside the plan's overfetch bounds. Packs keep
-/// first-seen order and items sort by offset, exactly like the JS planner.
+/// first-seen order and items sort by offset. O(N log N) via FxHashMap.
 pub fn group_ranges<T>(items: Vec<(Pointer, T)>, plan: &RangePlan) -> Vec<RangeGroup<T>> {
     let mut packs: Vec<(Rc<str>, Vec<(Pointer, T)>)> = Vec::new();
+    let mut pack_index: FxHashMap<Rc<str>, usize> = FxHashMap::default();
     for item in items {
-        match packs.iter_mut().find(|(pack, _)| **pack == *item.0.pack) {
-            Some((_, list)) => list.push(item),
-            None => packs.push((item.0.pack.clone(), vec![item])),
+        if let Some(&idx) = pack_index.get(&item.0.pack) {
+            packs[idx].1.push(item);
+        } else {
+            let idx = packs.len();
+            pack_index.insert(item.0.pack.clone(), idx);
+            packs.push((item.0.pack.clone(), vec![item]));
         }
     }
     let mut groups: Vec<RangeGroup<T>> = Vec::new();

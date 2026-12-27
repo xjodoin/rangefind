@@ -386,22 +386,25 @@ impl IndexEngine {
         }
     }
 
-    /// Resolve independent cold directory lookups together. The page cache
-    /// shares in-flight reads, and the ordered join preserves bucket order.
-    /// Keep the warmed path allocation-free apart from the buckets.
+    /// Resolve independent cold directory lookups concurrently (batch 16),
+    /// regardless of whether some pages are already warm.
     pub(super) async fn directory_buckets(
         &self, keys: &[String], state: &DirectoryState, base_depth: usize, max_depth: usize,
     ) -> Result<Vec<(String, Pointer, Vec<String>)>> {
         let mut buckets: Vec<(String, Pointer, Vec<String>)> = Vec::new();
+        let mut bucket_at: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
         let mut add = |key: &String, resolved: Option<(String, Pointer)>| {
             let Some((shard, entry)) = resolved else { return };
-            match buckets.iter_mut().find(|bucket| bucket.0 == shard) {
-                Some(bucket) => bucket.2.push(key.clone()),
-                None => buckets.push((shard, entry, vec![key.clone()])),
+            if let Some(&idx) = bucket_at.get(&shard) {
+                buckets[idx].2.push(key.clone());
+            } else {
+                let idx = buckets.len();
+                bucket_at.insert(shard.clone(), idx);
+                buckets.push((shard, entry, vec![key.clone()]));
             }
         };
-        if keys.len() > 1 && state.pages.is_empty() {
-            for chunk in keys.chunks(6) {
+        if keys.len() > 1 {
+            for chunk in keys.chunks(16) {
                 let resolved = try_join_all(chunk.iter().map(|key| self.resolve_directory_shard(key, state, base_depth, max_depth))).await?;
                 for (key, hit) in chunk.iter().zip(resolved) {
                     add(key, hit);
@@ -664,10 +667,11 @@ impl IndexEngine {
         block_indexes: &[usize],
         candidates: &HashSet<i32>,
     ) -> Result<Vec<(usize, Vec<i32>, usize)>> {
-        let mut indexes: Vec<usize> = Vec::new();
-        for index in block_indexes {
-            if *index < hit.entry.blocks.len() && !indexes.contains(index) {
-                indexes.push(*index);
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut indexes: Vec<usize> = Vec::with_capacity(block_indexes.len());
+        for &index in block_indexes {
+            if index < hit.entry.blocks.len() && seen.insert(index) {
+                indexes.push(index);
             }
         }
         if indexes.is_empty() || candidates.is_empty() {
@@ -791,21 +795,24 @@ impl IndexEngine {
         field_meta.lookup_chunks.get(index).and_then(|c| c.as_ref()).map(|_| index)
     }
 
-    /// Doc-value chunk requests: (field, lookup lane, chunk index).
+    /// Doc-value chunk requests keyed by pre-registered `(field_id: u16, lookup, chunk_index: u32)`.
     pub async fn load_doc_value_chunks(&self, requests: Vec<(String, bool, usize)>) -> Result<()> {
         let Some(meta) = self.doc_values_meta() else { return Ok(()) };
         if requests.is_empty() {
             return Ok(());
         }
         let mut items = Vec::new();
+        let mut labels: rustc_hash::FxHashMap<(u16, bool, u32), String> = rustc_hash::FxHashMap::default();
         for (field, lookup, index) in requests {
             let Some(field_meta) = meta.field(&field) else { continue };
             let chunks = if lookup { &field_meta.lookup_chunks } else { &field_meta.chunks };
             let Some(Some(chunk)) = chunks.get(index) else { continue };
-            let key = (field, lookup, index);
+            let fid = self.field_id(&field);
+            let key = (fid, lookup, index as u32);
             if self.doc_value_cache.has(&key) {
                 continue;
             }
+            labels.entry(key).or_insert_with(|| format!("{field}:{index}"));
             items.push((key, chunk.pointer.clone()));
         }
         if items.is_empty() {
@@ -819,7 +826,8 @@ impl IndexEngine {
             &self.options.range_plans.default,
             |pack| self.url(&format!("doc-values/packs/{pack}")),
             |key, pointer, slice| {
-                let inflated = inflate_object(&slice, pointer, &format!("doc-value {}:{}", key.0, key.2), verify)?;
+                let label = labels.get(key).map(String::as_str).unwrap_or("doc-value");
+                let inflated = inflate_object(&slice, pointer, &format!("doc-value {label}"), verify)?;
                 Ok(Rc::new(doc_values::parse_doc_value_chunk(&inflated)?))
             },
         )
@@ -827,15 +835,19 @@ impl IndexEngine {
         .map(|_| ())
     }
 
-    /// `attachDocValueChecksumRows`: out-of-line sha256 rows (rfdvm-v1).
-    async fn attach_doc_value_checksums(&self, meta: &DocValuesMeta, items: &mut [((String, bool, usize), Pointer)]) -> Result<()> {
+    /// Out-of-line sha256 rows (`rfdvm-v1`). Skipped entirely when inline
+    /// `checksum_xxh3` is present (`rfdvm-v2`), eliminating the extra RTT!
+    async fn attach_doc_value_checksums(&self, meta: &DocValuesMeta, items: &mut [((u16, bool, u32), Pointer)]) -> Result<()> {
         let Some(rows_meta) = meta.checksum_rows.as_ref() else { return Ok(()) };
         if !self.verify_checksums {
             return Ok(());
         }
         let row_bytes = rows_meta.row_bytes.max(1) as u64;
-        let mut rows: Vec<u64> =
-            items.iter().filter(|(_, pointer)| pointer.checksum.is_none()).filter_map(|(_, pointer)| pointer.checksum_row).collect();
+        let mut rows: Vec<u64> = items
+            .iter()
+            .filter(|(_, pointer)| !pointer.has_checksum())
+            .filter_map(|(_, pointer)| pointer.checksum_row)
+            .collect();
         rows.sort_unstable();
         rows.dedup();
         if rows.is_empty() {
@@ -849,14 +861,13 @@ impl IndexEngine {
             if buffer.len() as u64 != range.length {
                 return Err(Error::new("Invalid doc-value checksum range length."));
             }
-            // Skip gap bytes. Only explicitly requested rows become checksums.
             while let Some(row) = requested.next_if(|row| *row * row_bytes < range.offset + range.length) {
                 let at = (row * row_bytes - range.offset) as usize;
                 by_row.insert(row, crate::util::bytes::hex(&buffer[at..at + row_bytes as usize]));
             }
         }
         for (_, pointer) in items.iter_mut() {
-            if pointer.checksum.is_some() {
+            if pointer.has_checksum() {
                 continue;
             }
             if let Some(value) = pointer.checksum_row.and_then(|row| by_row.get(&row)) {
@@ -869,7 +880,7 @@ impl IndexEngine {
         Ok(())
     }
 
-    /// `ensureDocValuesForDocs`.
+    /// `ensureDocValuesForDocs` with zero-alloc `(u16, bool, u32)` cache probing.
     pub async fn ensure_doc_values_for_docs(&self, fields: &[String], docs: &[i32]) -> Result<bool> {
         if self.doc_values_meta().is_none() {
             self.ensure_doc_values_manifest().await?;
@@ -879,10 +890,11 @@ impl IndexEngine {
             return Ok(false);
         }
         let mut requests = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = rustc_hash::FxHashSet::default();
         for field in fields {
             let Some(field_meta) = meta.field(field) else { continue };
             let lookup = !field_meta.lookup_chunks.is_empty();
+            let fid = self.field_id(field);
             for doc in docs {
                 if *doc < 0 {
                     continue;
@@ -890,18 +902,17 @@ impl IndexEngine {
                 let doc = *doc as usize;
                 let index = if lookup { self.lookup_index_for_doc(&meta, field, doc) } else { self.chunk_index_for_doc(&meta, field, doc) };
                 let Some(index) = index else { continue };
-                let key = (field.clone(), lookup, index);
-                if self.doc_value_cache.has(&key) || !seen.insert(key.clone()) {
+                let key = (fid, lookup, index as u32);
+                if self.doc_value_cache.has(&key) || !seen.insert(key) {
                     continue;
                 }
-                requests.push(key);
+                requests.push((field.clone(), lookup, index));
             }
         }
         self.load_doc_value_chunks(requests).await?;
         Ok(true)
     }
 
-    /// `ensureDocValueChunkIndexes`.
     pub async fn ensure_doc_value_chunk_indexes(&self, fields: &[String], indexes: &[usize]) -> Result<bool> {
         if self.doc_values_meta().is_none() {
             self.ensure_doc_values_manifest().await?;
@@ -919,27 +930,35 @@ impl IndexEngine {
         Ok(true)
     }
 
-    /// `docValue(field, doc)` from already-loaded chunks.
+    /// Zero-alloc `docValue(field, doc)` lookup via `(u16, bool, u32)`.
     pub fn doc_value(&self, field: &str, doc: i32) -> DocValue {
-        let Some(meta) = self.doc_values_meta() else { return DocValue::Missing };
-        if doc < 0 {
-            return DocValue::Missing;
-        }
-        let doc_index = doc as usize;
-        if let Some(index) = self.lookup_index_for_doc(&meta, field, doc_index) {
-            if let Some(chunk) = self.doc_value_cache.ready(&(field.to_string(), true, index)) {
-                return chunk.value_at(doc_index);
-            }
-        }
-        let Some(index) = self.chunk_index_for_doc(&meta, field, doc_index) else { return DocValue::Missing };
-        match self.doc_value_cache.ready(&(field.to_string(), false, index)) {
-            Some(chunk) => chunk.value_at(doc_index),
+        match self.doc_value_chunk_for_doc(field, doc) {
+            Some(chunk) => chunk.value_at(doc as usize),
             None => DocValue::Missing,
         }
     }
 
+    /// Return the already-loaded `DocValueChunk` covering `(field, doc)` with zero allocs.
+    #[inline]
+    pub fn doc_value_chunk_for_doc(&self, field: &str, doc: i32) -> Option<Rc<DocValueChunk>> {
+        let meta = self.doc_values_meta()?;
+        if doc < 0 {
+            return None;
+        }
+        let doc_index = doc as usize;
+        let fid = self.field_id(field);
+        if let Some(index) = self.lookup_index_for_doc(&meta, field, doc_index) {
+            if let Some(chunk) = self.doc_value_cache.ready(&(fid, true, index as u32)) {
+                return Some(chunk);
+            }
+        }
+        let index = self.chunk_index_for_doc(&meta, field, doc_index)?;
+        self.doc_value_cache.ready(&(fid, false, index as u32))
+    }
+
     pub fn doc_value_chunk_ready(&self, field: &str, index: usize) -> Option<Rc<DocValueChunk>> {
-        self.doc_value_cache.ready(&(field.to_string(), false, index))
+        let fid = self.field_id(field);
+        self.doc_value_cache.ready(&(fid, false, index as u32))
     }
 
     // ------------------------------------------------------------ sorted doc values
@@ -966,15 +985,16 @@ impl IndexEngine {
         page_indexes: &[usize],
         stats: &mut BatchStats,
     ) -> Result<Vec<Rc<SortPage>>> {
-        let mut wanted = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut wanted = Vec::with_capacity(page_indexes.len());
         let mut items = Vec::new();
-        for index in page_indexes {
-            if wanted.contains(index) {
+        for &index in page_indexes {
+            if !seen.insert(index) {
                 continue;
             }
-            let Some(page) = directory.pages.get(*index) else { continue };
-            wanted.push(*index);
-            items.push(((field.to_string(), *index), page.pointer.clone()));
+            let Some(page) = directory.pages.get(index) else { continue };
+            wanted.push(index);
+            items.push(((field.to_string(), index), page.pointer.clone()));
         }
         let verify = self.verify_checksums;
         let field_name = field.to_string();
@@ -1005,6 +1025,24 @@ impl IndexEngine {
 
     pub fn filter_bitmap_field(&self, field: &str) -> Option<Value> {
         self.filter_bitmaps_meta().and_then(|meta| path(&meta, &["fields", field]).as_object().map(|_| path(&meta, &["fields", field]).clone()))
+    }
+
+    /// Batch-fetch multiple filter bitmaps in a single `load_batch` call!
+    pub async fn load_filter_bitmaps_batch(&self, requests: Vec<(String, String, Pointer)>) -> Result<()> {
+        let verify = self.verify_checksums;
+        let items: Vec<((String, String), Pointer)> = requests.into_iter().map(|(f, v, p)| ((f, v), p)).collect();
+        self.load_batch(
+            &self.filter_bitmap_cache,
+            items,
+            &self.options.range_plans.default,
+            |pack| self.url(&format!("filter-bitmaps/packs/{pack}")),
+            |key, pointer, slice| {
+                let inflated = inflate_object(&slice, pointer, &format!("filter bitmap {}:{}", key.0, key.1), verify)?;
+                Ok(Some(Rc::new(filter_bitmap::parse_filter_bitmap(inflated)?)))
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn load_filter_bitmap(&self, field: &str, value: &str) -> Result<Option<Rc<FilterBitmap>>> {
@@ -1053,6 +1091,7 @@ mod tests {
             byte_length: 0,
             block_size: 128,
             external: true,
+            is_v7: false,
             blocks: Vec::new(),
             superblocks: Vec::new(),
             doc_ranges: None,

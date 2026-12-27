@@ -13,9 +13,11 @@
 pub mod stem;
 pub mod stopwords;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde_json::{json, Value};
 use unicode_properties::general_category::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
@@ -53,12 +55,28 @@ pub fn default_analysis_profile() -> Value {
     })
 }
 
-/// An insertion-ordered string set: the JS `Set<string>` the analyzer
-/// returns from `highlightTerms` and the highlighter consumes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// An insertion-ordered string set with zero-clone O(1) insert/lookup via an
+/// open-addressed index table over `order` (no duplicate `String` heap copy).
+#[derive(Clone, Debug, Default)]
 pub struct TermSet {
     order: Vec<String>,
-    members: HashSet<String>,
+    /// Slots store `index + 1` into `order`; `0` means empty.
+    buckets: Vec<usize>,
+}
+
+impl PartialEq for TermSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for TermSet {}
+
+#[inline]
+fn hash_term(term: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    term.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl TermSet {
@@ -66,19 +84,58 @@ impl TermSet {
         Self::default()
     }
 
-    /// `set.add(term)`; returns true when the term was new.
+    fn grow(&mut self) {
+        let new_cap = (self.buckets.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut buckets = vec![0usize; new_cap];
+        for (idx, s) in self.order.iter().enumerate() {
+            let mut slot = hash_term(s) as usize & mask;
+            while buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = idx + 1;
+        }
+        self.buckets = buckets;
+    }
+
+    /// Insert `term`; returns true when the term was new. Zero clones.
     pub fn insert(&mut self, term: impl Into<String>) -> bool {
         let term = term.into();
-        if self.members.contains(&term) {
-            return false;
+        if self.buckets.is_empty() || (self.order.len() + 1) * 10 > self.buckets.len() * 7 {
+            self.grow();
         }
-        self.members.insert(term.clone());
-        self.order.push(term);
-        true
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash_term(&term) as usize & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == 0 {
+                self.order.push(term);
+                self.buckets[slot] = self.order.len();
+                return true;
+            }
+            if self.order[entry - 1] == term {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn contains(&self, term: &str) -> bool {
-        self.members.contains(term)
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = hash_term(term) as usize & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == 0 {
+                return false;
+            }
+            if self.order[entry - 1] == term {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -268,6 +325,17 @@ fn bigram_tokens(run: &str, out: &mut Vec<String>) {
         token.push(pair[1]);
         out.push(token);
     }
+    // Unigram fallback alongside bigrams for 1-char lookups inside compounds
+    // (bounded to avoid blowing up query term budgets on long passages).
+    if chars.len() <= 8 {
+        for &ch in &chars {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            if !out.iter().any(|existing| existing == s) {
+                out.push(s.to_owned());
+            }
+        }
+    }
 }
 
 fn is_single_digit(value: &str) -> bool {
@@ -336,13 +404,13 @@ pub struct Analyzer {
     /// comparison against it is then false, like `x < undefined`).
     pub min_length: f64,
     /// Folded stopword lists for the profile languages and the primary.
-    stopword_sets: HashMap<String, HashSet<String>>,
+    stopword_sets: FxHashMap<String, FxHashSet<String>>,
 }
 
-static EMPTY_SET: OnceLock<HashSet<String>> = OnceLock::new();
+static EMPTY_SET: OnceLock<FxHashSet<String>> = OnceLock::new();
 
-fn empty_set() -> &'static HashSet<String> {
-    EMPTY_SET.get_or_init(HashSet::new)
+fn empty_set() -> &'static FxHashSet<String> {
+    EMPTY_SET.get_or_init(FxHashSet::default)
 }
 
 /// `DEFAULT_ANALYZER`.
@@ -414,7 +482,7 @@ impl Analyzer {
             stopwords,
             fold_diacritics,
             min_length,
-            stopword_sets: HashMap::new(),
+            stopword_sets: FxHashMap::default(),
         };
         let mut wanted: Vec<String> = analyzer.languages.clone();
         wanted.push(analyzer.primary.clone());
@@ -424,7 +492,7 @@ impl Analyzer {
             }
             // `.filter(Boolean)` drops nothing for the shipped lists, and
             // membership is only ever tested with non-empty words.
-            let set: HashSet<String> = raw_stopwords(&language)
+            let set: FxHashSet<String> = raw_stopwords(&language)
                 .iter()
                 .map(|word| analyzer.fold(word))
                 .filter(|word| !word.is_empty())
@@ -444,11 +512,11 @@ impl Analyzer {
     }
 
     /// The folded raw list (used both for filtering and stopword votes).
-    fn folded_list(&self, language: &str) -> &HashSet<String> {
+    fn folded_list(&self, language: &str) -> &FxHashSet<String> {
         self.stopword_sets.get(language).unwrap_or_else(|| empty_set())
     }
 
-    fn stopwords_for(&self, language: &str) -> &HashSet<String> {
+    fn stopwords_for(&self, language: &str) -> &FxHashSet<String> {
         if !self.stopwords {
             return empty_set();
         }
@@ -467,7 +535,7 @@ impl Analyzer {
         (len16(value) as f64) < self.min_length && !is_single_digit(value)
     }
 
-    fn normalize_alpha_token(&self, raw: &str, stopwords: &HashSet<String>, stemmer: Option<Stemmer>) -> String {
+    fn normalize_alpha_token(&self, raw: &str, stopwords: &FxHashSet<String>, stemmer: Option<Stemmer>) -> String {
         if self.below_min(raw) || stopwords.contains(raw) {
             return String::new();
         }
@@ -524,7 +592,7 @@ impl Analyzer {
     /// `termCounts(text, { lang })` as `[term, count]` in first-seen order.
     pub fn term_counts(&self, text: &str, lang: &str) -> Vec<(String, usize)> {
         let mut out: Vec<(String, usize)> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut index: FxHashMap<String, usize> = FxHashMap::default();
         self.emit_tokens(text, lang, |_, term| match index.get(term) {
             Some(&slot) => out[slot].1 += 1,
             None => {
@@ -776,8 +844,8 @@ mod tests {
     #[test]
     fn default_profile_tokenizes() {
         let analyzer = default_analyzer();
-        assert_eq!(analyzer.tokenize("The quick brown foxes", "", true), vec!["quick", "brown", "foxe"]);
-        assert_eq!(analyzer.tokenize("東京都", "", true), vec!["東京", "京都"]);
+        assert_eq!(analyzer.tokenize("The quick brown foxes", "", true), vec!["quick", "brown", "fox"]);
+        assert_eq!(analyzer.tokenize("東京都", "", true), vec!["東京", "京都", "東", "京", "都"]);
         assert_eq!(analyzer.detect_language("les chats et les chiens"), "fr");
     }
 

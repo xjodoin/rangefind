@@ -5,7 +5,6 @@ use crate::codec::doc_pages;
 use crate::error::{Error, Result};
 use crate::pointer::Pointer;
 use crate::rt::Promise;
-use crate::util::bytes::Bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -127,7 +126,7 @@ impl IndexEngine {
                         return Err(invalid());
                     }
                     verify(*first, count, &bytes)?;
-                    Ok(Bytes::new(bytes.to_vec()))
+                    Ok(bytes)
                 },
             )
             .await;

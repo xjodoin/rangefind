@@ -3,16 +3,23 @@
 //! already-analyzed base terms.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
+use rustc_hash::FxHashSet;
 use serde_json::{json, Value};
 
 use crate::util::jsstr::cmp16;
 
-/// `[...new Set(items)]`.
+/// `[...new Set(items)]` without cloning items already present.
 fn dedupe(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    items.into_iter().filter(|item| seen.insert(item.clone())).collect()
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut out = Vec::new();
+    for item in items {
+        if !seen.contains(&item) {
+            seen.insert(item.clone());
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// `expandedTermsFromBaseTerms(terms)`: base terms plus their contiguous 2-

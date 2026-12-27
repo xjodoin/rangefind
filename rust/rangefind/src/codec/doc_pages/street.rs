@@ -165,6 +165,168 @@ fn locality(r: &mut Reader, docs: &mut Docs, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// True selective decode: skips allocating `Map`s or `String`s for unselected
+/// rows while tracking `&str` locality references across the page.
+pub(super) fn decode_rows(bytes: &[u8], fields: &[Value], start: usize, doc_indices: &[usize]) -> Result<Vec<(usize, Value)>> {
+    let mut r = Reader::at(bytes, 5);
+    let count = var(&mut r)? as usize;
+    if !(1..=32).contains(&count)
+        || var(&mut r)? as usize != fields.len()
+        || !fields.starts_with(&FIELDS.map(Value::from))
+    {
+        return Err(invalid());
+    }
+    let mut want = [u32::MAX; 32];
+    let mut unique_rows = Vec::with_capacity(doc_indices.len().min(count));
+    for &idx in doc_indices {
+        if idx < count && want[idx] == u32::MAX {
+            want[idx] = unique_rows.len() as u32;
+            unique_rows.push(idx);
+        }
+    }
+    if unique_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut docs: Vec<Map<String, Value>> = unique_rows
+        .iter()
+        .map(|&i| {
+            let mut doc = Map::with_capacity(20);
+            doc.insert("index".into(), num(start.saturating_add(i) as f64));
+            doc
+        })
+        .collect();
+
+    // Parse identities (keeping strings only for wanted rows).
+    let metadata = match byte(&mut r)? {
+        0 => {
+            let metadata = [
+                text(&mut r)?.to_owned(),
+                text(&mut r)?.to_owned(),
+                text(&mut r)?.to_owned(),
+                text(&mut r)?.to_owned(),
+            ];
+            for row in 0..count {
+                let id = text(&mut r)?;
+                if id.is_empty() {
+                    return Err(invalid());
+                }
+                let slot = want[row];
+                if slot != u32::MAX {
+                    docs[slot as usize].insert("id".into(), Value::from(id));
+                }
+            }
+            metadata
+        }
+        1 => {
+            let path = text(&mut r)?;
+            let area = text(&mut r)?;
+            if path.is_empty() || area.is_empty() {
+                return Err(invalid());
+            }
+            let prefix = format!("openaddresses-global/{path}/addresses/{area}/");
+            for row in 0..count {
+                let hash = u64::from_be_bytes(r.take(8).try_into().map_err(|_| invalid())?);
+                let slot = want[row];
+                if slot != u32::MAX {
+                    docs[slot as usize].insert("id".into(), Value::String(format!("{prefix}{hash:016x}")));
+                }
+            }
+            [format!("{OA_URL}{path}.json"), SOURCE.into(), "address".into(), "civic_address".into()]
+        }
+        _ => return Err(invalid()),
+    };
+
+    // Parse house numbers (track predictor across all rows, allocate only wanted).
+    let mut previous = 0i32;
+    for row in 0..count {
+        let slot = want[row];
+        if slot != u32::MAX {
+            for key in ["title", "name", "address"] {
+                docs[slot as usize].insert(key.into(), Value::Null);
+            }
+        }
+        let code = var(&mut r)?;
+        if code == 0 {
+            let raw = text(&mut r)?;
+            if raw.is_empty() {
+                return Err(invalid());
+            }
+            if slot != u32::MAX {
+                docs[slot as usize].insert("house_number".into(), Value::from(raw));
+            }
+        } else {
+            let zig = code - 1;
+            let delta = ((zig >> 1) as i32) ^ -((zig & 1) as i32);
+            previous = previous
+                .checked_add(delta)
+                .filter(|n| (0..=999_999_999).contains(n))
+                .ok_or_else(invalid)?;
+            if slot != u32::MAX {
+                docs[slot as usize].insert("house_number".into(), Value::String(previous.to_string()));
+            }
+        }
+    }
+
+    // Locality columns using zero-copy `&str` slice references.
+    for key in &FIELDS[5..=12] {
+        let common = match byte(&mut r)? {
+            0 => Some(text(&mut r)?),
+            1 => None,
+            _ => return Err(invalid()),
+        };
+        let mut values = [""; 32];
+        for row in 0..count {
+            let value = if let Some(t) = common {
+                t
+            } else {
+                match var(&mut r)? as usize {
+                    0 => "",
+                    index @ 1..=32 if index <= row && !values[index - 1].is_empty() => values[index - 1],
+                    size if size > 32 => literal(&mut r, size - 32)?,
+                    _ => return Err(invalid()),
+                }
+            };
+            values[row] = value;
+            let slot = want[row];
+            if slot != u32::MAX && !value.is_empty() {
+                docs[slot as usize].insert((*key).into(), Value::from(value));
+            }
+        }
+    }
+    for (key, value) in FIELDS[13..=16].iter().zip(metadata) {
+        if !value.is_empty() {
+            for doc in &mut docs {
+                doc.insert((*key).into(), Value::String(value.clone()));
+            }
+        }
+    }
+    for key in ["lat", "lon"] {
+        let places = byte(&mut r)?;
+        if places > 7 {
+            return Err(invalid());
+        }
+        let scale = f64::from(10u32.pow(u32::from(places)));
+        let mut coord = 0;
+        for row in 0..count {
+            coord = read_delta(&mut r, coord)?;
+            let slot = want[row];
+            if slot != u32::MAX {
+                docs[slot as usize].insert(key.into(), num(coord as f64 / scale));
+            }
+        }
+    }
+    if r.pos != bytes.len() {
+        return Err(invalid());
+    }
+    for doc in &mut docs {
+        if !doc.contains_key("street") {
+            return Err(bad_template());
+        }
+        resolve_templates(doc, CIVIC_TITLE | NAME_FROM_TITLE | ADDRESS_FROM_TITLE)?;
+    }
+    Ok(unique_rows.into_iter().zip(docs.into_iter().map(Value::Object)).collect())
+}
+
 pub(super) fn decode(bytes: &[u8], fields: &[Value], start: usize) -> Result<Vec<Value>> {
     let mut r = Reader::at(bytes, 5);
     let count = var(&mut r)? as usize;

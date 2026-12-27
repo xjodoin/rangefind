@@ -1,12 +1,12 @@
-//! Reuse bytes between items of successful immutable pack reads. Byte
-//! windows never bypass the consuming lane's checksums or decoders.
+//! O(1) hash-indexed LRU byte-window cache for immutable pack reads.
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
+use rustc_hash::FxHashMap;
+
 use crate::budget::{CacheBudget, CacheCost, ENTRY_OVERHEAD_BYTES};
-use crate::rt::{Promise, PromiseCache};
 use crate::pointer::RangeGroup;
+use crate::rt::{Promise, PromiseCache};
 use crate::util::bytes::Bytes;
 
 pub(super) const DEFAULT_BYTES: usize = 2 << 20;
@@ -26,19 +26,123 @@ impl CacheCost for Window {
     }
 }
 
-// The global engine budget may drop any window between calls. Only the
-// budgeted cache owns the bytes and URL. The small weak index also enforces
-// a hard per-engine limit during a call and with the global budget disabled.
+struct LruNode {
+    prev: usize,
+    next: usize,
+    weak: Weak<Window>,
+    url: String,
+}
+
+const NONE: usize = usize::MAX;
+
+/// O(1) doubly-linked arena LRU indexed by URL (`FxHashMap<String, Vec<usize>>`)
+/// so lookups/promotions/evictions never linearly scan all 256 windows.
+struct LruIndex {
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    by_url: FxHashMap<String, Vec<usize>>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl Default for LruIndex {
+    fn default() -> Self {
+        Self { nodes: Vec::new(), free: Vec::new(), by_url: FxHashMap::default(), head: NONE, tail: NONE, len: 0 }
+    }
+}
+
+impl LruIndex {
+    fn link_tail(&mut self, idx: usize) {
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = self.tail;
+            node.next = NONE;
+        }
+        if self.tail != NONE {
+            if let Some(tail) = self.nodes[self.tail].as_mut() {
+                tail.next = idx;
+            }
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_ref() {
+            Some(n) => (n.prev, n.next),
+            None => return,
+        };
+        if prev != NONE {
+            if let Some(p) = self.nodes[prev].as_mut() { p.next = next; }
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            if let Some(n) = self.nodes[next].as_mut() { n.prev = prev; }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(n) = self.nodes[idx].as_mut() {
+            n.prev = NONE;
+            n.next = NONE;
+        }
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if self.tail == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.link_tail(idx);
+    }
+
+    fn push(&mut self, url: String, weak: Weak<Window>) {
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(LruNode { prev: NONE, next: NONE, weak, url: url.clone() });
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(LruNode { prev: NONE, next: NONE, weak, url: url.clone() }));
+            slot
+        };
+        self.link_tail(idx);
+        self.by_url.entry(url).or_default().push(idx);
+        self.len += 1;
+    }
+
+    fn remove(&mut self, idx: usize) -> Option<Weak<Window>> {
+        self.unlink(idx);
+        let node = self.nodes[idx].take()?;
+        if let Some(list) = self.by_url.get_mut(&node.url) {
+            list.retain(|&i| i != idx);
+            if list.is_empty() {
+                self.by_url.remove(&node.url);
+            }
+        }
+        self.free.push(idx);
+        self.len = self.len.saturating_sub(1);
+        Some(node.weak)
+    }
+
+    fn pop_head(&mut self) -> Option<Weak<Window>> {
+        if self.head == NONE {
+            return None;
+        }
+        self.remove(self.head)
+    }
+}
+
 pub(super) struct RangeCache {
     limit: usize,
     next: Cell<u64>,
     values: PromiseCache<u64, Rc<Window>>,
-    index: RefCell<VecDeque<Weak<Window>>>,
+    index: RefCell<LruIndex>,
 }
 
 fn immutable(url: &str) -> bool {
     let name = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
-    let stem = name.strip_suffix(".gz").unwrap_or(name);
+    let stem = name.strip_suffix(".gz").or_else(|| name.strip_suffix(".zst")).unwrap_or(name);
     let stem = stem.strip_suffix(".bin").unwrap_or(stem);
     let Some((_, hash)) = stem.rsplit_once(['.', '-']) else { return false };
     stem.len() < name.len() && (16..=64).contains(&hash.len()) && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -51,32 +155,45 @@ impl RangeCache {
             limit,
             next: Cell::new(0),
             values: PromiseCache::budgeted(budget, "mergedRanges"),
-            index: RefCell::new(VecDeque::new()),
+            index: RefCell::new(LruIndex::default()),
         }
     }
 
     pub(super) fn find(&self, url: &str, start: u64, end: u64) -> Option<Bytes> {
         let mut index = self.index.borrow_mut();
-        let pos = index.iter().rposition(|item| {
-            item.upgrade().is_some_and(|w| w.start <= start && w.end >= end && w.url == url)
-        })?;
-        let weak = index.remove(pos)?;
-        let window = weak.upgrade()?;
-        // Touch the shared budget as well as the local LRU.
-        if !self.values.has(&window.id) {
-            return None;
+        let candidates: Vec<usize> = index.by_url.get(url)?.iter().rev().copied().collect();
+        for idx in candidates {
+            let weak = index.nodes[idx].as_ref()?.weak.clone();
+            let Some(window) = weak.upgrade() else {
+                index.remove(idx);
+                continue;
+            };
+            if window.start <= start && window.end >= end {
+                if !self.values.has(&window.id) {
+                    index.remove(idx);
+                    return None;
+                }
+                index.touch(idx);
+                return Some(window.data.slice((start - window.start) as usize, (end - window.start) as usize));
+            }
         }
-        index.push_back(weak);
-        Some(window.data.slice((start - window.start) as usize, (end - window.start) as usize))
+        None
     }
 
-    // Trim already-covered items at both ends of a merged group without
-    // ever splitting the outstanding network read into additional requests.
     pub(super) fn partition<T>(&self, url: &str, group: RangeGroup<T>, out: &mut Vec<(RangeGroup<T>, Option<Bytes>)>) {
         let hit = self.find(url, group.start, group.end);
-        if hit.is_some() || group.items.len() < 2 || !self.index.borrow().iter().any(|weak| {
-            weak.upgrade().is_some_and(|w| w.start < group.end && w.end > group.start && w.url == url)
-        }) {
+        let has_overlap = hit.is_none() && group.items.len() >= 2 && {
+            let index = self.index.borrow();
+            index.by_url.get(url).is_some_and(|list| {
+                list.iter().any(|&idx| {
+                    index.nodes[idx]
+                        .as_ref()
+                        .and_then(|n| n.weak.upgrade())
+                        .is_some_and(|w| w.start < group.end && w.end > group.start)
+                })
+            })
+        };
+        if hit.is_some() || !has_overlap {
             out.push((group, hit));
             return;
         }
@@ -98,22 +215,24 @@ impl RangeCache {
     }
 
     pub(super) fn invalidate(&self, url: &str) {
-        self.index.borrow_mut().retain(|item| {
-            let Some(window) = item.upgrade() else { return false };
-            if window.url == url {
-                self.values.delete(&window.id);
-                return false;
+        let mut index = self.index.borrow_mut();
+        let Some(idxs) = index.by_url.remove(url) else { return };
+        for idx in idxs {
+            index.unlink(idx);
+            if let Some(node) = index.nodes[idx].take() {
+                if let Some(w) = node.weak.upgrade() {
+                    self.values.delete(&w.id);
+                }
             }
-            true
-        });
+            index.free.push(idx);
+            index.len = index.len.saturating_sub(1);
+        }
     }
 
     pub(super) fn store(&self, url: &str, start: u64, end: u64, data: Bytes) {
         if self.limit == 0 || data.len() as u64 != end - start || data.len() > self.limit || !immutable(url) {
             return;
         }
-        // Some transports return a view of a much larger file. Do not
-        // retain that backing allocation for a small gap.
         let data = if data.backing_len() > 2 * data.len() { Bytes::new(data.to_vec()) } else { data };
         let id = self.next.get();
         let window = Rc::new(Window { id, url: url.to_owned(), start, end, data });
@@ -122,29 +241,43 @@ impl RangeCache {
             return;
         }
         let mut index = self.index.borrow_mut();
-        let mut covered = false;
-        index.retain(|item| {
-            let Some(old) = item.upgrade() else { return false };
-            if old.url == url {
+        // Prune dead nodes & check coverage for the same URL.
+        let mut remove_list = Vec::new();
+        if let Some(same_url) = index.by_url.get(url) {
+            for &idx in same_url {
+                let Some(old) = index.nodes[idx].as_ref().and_then(|n| n.weak.upgrade()) else {
+                    remove_list.push(idx);
+                    continue;
+                };
                 if old.start <= start && old.end >= end {
-                    covered = true;
-                } else if old.start >= start && old.end <= end {
+                    return;
+                }
+                if old.start >= start && old.end <= end {
                     self.values.delete(&old.id);
-                    return false;
+                    remove_list.push(idx);
                 }
             }
-            cost += ENTRY_OVERHEAD_BYTES + old.cache_cost();
-            true
-        });
-        if covered {
-            return;
         }
-        while cost > self.limit || index.len() >= MAX_WINDOWS {
-            let Some(old) = index.pop_front().and_then(|item| item.upgrade()) else { break };
+        for idx in remove_list {
+            index.remove(idx);
+        }
+        // Compute current total cost from active nodes.
+        let mut cur = index.head;
+        while cur != NONE {
+            let next = index.nodes[cur].as_ref().map(|n| n.next).unwrap_or(NONE);
+            if let Some(old) = index.nodes[cur].as_ref().and_then(|n| n.weak.upgrade()) {
+                cost += ENTRY_OVERHEAD_BYTES + old.cache_cost();
+            } else {
+                index.remove(cur);
+            }
+            cur = next;
+        }
+        while cost > self.limit || index.len >= MAX_WINDOWS {
+            let Some(old) = index.pop_head().and_then(|w| w.upgrade()) else { break };
             cost -= ENTRY_OVERHEAD_BYTES + old.cache_cost();
             self.values.delete(&old.id);
         }
-        index.push_back(Rc::downgrade(&window));
+        index.push(url.to_owned(), Rc::downgrade(&window));
         self.values.set(id, Promise::resolved(window));
         self.next.set(id.wrapping_add(1));
     }

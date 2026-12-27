@@ -22,9 +22,15 @@ use std::hash::Hash;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::Wake;
+#[cfg(target_arch = "wasm32")]
+use std::task::{RawWaker, RawWakerVTable};
 
 use crate::budget::{CacheBudget, CacheCost, Tracked, ENTRY_OVERHEAD_BYTES};
 use crate::error::{Error, Result};
@@ -621,32 +627,226 @@ where
 /// waker, so a wide fan-out whose host completes one request at a time
 /// re-polls only the child that request unblocked (O(woken) per wake, not
 /// O(children)).
-struct JoinShared {
-    woken: Mutex<Vec<usize>>,
-    queued: Vec<AtomicBool>,
-    parent: Mutex<Option<Waker>>,
-}
+#[cfg(not(target_arch = "wasm32"))]
+mod sync_waker {
+    use super::*;
 
-struct ChildWaker {
-    index: usize,
-    shared: Arc<JoinShared>,
-}
-
-impl Wake for ChildWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
+    pub(super) struct JoinShared {
+        pub(super) woken: Mutex<Vec<usize>>,
+        pub(super) queued: Vec<AtomicBool>,
+        pub(super) parent: Mutex<Option<Waker>>,
     }
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.shared.queued[self.index].swap(true, Ordering::AcqRel) {
-            if let Ok(mut woken) = self.shared.woken.lock() {
-                woken.push(self.index);
+    pub(super) type SharedJoin = Arc<JoinShared>;
+    pub(super) type ReadyQueue = Arc<Mutex<VecDeque<usize>>>;
+
+    pub(super) fn new_join_shared(count: usize) -> SharedJoin {
+        Arc::new(JoinShared {
+            woken: Mutex::new(Vec::new()),
+            queued: (0..count).map(|_| AtomicBool::new(false)).collect(),
+            parent: Mutex::new(None),
+        })
+    }
+
+    pub(super) fn clear_queued(shared: &SharedJoin, index: usize) {
+        shared.queued[index].store(false, Ordering::Release);
+    }
+
+    pub(super) fn set_parent(shared: &SharedJoin, waker: &Waker) {
+        if let Ok(mut parent) = shared.parent.lock() {
+            if !parent.as_ref().map(|existing| existing.will_wake(waker)).unwrap_or(false) {
+                *parent = Some(waker.clone());
             }
         }
-        let parent = self.shared.parent.lock().ok().and_then(|parent| parent.clone());
-        if let Some(parent) = parent {
-            parent.wake();
+    }
+
+    pub(super) fn take_woken(shared: &SharedJoin) -> Vec<usize> {
+        shared.woken.lock().map(|mut woken| std::mem::take(&mut *woken)).unwrap_or_default()
+    }
+
+    struct ChildWaker {
+        index: usize,
+        shared: SharedJoin,
+    }
+
+    impl Wake for ChildWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
         }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if !self.shared.queued[self.index].swap(true, Ordering::AcqRel) {
+                if let Ok(mut woken) = self.shared.woken.lock() {
+                    woken.push(self.index);
+                }
+            }
+            let parent = self.shared.parent.lock().ok().and_then(|parent| parent.clone());
+            if let Some(parent) = parent {
+                parent.wake();
+            }
+        }
+    }
+
+    pub(super) fn child_waker(index: usize, shared: SharedJoin) -> Waker {
+        Waker::from(Arc::new(ChildWaker { index, shared }))
+    }
+
+    struct TaskWaker {
+        id: usize,
+        ready: ReadyQueue,
+    }
+
+    impl Wake for TaskWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Ok(mut ready) = self.ready.lock() {
+                ready.push_back(self.id);
+            }
+        }
+    }
+
+    pub(super) fn task_waker(id: usize, ready: ReadyQueue) -> Waker {
+        Waker::from(Arc::new(TaskWaker { id, ready }))
+    }
+
+    pub(super) fn push_ready(ready: &ReadyQueue, id: usize) {
+        if let Ok(mut queue) = ready.lock() {
+            queue.push_back(id);
+        }
+    }
+
+    pub(super) fn pop_ready(ready: &ReadyQueue) -> Option<usize> {
+        ready.lock().ok().and_then(|mut queue| queue.pop_front())
+    }
+
+    pub(super) fn clear_ready(ready: &ReadyQueue) {
+        if let Ok(mut queue) = ready.lock() {
+            queue.clear();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod sync_waker {
+    use super::*;
+
+    pub(super) struct JoinShared {
+        pub(super) woken: RefCell<Vec<usize>>,
+        pub(super) queued: Vec<Cell<bool>>,
+        pub(super) parent: RefCell<Option<Waker>>,
+    }
+
+    pub(super) type SharedJoin = Rc<JoinShared>;
+    pub(super) type ReadyQueue = Rc<RefCell<VecDeque<usize>>>;
+
+    pub(super) fn new_join_shared(count: usize) -> SharedJoin {
+        Rc::new(JoinShared {
+            woken: RefCell::new(Vec::new()),
+            queued: (0..count).map(|_| Cell::new(false)).collect(),
+            parent: RefCell::new(None),
+        })
+    }
+
+    pub(super) fn clear_queued(shared: &SharedJoin, index: usize) {
+        shared.queued[index].set(false);
+    }
+
+    pub(super) fn set_parent(shared: &SharedJoin, waker: &Waker) {
+        let mut parent = shared.parent.borrow_mut();
+        if !parent.as_ref().map(|existing| existing.will_wake(waker)).unwrap_or(false) {
+            *parent = Some(waker.clone());
+        }
+    }
+
+    pub(super) fn take_woken(shared: &SharedJoin) -> Vec<usize> {
+        std::mem::take(&mut *shared.woken.borrow_mut())
+    }
+
+    struct ChildWaker {
+        index: usize,
+        shared: SharedJoin,
+    }
+
+    impl ChildWaker {
+        fn wake_inner(&self) {
+            if !self.shared.queued[self.index].replace(true) {
+                self.shared.woken.borrow_mut().push(self.index);
+            }
+            let parent = self.shared.parent.borrow().clone();
+            if let Some(parent) = parent {
+                parent.wake();
+            }
+        }
+    }
+
+    const CHILD_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| unsafe {
+            let rc = Rc::from_raw(ptr as *const ChildWaker);
+            let cloned = rc.clone();
+            let _ = Rc::into_raw(rc);
+            RawWaker::new(Rc::into_raw(cloned) as *const (), &CHILD_VTABLE)
+        },
+        |ptr| unsafe {
+            let rc = Rc::from_raw(ptr as *const ChildWaker);
+            rc.wake_inner();
+        },
+        |ptr| unsafe {
+            let rc = &*(ptr as *const ChildWaker);
+            rc.wake_inner();
+        },
+        |ptr| unsafe {
+            drop(Rc::from_raw(ptr as *const ChildWaker));
+        },
+    );
+
+    pub(super) fn child_waker(index: usize, shared: SharedJoin) -> Waker {
+        let rc = Rc::new(ChildWaker { index, shared });
+        unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(rc) as *const (), &CHILD_VTABLE)) }
+    }
+
+    struct TaskWaker {
+        id: usize,
+        ready: ReadyQueue,
+    }
+
+    const TASK_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| unsafe {
+            let rc = Rc::from_raw(ptr as *const TaskWaker);
+            let cloned = rc.clone();
+            let _ = Rc::into_raw(rc);
+            RawWaker::new(Rc::into_raw(cloned) as *const (), &TASK_VTABLE)
+        },
+        |ptr| unsafe {
+            let rc = Rc::from_raw(ptr as *const TaskWaker);
+            rc.ready.borrow_mut().push_back(rc.id);
+        },
+        |ptr| unsafe {
+            let rc = &*(ptr as *const TaskWaker);
+            rc.ready.borrow_mut().push_back(rc.id);
+        },
+        |ptr| unsafe {
+            drop(Rc::from_raw(ptr as *const TaskWaker));
+        },
+    );
+
+    pub(super) fn task_waker(id: usize, ready: ReadyQueue) -> Waker {
+        let rc = Rc::new(TaskWaker { id, ready });
+        unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(rc) as *const (), &TASK_VTABLE)) }
+    }
+
+    pub(super) fn push_ready(ready: &ReadyQueue, id: usize) {
+        ready.borrow_mut().push_back(id);
+    }
+
+    pub(super) fn pop_ready(ready: &ReadyQueue) -> Option<usize> {
+        ready.borrow_mut().pop_front()
+    }
+
+    pub(super) fn clear_ready(ready: &ReadyQueue) {
+        ready.borrow_mut().clear();
     }
 }
 
@@ -654,7 +854,7 @@ struct JoinAll<'a, T> {
     futures: Vec<Option<LocalFuture<'a, T>>>,
     values: Vec<Option<T>>,
     wakers: Vec<Waker>,
-    shared: Arc<JoinShared>,
+    shared: sync_waker::SharedJoin,
     remaining: usize,
     started: bool,
 }
@@ -662,12 +862,8 @@ struct JoinAll<'a, T> {
 impl<'a, T> JoinAll<'a, T> {
     fn new(futures: Vec<LocalFuture<'a, T>>) -> Self {
         let count = futures.len();
-        let shared = Arc::new(JoinShared {
-            woken: Mutex::new(Vec::new()),
-            queued: (0..count).map(|_| AtomicBool::new(false)).collect(),
-            parent: Mutex::new(None),
-        });
-        let wakers = (0..count).map(|index| Waker::from(Arc::new(ChildWaker { index, shared: shared.clone() }))).collect();
+        let shared = sync_waker::new_join_shared(count);
+        let wakers = (0..count).map(|index| sync_waker::child_waker(index, shared.clone())).collect();
         JoinAll {
             futures: futures.into_iter().map(Some).collect(),
             values: (0..count).map(|_| None).collect(),
@@ -680,7 +876,7 @@ impl<'a, T> JoinAll<'a, T> {
 
     fn poll_child(&mut self, index: usize) {
         let Some(future) = self.futures[index].as_mut() else { return };
-        self.shared.queued[index].store(false, Ordering::Release);
+        sync_waker::clear_queued(&self.shared, index);
         let mut cx = Context::from_waker(&self.wakers[index]);
         if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
             self.values[index] = Some(value);
@@ -699,19 +895,14 @@ impl<T> Future for JoinAll<'_, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<T>> {
         let this = self.get_mut();
-        if let Ok(mut parent) = this.shared.parent.lock() {
-            if !parent.as_ref().map(|waker| waker.will_wake(cx.waker())).unwrap_or(false) {
-                *parent = Some(cx.waker().clone());
-            }
-        }
+        sync_waker::set_parent(&this.shared, cx.waker());
         if !this.started {
             this.started = true;
             for index in 0..this.futures.len() {
                 this.poll_child(index);
             }
         } else {
-            let woken = this.shared.woken.lock().map(|mut woken| std::mem::take(&mut *woken)).unwrap_or_default();
-            for index in woken {
+            for index in sync_waker::take_woken(&this.shared) {
                 this.poll_child(index);
             }
         }
@@ -752,24 +943,6 @@ pub async fn join2<'a, A: 'a, B: 'a>(
     }
 }
 
-/// Wakes exactly one task by queueing its slot id.
-struct TaskWaker {
-    id: usize,
-    ready: Arc<Mutex<VecDeque<usize>>>,
-}
-
-impl Wake for TaskWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Ok(mut ready) = self.ready.lock() {
-            ready.push_back(self.id);
-        }
-    }
-}
-
 type Task = LocalFuture<'static, ()>;
 
 /// Local task set. `spawn` queues fire-and-forget work (the JS runtime's
@@ -788,7 +961,7 @@ struct RuntimeInner {
     slots: RefCell<Vec<Option<(Task, Waker)>>>,
     free: RefCell<Vec<usize>>,
     incoming: RefCell<Vec<Task>>,
-    ready: Arc<Mutex<VecDeque<usize>>>,
+    ready: sync_waker::ReadyQueue,
     live: Cell<usize>,
     running: Cell<bool>,
     driven: Cell<bool>,
@@ -838,9 +1011,7 @@ impl Runtime {
                 break;
             }
         }
-        if let Ok(mut ready) = self.inner.ready.lock() {
-            ready.clear();
-        }
+        sync_waker::clear_ready(&self.inner.ready);
     }
 
     pub fn pending_tasks(&self) -> usize {
@@ -858,17 +1029,15 @@ impl Runtime {
                     slots.len() - 1
                 }
             };
-            let waker = Waker::from(Arc::new(TaskWaker { id, ready: self.inner.ready.clone() }));
+            let waker = sync_waker::task_waker(id, self.inner.ready.clone());
             self.inner.slots.borrow_mut()[id] = Some((task, waker));
             self.inner.live.set(self.inner.live.get() + 1);
-            if let Ok(mut ready) = self.inner.ready.lock() {
-                ready.push_back(id);
-            }
+            sync_waker::push_ready(&self.inner.ready, id);
         }
     }
 
     fn next_ready(&self) -> Option<usize> {
-        self.inner.ready.lock().ok().and_then(|mut ready| ready.pop_front())
+        sync_waker::pop_ready(&self.inner.ready)
     }
 
     /// Poll woken tasks until none are ready. Returns the number of tasks

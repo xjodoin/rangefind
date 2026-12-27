@@ -32,6 +32,8 @@ pub const FILTER_BITMAP_MAGIC: &[u8; 4] = b"RFBM";
 pub const SEGMENT_TERMS_MAGIC: &[u8; 8] = b"RFSGTER1";
 /// `src/text_routing_codec.js`
 pub const TEXT_ROUTING_SEGMENT_MAGIC: &[u8; 4] = b"RFTR";
+/// Rangefind 2.0 SymSpell / delete-neighborhood typo index (`rftypo-v2`).
+pub const TYPO_INDEX_MAGIC: &[u8; 4] = b"RFTY";
 
 /// `assertMagic` from `src/codec.js`: compares `bytes[i] !== magic[i]`, so a
 /// short buffer fails too.

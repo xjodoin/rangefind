@@ -1,7 +1,6 @@
-//! Doc-value chunks (`RFVB`), the legacy/v2 code table (`RFCB`,
-//! `codes.bin.gz`) and facet dictionaries (`RFFD`) — the decode half of the
-//! doc-value parts of `src/codec.js` (`parseDocValueChunk`, `parseCodes`,
-//! `parseFacetDictionary`) plus `facetCodeMatches` from `src/runtime.js`.
+//! Doc-value chunks (`RFVB`) stored in typed columnar layout (zero per-doc
+//! `Vec<DocValue>` / `Vec<u64>` heap bloat!), the legacy/v2 code table
+//! (`RFCB`, `codes.bin.gz`), and facet dictionaries (`RFFD`).
 
 use std::collections::HashSet;
 
@@ -50,7 +49,7 @@ pub enum FacetValue {
     Words(Vec<u64>),
 }
 
-/// One document's value (`chunk.values[i]` / `codes[field][doc]`).
+/// One document's value (`chunk.value_at(doc)` / `codes.value(field, doc)`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DocValue {
     /// `null`
@@ -72,11 +71,10 @@ impl DocValue {
         }
     }
 
-    /// `facetCodeMatches(value, selected)` from `src/runtime.js`. A bare
-    /// number (legacy code tables) is a single code: `selected.has(value)`.
+    /// `facetCodeMatches(value, selected)`.
     pub fn facet_matches(&self, selected: &HashSet<u32>) -> bool {
         if selected.is_empty() {
-            return true;
+            return false;
         }
         match self {
             DocValue::Facet(facet) => facet.facet_matches(selected),
@@ -104,21 +102,194 @@ impl DocValue {
 impl FacetValue {
     pub fn facet_matches(&self, selected: &HashSet<u32>) -> bool {
         if selected.is_empty() {
-            return true;
+            return false;
         }
         match self {
             FacetValue::Codes(codes) => codes.iter().any(|&code| code <= u32::MAX as u64 && selected.contains(&(code as u32))),
             FacetValue::Words(words) => selected.iter().any(|&value| {
                 let word = (value / 32) as usize;
                 let bit = value % 32;
-                // `(words[word] || 0) & (2 ** bit)` — ToInt32 keeps the low 32 bits.
                 (words.get(word).copied().unwrap_or(0) as u32) & (1u32 << bit) != 0
             }),
         }
     }
 }
 
-/// A parsed doc-value chunk (`parseDocValueChunk`).
+/// Typed columnar storage for a doc-value chunk (zero per-doc heap allocs!).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DocValueColumn {
+    Missing,
+    /// `f64::NAN` represents missing values.
+    F64(Vec<f64>),
+    /// Integer column with packed presence bitmap (`present[i >> 6] & (1 << (i & 63))`).
+    I64 { values: Vec<i64>, present: Vec<u64> },
+    /// Boolean column with packed presence and value bitmaps.
+    Bool { values: Vec<u64>, present: Vec<u64> },
+    /// CSR-style sparse facet codes (`offsets.len() == count + 1`).
+    SparseFacet { offsets: Vec<u32>, codes: Vec<u32> },
+    /// Contiguous dense facet words (`words.len() == count * stride`).
+    DenseFacet { words: Vec<u64>, stride: usize },
+}
+
+impl DocValueColumn {
+    #[inline]
+    pub fn len_hint(&self) -> usize {
+        match self {
+            DocValueColumn::Missing => 0,
+            DocValueColumn::F64(v) => v.len(),
+            DocValueColumn::I64 { values, .. } => values.len(),
+            DocValueColumn::Bool { present, .. } => present.len() * 64,
+            DocValueColumn::SparseFacet { offsets, .. } => offsets.len().saturating_sub(1),
+            DocValueColumn::DenseFacet { words, stride } => if *stride == 0 { 0 } else { words.len() / *stride },
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            DocValueColumn::Missing => 0,
+            DocValueColumn::F64(v) => v.capacity() * 8,
+            DocValueColumn::I64 { values, present } => values.capacity() * 8 + present.capacity() * 8,
+            DocValueColumn::Bool { values, present } => values.capacity() * 8 + present.capacity() * 8,
+            DocValueColumn::SparseFacet { offsets, codes } => offsets.capacity() * 4 + codes.capacity() * 4,
+            DocValueColumn::DenseFacet { words, .. } => words.capacity() * 8,
+        }
+    }
+
+    #[inline]
+    pub fn f64_at(&self, i: usize) -> Option<f64> {
+        match self {
+            DocValueColumn::F64(v) => v.get(i).copied().filter(|n| !n.is_nan()),
+            DocValueColumn::I64 { values, present } => {
+                let w = *present.get(i >> 6)?;
+                if (w >> (i & 63)) & 1 != 0 {
+                    Some(values[i] as f64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn bool_at(&self, i: usize) -> Option<bool> {
+        match self {
+            DocValueColumn::Bool { values, present } => {
+                let p = *present.get(i >> 6)?;
+                if (p >> (i & 63)) & 1 == 0 {
+                    return None;
+                }
+                Some((values[i >> 6] >> (i & 63)) & 1 != 0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Zero-alloc facet code iteration for both sparse and dense facet columns!
+    #[inline]
+    pub fn for_each_facet_code(&self, i: usize, mut f: impl FnMut(u32)) {
+        match self {
+            DocValueColumn::SparseFacet { offsets, codes } => {
+                if let (Some(&start), Some(&end)) = (offsets.get(i), offsets.get(i + 1)) {
+                    for &code in &codes[start as usize..end as usize] {
+                        f(code);
+                    }
+                }
+            }
+            DocValueColumn::DenseFacet { words, stride } => {
+                let base = i.saturating_mul(*stride);
+                if base + *stride <= words.len() {
+                    for (widx, &raw) in words[base..base + *stride].iter().enumerate() {
+                        // Legacy dense words pack 32 bits per word (`word = code / 32`).
+                        let mut bits = raw as u32;
+                        let word_base = (widx as u32) * 32;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            f(word_base + tz);
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Zero-alloc facet match check against precomputed 32-bit or 64-bit word masks.
+    #[inline]
+    pub fn facet_matches_mask(&self, i: usize, selected: &HashSet<u32>) -> bool {
+        if selected.is_empty() {
+            return false;
+        }
+        match self {
+            DocValueColumn::SparseFacet { offsets, codes } => {
+                if let (Some(&start), Some(&end)) = (offsets.get(i), offsets.get(i + 1)) {
+                    return codes[start as usize..end as usize].iter().any(|c| selected.contains(c));
+                }
+                false
+            }
+            DocValueColumn::DenseFacet { words, stride } => {
+                let base = i.saturating_mul(*stride);
+                if base + *stride > words.len() {
+                    return false;
+                }
+                let row = &words[base..base + *stride];
+                selected.iter().any(|&code| {
+                    let w = (code / 32) as usize;
+                    let b = code % 32;
+                    row.get(w).is_some_and(|word| (*word as u32) & (1u32 << b) != 0)
+                })
+            }
+            DocValueColumn::F64(v) => v.get(i).copied().filter(|n| !n.is_nan()).is_some_and(|n| {
+                n >= 0.0 && n <= u32::MAX as f64 && n == n.trunc() && selected.contains(&(n as u32))
+            }),
+            DocValueColumn::I64 { values, present } => {
+                present.get(i >> 6).is_some_and(|w| (w >> (i & 63)) & 1 != 0)
+                    && u32::try_from(values[i]).is_ok_and(|c| selected.contains(&c))
+            }
+            _ => false,
+        }
+    }
+
+    /// Materialize one `DocValue` on demand (for JSON/API output).
+    pub fn value_at(&self, i: usize) -> DocValue {
+        match self {
+            DocValueColumn::Missing => DocValue::Missing,
+            DocValueColumn::F64(v) => match v.get(i).copied() {
+                Some(n) if !n.is_nan() => DocValue::Number(n),
+                _ => DocValue::Missing,
+            },
+            DocValueColumn::I64 { values, present } => {
+                match present.get(i >> 6) {
+                    Some(w) if (w >> (i & 63)) & 1 != 0 => DocValue::Number(values[i] as f64),
+                    _ => DocValue::Missing,
+                }
+            }
+            DocValueColumn::Bool { values, present } => {
+                match present.get(i >> 6) {
+                    Some(w) if (w >> (i & 63)) & 1 != 0 => DocValue::Bool((values[i >> 6] >> (i & 63)) & 1 != 0),
+                    _ => DocValue::Missing,
+                }
+            }
+            DocValueColumn::SparseFacet { offsets, codes } => {
+                match (offsets.get(i), offsets.get(i + 1)) {
+                    (Some(&s), Some(&e)) => DocValue::Facet(FacetValue::Codes(codes[s as usize..e as usize].iter().map(|&c| c as u64).collect())),
+                    _ => DocValue::Missing,
+                }
+            }
+            DocValueColumn::DenseFacet { words, stride } => {
+                let base = i.saturating_mul(*stride);
+                if base + *stride <= words.len() {
+                    DocValue::Facet(FacetValue::Words(words[base..base + *stride].to_vec()))
+                } else {
+                    DocValue::Missing
+                }
+            }
+        }
+    }
+}
+
+/// A parsed doc-value chunk backed by typed columnar vectors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocValueChunk {
     pub name: String,
@@ -130,14 +301,47 @@ pub struct DocValueChunk {
     pub start: usize,
     pub count: usize,
     pub min: f64,
-    pub values: Vec<DocValue>,
+    pub column: DocValueColumn,
 }
 
 impl DocValueChunk {
-    /// `chunk.values[doc - chunk.start]` (Missing outside the chunk).
-    pub fn value(&self, doc: usize) -> &DocValue {
-        static MISSING: DocValue = DocValue::Missing;
-        doc.checked_sub(self.start).and_then(|i| self.values.get(i)).unwrap_or(&MISSING)
+    #[inline]
+    pub fn value_at(&self, doc: usize) -> DocValue {
+        match doc.checked_sub(self.start) {
+            Some(i) if i < self.count => self.column.value_at(i),
+            _ => DocValue::Missing,
+        }
+    }
+
+    #[inline]
+    pub fn f64_at(&self, doc: usize) -> Option<f64> {
+        let i = doc.checked_sub(self.start)?;
+        if i >= self.count { return None; }
+        self.column.f64_at(i)
+    }
+
+    #[inline]
+    pub fn bool_at(&self, doc: usize) -> Option<bool> {
+        let i = doc.checked_sub(self.start)?;
+        if i >= self.count { return None; }
+        self.column.bool_at(i)
+    }
+
+    #[inline]
+    pub fn for_each_facet_code(&self, doc: usize, f: impl FnMut(u32)) {
+        if let Some(i) = doc.checked_sub(self.start) {
+            if i < self.count {
+                self.column.for_each_facet_code(i, f);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn facet_matches(&self, doc: usize, selected: &HashSet<u32>) -> bool {
+        match doc.checked_sub(self.start) {
+            Some(i) if i < self.count => self.column.facet_matches_mask(i, selected),
+            _ => false,
+        }
     }
 }
 
@@ -157,38 +361,36 @@ fn next_byte(reader: &mut Reader) -> Option<u8> {
     value
 }
 
-/// Integer column value: `encoded ? min + encoded - 1 : null`.
-fn integer_value(min: f64, encoded: Option<u64>) -> DocValue {
-    match encoded {
-        Some(encoded) if encoded != 0 => DocValue::Number(min + encoded as f64 - 1.0),
-        _ => DocValue::Missing,
-    }
-}
-
-fn float_value(value: f64) -> DocValue {
-    if value.is_nan() {
-        DocValue::Missing
+fn parse_integer_column(bytes: &[u8], pos: usize, count: usize, w: usize, min: f64) -> DocValueColumn {
+    let is_exact_i64 = min == min.trunc() && min >= (i64::MIN / 2) as f64 && min <= (i64::MAX / 2) as f64 && w <= 7;
+    if is_exact_i64 {
+        let min_i = min as i64;
+        let word_count = count.div_ceil(64);
+        let mut values = vec![0i64; count];
+        let mut present = vec![0u64; word_count];
+        for doc in 0..count {
+            if let Some(encoded) = fixed_int(bytes, pos + doc * w, w) {
+                if encoded != 0 {
+                    values[doc] = min_i.wrapping_add(encoded as i64 - 1);
+                    present[doc >> 6] |= 1u64 << (doc & 63);
+                }
+            }
+        }
+        DocValueColumn::I64 { values, present }
     } else {
-        DocValue::Number(value)
+        let mut values = Vec::with_capacity(count);
+        for doc in 0..count {
+            let v = match fixed_int(bytes, pos + doc * w, w) {
+                Some(encoded) if encoded != 0 => min + encoded as f64 - 1.0,
+                _ => f64::NAN,
+            };
+            values.push(v);
+        }
+        DocValueColumn::F64(values)
     }
 }
 
-fn bool_value(byte: Option<u8>) -> DocValue {
-    match byte {
-        Some(0) => DocValue::Missing,
-        Some(2) => DocValue::Bool(true),
-        _ => DocValue::Bool(false),
-    }
-}
-
-fn dense_words(bytes: &[u8], pos: usize, doc: usize, words: usize, width: usize) -> Vec<u64> {
-    (0..words)
-        // A word past the end is NaN in JS; it can never test as set.
-        .map(|word| fixed_int(bytes, pos + (doc * words + word) * width, width).unwrap_or(0))
-        .collect()
-}
-
-/// `parseDocValueChunk(buffer)`.
+/// `parseDocValueChunk(buffer)` — decodes directly into typed columnar vectors.
 pub fn parse_doc_value_chunk(bytes: &[u8]) -> Result<DocValueChunk> {
     check_magic(bytes, DOC_VALUE_MAGIC, "Unsupported Rangefind doc-value chunk")?;
     let mut r = Reader::at(bytes, DOC_VALUE_MAGIC.len());
@@ -207,13 +409,14 @@ pub fn parse_doc_value_chunk(bytes: &[u8]) -> Result<DocValueChunk> {
     let min = read_f64(&mut r)?;
     let pos = r.pos;
     let w = width as usize;
-    let mut values = Vec::with_capacity(count.min(1 << 24));
-    if kind == "facet" && encoding == DOC_VALUE_ENCODING_SPARSE_FACET {
-        let offsets: Vec<Option<u64>> = (0..=count).map(|doc| fixed_int(bytes, pos + doc * w, w)).collect();
-        let data_start = pos + offsets.len() * w;
+    let capped = count.min(1 << 24);
+    let column = if kind == "facet" && encoding == DOC_VALUE_ENCODING_SPARSE_FACET {
+        let mut offsets = Vec::with_capacity(capped + 1);
+        let mut codes = Vec::new();
+        let data_start = pos + (count + 1) * w;
+        offsets.push(0u32);
         for doc in 0..count {
-            let mut codes = Vec::new();
-            if let (Some(begin), Some(end)) = (offsets[doc], offsets[doc + 1]) {
+            if let (Some(begin), Some(end)) = (fixed_int(bytes, pos + doc * w, w), fixed_int(bytes, pos + (doc + 1) * w, w)) {
                 let end = data_start as u64 + end;
                 let mut cursor = Reader::at(bytes, (data_start as u64 + begin) as usize);
                 let code_count = cursor.varint();
@@ -221,30 +424,51 @@ pub fn parse_doc_value_chunk(bytes: &[u8]) -> Result<DocValueChunk> {
                 let mut i = 0;
                 while i < code_count && cursor.pos as u64 <= end {
                     previous = previous.wrapping_add(cursor.varint());
-                    codes.push(previous);
+                    if previous <= u32::MAX as u64 {
+                        codes.push(previous as u32);
+                    }
                     i += 1;
                 }
             }
-            values.push(DocValue::Facet(FacetValue::Codes(codes)));
+            offsets.push(codes.len() as u32);
         }
+        DocValueColumn::SparseFacet { offsets, codes }
     } else if kind == "facet" {
+        let stride = words as usize;
+        let mut flat = Vec::with_capacity(capped.saturating_mul(stride));
         for doc in 0..count {
-            values.push(DocValue::Facet(FacetValue::Words(dense_words(bytes, pos, doc, words as usize, w))));
+            for word in 0..stride {
+                flat.push(fixed_int(bytes, pos + (doc * stride + word) * w, w).unwrap_or(0));
+            }
         }
+        DocValueColumn::DenseFacet { words: flat, stride }
     } else if kind == "boolean" {
+        let word_count = count.div_ceil(64);
+        let mut values = vec![0u64; word_count];
+        let mut present = vec![0u64; word_count];
         for doc in 0..count {
-            values.push(bool_value(byte_at(bytes, pos + doc)));
+            match byte_at(bytes, pos + doc) {
+                Some(0) => {}
+                Some(2) => {
+                    present[doc >> 6] |= 1u64 << (doc & 63);
+                    values[doc >> 6] |= 1u64 << (doc & 63);
+                }
+                _ => {
+                    present[doc >> 6] |= 1u64 << (doc & 63);
+                }
+            }
         }
+        DocValueColumn::Bool { values, present }
     } else if type_ == "float" || type_ == "double" {
+        let mut values = Vec::with_capacity(capped);
         for doc in 0..count {
-            values.push(float_value(f64_at(bytes, pos + doc * 8)?));
+            values.push(f64_at(bytes, pos + doc * 8)?);
         }
+        DocValueColumn::F64(values)
     } else {
-        for doc in 0..count {
-            values.push(integer_value(min, fixed_int(bytes, pos + doc * w, w)));
-        }
-    }
-    Ok(DocValueChunk { name, kind, type_, width, words, encoding, start, count, min, values })
+        parse_integer_column(bytes, pos, count, w, min)
+    };
+    Ok(DocValueChunk { name, kind, type_, width, words, encoding, start, count, min, column })
 }
 
 // ---------------------------------------------------------------------------
@@ -268,29 +492,24 @@ pub struct CodesMeta {
     pub fields: Vec<CodeField>,
 }
 
-/// `parseCodes(buffer)`: per-field value columns. Legacy tables (version
-/// != 2) hold raw fixed-width integers, exposed as `DocValue::Number`, and
-/// have no `meta` (the JS `_meta` is only defined for v2).
+/// `parseCodes(buffer)`: per-field typed columnar tables.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Codes {
-    /// Columns in object-key order (a repeated name keeps its first position
-    /// and its last values).
-    pub columns: Vec<(String, Vec<DocValue>)>,
+    pub columns: Vec<(String, DocValueColumn)>,
     pub meta: Option<CodesMeta>,
 }
 
 impl Codes {
-    pub fn column(&self, field: &str) -> Option<&[DocValue]> {
-        self.columns.iter().find(|(name, _)| name == field).map(|(_, values)| values.as_slice())
+    pub fn column(&self, field: &str) -> Option<&DocValueColumn> {
+        self.columns.iter().find(|(name, _)| name == field).map(|(_, col)| col)
     }
 
-    /// `codes[field][doc]` (Missing when absent).
     pub fn value(&self, field: &str, doc: usize) -> DocValue {
-        self.column(field).and_then(|values| values.get(doc)).cloned().unwrap_or(DocValue::Missing)
+        self.column(field).map(|col| col.value_at(doc)).unwrap_or(DocValue::Missing)
     }
 }
 
-fn set_column(columns: &mut Vec<(String, Vec<DocValue>)>, name: String, values: Vec<DocValue>) {
+fn set_column(columns: &mut Vec<(String, DocValueColumn)>, name: String, values: DocValueColumn) {
     match columns.iter_mut().find(|(key, _)| *key == name) {
         Some(slot) => slot.1 = values,
         None => columns.push((name, values)),
@@ -309,14 +528,14 @@ fn parse_legacy_codes(bytes: &[u8]) -> Codes {
     }
     let mut columns = Vec::new();
     for (name, width) in fields {
-        let values = (0..total)
+        let values: Vec<f64> = (0..total)
             .map(|i| match fixed_int(bytes, r.pos + i * width, width) {
-                Some(raw) => DocValue::Number(raw as f64),
-                None => DocValue::Number(f64::NAN),
+                Some(raw) => raw as f64,
+                None => f64::NAN,
             })
             .collect();
         r.pos += total * width;
-        set_column(&mut columns, name, values);
+        set_column(&mut columns, name, DocValueColumn::F64(values));
     }
     Codes { columns, meta: None }
 }
@@ -346,29 +565,47 @@ pub fn parse_codes(bytes: &[u8]) -> Result<Codes> {
     for field in &fields {
         let w = field.width as usize;
         let pos = r.pos;
-        let mut values = Vec::with_capacity(n.min(1 << 24));
-        if field.kind == "facet" {
+        let col = if field.kind == "facet" {
+            let stride = field.words as usize;
+            let mut flat = Vec::with_capacity(n.saturating_mul(stride).min(1 << 24));
             for doc in 0..n {
-                values.push(DocValue::Facet(FacetValue::Words(dense_words(bytes, pos, doc, field.words as usize, w))));
+                for word in 0..stride {
+                    flat.push(fixed_int(bytes, pos + (doc * stride + word) * w, w).unwrap_or(0));
+                }
             }
-            r.pos += n * field.words as usize * w;
+            r.pos += n * stride * w;
+            DocValueColumn::DenseFacet { words: flat, stride }
         } else if field.kind == "boolean" {
+            let word_count = n.div_ceil(64);
+            let mut values = vec![0u64; word_count];
+            let mut present = vec![0u64; word_count];
             for doc in 0..n {
-                values.push(bool_value(byte_at(bytes, pos + doc)));
+                match byte_at(bytes, pos + doc) {
+                    Some(0) => {}
+                    Some(2) => {
+                        present[doc >> 6] |= 1u64 << (doc & 63);
+                        values[doc >> 6] |= 1u64 << (doc & 63);
+                    }
+                    _ => {
+                        present[doc >> 6] |= 1u64 << (doc & 63);
+                    }
+                }
             }
             r.pos += n;
+            DocValueColumn::Bool { values, present }
         } else if field.type_ == "float" || field.type_ == "double" {
+            let mut values = Vec::with_capacity(n.min(1 << 24));
             for doc in 0..n {
-                values.push(float_value(f64_at(bytes, pos + doc * 8)?));
+                values.push(f64_at(bytes, pos + doc * 8)?);
             }
             r.pos += n * 8;
+            DocValueColumn::F64(values)
         } else {
-            for doc in 0..n {
-                values.push(integer_value(field.min, fixed_int(bytes, pos + doc * w, w)));
-            }
+            let col = parse_integer_column(bytes, pos, n, w, field.min);
             r.pos += n * w;
-        }
-        set_column(&mut columns, field.name.clone(), values);
+            col
+        };
+        set_column(&mut columns, field.name.clone(), col);
     }
     Ok(Codes { columns, meta: Some(CodesMeta { version, total, fields }) })
 }
@@ -414,7 +651,7 @@ pub fn parse_facet_dictionary_entries(bytes: &[u8]) -> Result<Vec<FacetDictEntry
     Ok(values)
 }
 
-/// `parseFacetDictionary(buffer)`: the same `{ value, label, n }` objects.
+/// `parseFacetDictionary(buffer)`.
 pub fn parse_facet_dictionary(bytes: &[u8]) -> Result<Vec<Value>> {
     Ok(parse_facet_dictionary_entries(bytes)?.iter().map(FacetDictEntry::to_json).collect())
 }

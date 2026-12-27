@@ -89,7 +89,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() {
         return Some(from);
     }
-    haystack[from..].windows(needle.len()).position(|window| window == needle).map(|i| i + from)
+    memchr::memmem::find(&haystack[from..], needle).map(|i| i + from)
 }
 
 /// `/(?:^|\r?\n)content-range:\s*bytes\s+(\d+)-(\d+)\/(?:\d+|\*)/iu`
