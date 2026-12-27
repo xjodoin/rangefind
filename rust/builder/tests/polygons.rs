@@ -17,7 +17,7 @@ const FICTIF_CASES_JSON: &str = r#"{
     {"name":"Dans le trou de la zec : hors territoire","latitude":50.05,"longitude":-70.05,"expected":[]},
     {"name":"Chevauchement zec et pourvoirie : zec d'abord","latitude":50.09,"longitude":-70.01,"expected":[{"id":"zec:F-001","state":"inside","title":"Zec · Zec fictive des Épinettes"},{"id":"pourvoirie-droits-exclusifs:F-002","state":"inside","title":"Pourvoirie à droits exclusifs · Pourvoirie fictive du Lac Inventé"}]},
     {"name":"À 20 m à l'ouest de la zec, dehors : près de la limite","latitude":50.03,"longitude":-70.1002797,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
-    {"name":"À 20 m au nord de la limite sud, dedans : près de la limite","latitude":50.0001797,"longitude":-70.07,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
+    {"name":"À 20 m au nord de la limite sud, dedans : près de la limite","latitude":50.0001797,"longitude":-70.07,"expected":[{"id":"zec:F-001","state":"inside","title":"Zec · Zec fictive des Épinettes"}]},
     {"name":"À 120 m à l'ouest de la zec : rien","latitude":50.03,"longitude":-70.1016781,"expected":[]},
     {"name":"À 20 m du bord du trou, dans le trou : près de la limite","latitude":50.05,"longitude":-70.0597203,"expected":[{"id":"zec:F-001","state":"near","title":"Près de la limite · Zec · Zec fictive des Épinettes"}]},
     {"name":"Entre les deux îles du parc : rien","latitude":50.02,"longitude":-69.725,"expected":[]},

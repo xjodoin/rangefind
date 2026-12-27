@@ -1,19 +1,23 @@
-//! Pure-Rust STR (Sort-Tile-Recursive) R-tree builder for `geoPolygons`
-//! (`rfpolytree-v1`).
+//! Pure-Rust streaming STR (Sort-Tile-Recursive) R-tree builder for
+//! `geoPolygons` (`rfpolytree-v1`).
 //!
-//! Reuses `rangefind::geo::polygons` binary encoders (single source of truth)
-//! and `storage::Archive` (content-addressed SHA-256 `.bin.gz` packs).
-//!
-//! Supported input formats:
-//! - CarnetForet `carnet-territoires` v1 JSON
-//! - Standard GeoJSON `FeatureCollection` (`Polygon`, `MultiPolygon`,
-//!   `LineString`, `MultiLineString`)
+//! Improvements in Rangefind 2.0:
+//! - Streaming `.gz`-capable GeoJSON and `carnet-territoires` ingestion
+//!   (never loads the whole file into a `serde_json::Value` DOM).
+//! - O(N log N) in-place `str_pack` (fixes O(N²) `Vec::split_off` churn).
+//! - Drops duplicate closing ring vertex in `carnet-territoires`.
+//! - Exact `i128` rounded division in `rescale_i64`.
+//! - Rayon-parallel simplification (LOD) and leaf/branch encoding.
+//! - Thread-local Zstd pack compression with SHA-256 checksums.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+use flate2::read::MultiGzDecoder;
 use rangefind::codec::object_store::sha256_hex;
 use rangefind::geo::polygons::{
     bbox_union_i32, encode_polygon_branch, encode_polygon_leaf, encode_polygon_root,
@@ -23,11 +27,15 @@ use rangefind::geo::polygons::{
     GEO_POLY_MAX_LAYERS,
 };
 use rangefind::util::bytes::hex;
+use rayon::prelude::*;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::storage::{gzip, Archive};
+use crate::storage::{zstd_compress, Archive};
+
+const IO_BUF_BYTES: usize = 256 * 1024;
 
 /// Canonical presentation order from `CarnetForet/shared/contracts/TERRITOIRES.md`.
 const CARNET_KIND_ORDER: &[&str] = &[
@@ -135,8 +143,9 @@ struct TreeNode {
 }
 
 // ---------------------------------------------------------------------------
-// Geometry & ingestion helpers.
+// Geometry & exact scaling helpers.
 
+#[inline]
 fn quantize_coord(value: f64, scale: u64) -> Result<i32> {
     ensure!(value.is_finite(), "non-finite coordinate: {value}");
     let scaled = (value * scale as f64).round();
@@ -147,16 +156,24 @@ fn quantize_coord(value: f64, scale: u64) -> Result<i32> {
     Ok(scaled as i32)
 }
 
+#[inline]
 fn rescale_i64(value: i64, from_scale: u64, to_scale: u64) -> Result<i32> {
-    let out = if from_scale == to_scale {
-        value
+    let out: i128 = if from_scale == to_scale {
+        value as i128
     } else {
-        ((value as f64) * (to_scale as f64) / (from_scale as f64)).round() as i64
+        let num = (value as i128) * (to_scale as i128);
+        let den = from_scale as i128;
+        if num >= 0 {
+            (num + den / 2) / den
+        } else {
+            (num - den / 2) / den
+        }
     };
     i32::try_from(out)
         .with_context(|| format!("coordinate {value} overflows i32 when rescaled to {to_scale}"))
 }
 
+#[inline]
 fn update_bbox(bbox: &mut Option<[i32; 4]>, flat: &[i32]) {
     for pair in flat.chunks_exact(2) {
         let pt = [pair[0], pair[1], pair[0], pair[1]];
@@ -186,174 +203,53 @@ fn maybe_lod_line(coords: &[i32], options: &PolygonBuildOptions) -> Option<Vec<i
 }
 
 fn decode_carnet_delta_flat(
-    arr: &Value,
+    items: &[i64],
     from_scale: u64,
     to_scale: u64,
+    drop_closing: bool,
     min_points: usize,
 ) -> Result<Vec<i32>> {
-    let items = arr.as_array().context("expected coordinate array")?;
     ensure!(
-        items.len() % 2 == 0 && items.len() / 2 >= min_points,
+        items.len() >= 2 && items.len() % 2 == 0,
         "invalid coordinate array length {}",
         items.len()
     );
     let mut out = Vec::with_capacity(items.len());
-    let mut lon = items[0].as_i64().context("expected integer lon0")?;
-    let mut lat = items[1].as_i64().context("expected integer lat0")?;
+    let mut lon = items[0];
+    let mut lat = items[1];
     out.push(rescale_i64(lon, from_scale, to_scale)?);
     out.push(rescale_i64(lat, from_scale, to_scale)?);
     for pair in items[2..].chunks_exact(2) {
-        lon += pair[0].as_i64().context("expected integer dLon")?;
-        lat += pair[1].as_i64().context("expected integer dLat")?;
+        lon += pair[0];
+        lat += pair[1];
         out.push(rescale_i64(lon, from_scale, to_scale)?);
         out.push(rescale_i64(lat, from_scale, to_scale)?);
     }
+    if drop_closing && out.len() >= 4 {
+        let last = out.len() - 2;
+        if out[0] == out[last] && out[1] == out[last + 1] {
+            out.truncate(last);
+        }
+    }
+    ensure!(
+        out.len() / 2 >= min_points,
+        "carnet geometry has {} points (need at least {min_points})",
+        out.len() / 2
+    );
     Ok(out)
 }
 
-fn ingest_carnet_territoires(
-    doc: &Value,
-    layer_id: usize,
-    options: &PolygonBuildOptions,
-) -> Result<(Vec<RawFeature>, Value)> {
-    ensure!(
-        doc.get("version").and_then(Value::as_u64) == Some(1),
-        "unsupported carnet-territoires version"
-    );
-    let from_scale = doc
-        .get("coordinateScale")
-        .and_then(Value::as_u64)
-        .filter(|s| *s > 0)
-        .unwrap_or(GEO_POLY_DEFAULT_SCALE);
-    let territories = doc
-        .get("territories")
-        .and_then(Value::as_array)
-        .context("carnet-territoires missing territories array")?;
-
-    let mut features = Vec::with_capacity(territories.len());
-    for (idx, item) in territories.iter().enumerate() {
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .with_context(|| format!("territory #{idx} missing id"))?
-            .to_string();
-        let kind = item
-            .get("kind")
-            .and_then(Value::as_str)
-            .with_context(|| format!("territory {id} missing kind"))?
-            .to_string();
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let rights = item
-            .get("rights")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let meta = if rights.is_empty() {
-            json!({})
-        } else {
-            json!({ "rights": rights })
-        };
-
-        let mut bbox: Option<[i32; 4]> = None;
-        let polygons = match item.get("polygons").filter(|v| !v.is_null()) {
-            Some(polys_val) => {
-                let polys_arr = polys_val
-                    .as_array()
-                    .with_context(|| format!("territory {id} polygons must be array"))?;
-                ensure!(!polys_arr.is_empty(), "territory {id} has empty polygons");
-                let mut polys = Vec::with_capacity(polys_arr.len());
-                for poly_val in polys_arr {
-                    let rings_arr = poly_val
-                        .as_array()
-                        .with_context(|| format!("territory {id} polygon must be array of rings"))?;
-                    ensure!(!rings_arr.is_empty(), "territory {id} has empty ring list");
-                    let mut rings = Vec::with_capacity(rings_arr.len());
-                    for (r_idx, ring_val) in rings_arr.iter().enumerate() {
-                        let coords = decode_carnet_delta_flat(ring_val, from_scale, options.scale, 3)
-                            .with_context(|| format!("territory {id} ring {r_idx}"))?;
-                        if r_idx == 0 {
-                            update_bbox(&mut bbox, &coords);
-                        }
-                        let lod = if r_idx == 0 {
-                            maybe_lod_ring(&coords, options)
-                        } else {
-                            None
-                        };
-                        rings.push(PolygonGeomCoords { coords, lod });
-                    }
-                    polys.push(rings);
-                }
-                Some(polys)
-            }
-            None => None,
-        };
-
-        let lines = match item.get("lines").filter(|v| !v.is_null()) {
-            Some(lines_val) => {
-                let lines_arr = lines_val
-                    .as_array()
-                    .with_context(|| format!("territory {id} lines must be array"))?;
-                ensure!(!lines_arr.is_empty(), "territory {id} has empty lines");
-                let mut out_lines = Vec::with_capacity(lines_arr.len());
-                for (l_idx, line_val) in lines_arr.iter().enumerate() {
-                    let coords = decode_carnet_delta_flat(line_val, from_scale, options.scale, 2)
-                        .with_context(|| format!("territory {id} line {l_idx}"))?;
-                    update_bbox(&mut bbox, &coords);
-                    let lod = maybe_lod_line(&coords, options);
-                    out_lines.push(PolygonGeomCoords { coords, lod });
-                }
-                Some(out_lines)
-            }
-            None => None,
-        };
-
-        ensure!(
-            polygons.is_some() ^ lines.is_some(),
-            "territory {id} must have either polygons or lines (not both or neither)"
-        );
-        let bbox = bbox.with_context(|| format!("territory {id} has empty geometry"))?;
-
-        features.push(RawFeature {
-            id,
-            layer_id,
-            kind,
-            name,
-            meta,
-            bbox,
-            polygons,
-            lines,
-        });
-    }
-
-    let mut layer_meta = Map::new();
-    for key in ["edition", "preparedAt", "source", "license", "attribution", "notice"] {
-        if let Some(val) = doc.get(key) {
-            layer_meta.insert(key.into(), val.clone());
-        }
-    }
-    Ok((features, Value::Object(layer_meta)))
-}
-
-fn geojson_coords_to_flat(
-    coords: &Value,
+fn geojson_positions_to_flat(
+    arr: &[Vec<f64>],
     scale: u64,
     drop_closing: bool,
     min_points: usize,
 ) -> Result<Vec<i32>> {
-    let arr = coords.as_array().context("GeoJSON coordinates must be array")?;
     let mut flat = Vec::with_capacity(arr.len() * 2);
-    for pt in arr {
-        let pair = pt.as_array().context("GeoJSON position must be array")?;
+    for pair in arr {
         ensure!(pair.len() >= 2, "GeoJSON position needs at least [lon, lat]");
-        let lon = pair[0].as_f64().context("GeoJSON lon must be number")?;
-        let lat = pair[1].as_f64().context("GeoJSON lat must be number")?;
-        flat.push(quantize_coord(lon, scale)?);
-        flat.push(quantize_coord(lat, scale)?);
+        flat.push(quantize_coord(pair[0], scale)?);
+        flat.push(quantize_coord(pair[1], scale)?);
     }
     if drop_closing && flat.len() >= 4 {
         let last = flat.len() - 2;
@@ -369,128 +265,155 @@ fn geojson_coords_to_flat(
     Ok(flat)
 }
 
-fn geojson_polygon_rings(
-    rings_val: &Value,
-    scale: u64,
-    options: &PolygonBuildOptions,
-    bbox: &mut Option<[i32; 4]>,
-) -> Result<Vec<PolygonGeomCoords>> {
-    let rings_arr = rings_val.as_array().context("GeoJSON Polygon must be array of rings")?;
-    ensure!(!rings_arr.is_empty(), "GeoJSON Polygon has no rings");
-    let mut rings = Vec::with_capacity(rings_arr.len());
-    for (r_idx, ring_val) in rings_arr.iter().enumerate() {
-        let coords = geojson_coords_to_flat(ring_val, scale, true, 3)?;
-        if r_idx == 0 {
-            update_bbox(bbox, &coords);
-        }
-        let lod = if r_idx == 0 {
-            maybe_lod_ring(&coords, options)
-        } else {
-            None
-        };
-        rings.push(PolygonGeomCoords { coords, lod });
-    }
-    Ok(rings)
+// ---------------------------------------------------------------------------
+// Streaming serde deserializers (zero full-file `Value` DOM).
+
+#[derive(Deserialize)]
+struct CarnetTerritoryDto {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    rights: String,
+    #[serde(default)]
+    polygons: Option<Vec<Vec<Vec<i64>>>>,
+    #[serde(default)]
+    lines: Option<Vec<Vec<i64>>>,
 }
 
-fn ingest_geojson(
-    doc: &Value,
-    layer: &str,
-    layer_id: usize,
-    options: &PolygonBuildOptions,
-) -> Result<(Vec<RawFeature>, Value)> {
-    let items = doc
-        .get("features")
-        .and_then(Value::as_array)
-        .context("GeoJSON FeatureCollection missing features array")?;
-    let mut features = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        let geom = match item.get("geometry").filter(|v| v.is_object()) {
-            Some(g) => g,
-            None => continue,
-        };
-        let geom_type = geom.get("type").and_then(Value::as_str).unwrap_or("");
-        let coords_val = geom
-            .get("coordinates")
-            .with_context(|| format!("GeoJSON feature #{idx} missing coordinates"))?;
-        let props = item
-            .get("properties")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+#[derive(Deserialize)]
+struct GeoFeatureDto {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    geometry: Option<GeoGeomDto>,
+    #[serde(default)]
+    properties: Option<Map<String, Value>>,
+}
 
-        let id = item
-            .get("id")
-            .or_else(|| props.get("id"))
-            .and_then(|v| match v {
-                Value::String(s) if !s.is_empty() => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .unwrap_or_else(|| format!("{layer}:{idx}"));
-        let kind = props
-            .get("kind")
-            .or_else(|| props.get("type"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| geom_type.to_lowercase());
-        let name = props
-            .get("name")
-            .or_else(|| props.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+#[derive(Deserialize)]
+struct GeoGeomDto {
+    #[serde(rename = "type")]
+    geom_type: String,
+    coordinates: GeoCoords,
+}
 
-        let mut bbox: Option<[i32; 4]> = None;
-        let (polygons, lines) = match geom_type {
-            "Polygon" => {
-                let rings = geojson_polygon_rings(coords_val, options.scale, options, &mut bbox)?;
-                (Some(vec![rings]), None)
-            }
-            "MultiPolygon" => {
-                let arr = coords_val.as_array().context("MultiPolygon coordinates must be array")?;
-                let mut polys = Vec::with_capacity(arr.len());
-                for poly in arr {
-                    polys.push(geojson_polygon_rings(poly, options.scale, options, &mut bbox)?);
-                }
-                ensure!(!polys.is_empty(), "MultiPolygon feature {id} is empty");
-                (Some(polys), None)
-            }
-            "LineString" => {
-                let coords = geojson_coords_to_flat(coords_val, options.scale, false, 2)?;
-                update_bbox(&mut bbox, &coords);
-                let lod = maybe_lod_line(&coords, options);
-                (None, Some(vec![PolygonGeomCoords { coords, lod }]))
-            }
-            "MultiLineString" => {
-                let arr = coords_val.as_array().context("MultiLineString coordinates must be array")?;
-                let mut out_lines = Vec::with_capacity(arr.len());
-                for line in arr {
-                    let coords = geojson_coords_to_flat(line, options.scale, false, 2)?;
-                    update_bbox(&mut bbox, &coords);
-                    let lod = maybe_lod_line(&coords, options);
-                    out_lines.push(PolygonGeomCoords { coords, lod });
-                }
-                ensure!(!out_lines.is_empty(), "MultiLineString feature {id} is empty");
-                (None, Some(out_lines))
-            }
-            other => bail!("unsupported GeoJSON geometry type \"{other}\" on feature {id}"),
-        };
-        let bbox = bbox.with_context(|| format!("GeoJSON feature {id} has empty geometry"))?;
-        features.push(RawFeature {
-            id,
-            layer_id,
-            kind,
-            name,
-            meta: Value::Object(props),
-            bbox,
-            polygons,
-            lines,
-        });
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GeoCoords {
+    Line(Vec<Vec<f64>>),
+    PolygonOrMultiLine(Vec<Vec<Vec<f64>>>),
+    MultiPolygon(Vec<Vec<Vec<Vec<f64>>>>),
+}
+
+struct StreamingPolygonDoc {
+    purpose: Option<String>,
+    version: Option<u64>,
+    doc_type: Option<String>,
+    coord_scale: Option<u64>,
+    layer_meta: Map<String, Value>,
+    raw_territories: Vec<CarnetTerritoryDto>,
+    raw_geojson_features: Vec<GeoFeatureDto>,
+}
+
+struct PolygonDocVisitor;
+
+impl<'de> Visitor<'de> for PolygonDocVisitor {
+    type Value = StreamingPolygonDoc;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a carnet-territoires v1 or GeoJSON FeatureCollection object")
     }
-    Ok((features, json!({})))
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = StreamingPolygonDoc {
+            purpose: None,
+            version: None,
+            doc_type: None,
+            coord_scale: None,
+            layer_meta: Map::new(),
+            raw_territories: Vec::new(),
+            raw_geojson_features: Vec::new(),
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "purpose" => out.purpose = Some(map.next_value()?),
+                "version" => out.version = Some(map.next_value()?),
+                "type" => out.doc_type = Some(map.next_value()?),
+                "coordinateScale" => out.coord_scale = map.next_value()?,
+                "edition" | "preparedAt" | "source" | "license" | "attribution" | "notice" => {
+                    let v: Value = map.next_value()?;
+                    out.layer_meta.insert(key, v);
+                }
+                "territories" => {
+                    struct SeqCollector<'a>(&'a mut Vec<CarnetTerritoryDto>);
+                    impl<'de, 'a> Visitor<'de> for SeqCollector<'a> {
+                        type Value = ();
+                        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            f.write_str("territories array")
+                        }
+                        fn visit_seq<S>(self, mut seq: S) -> std::result::Result<(), S::Error>
+                        where
+                            S: SeqAccess<'de>,
+                        {
+                            while let Some(item) = seq.next_element::<CarnetTerritoryDto>()? {
+                                self.0.push(item);
+                            }
+                            Ok(())
+                        }
+                    }
+                    struct Seed<'a>(&'a mut Vec<CarnetTerritoryDto>);
+                    impl<'de, 'a> de::DeserializeSeed<'de> for Seed<'a> {
+                        type Value = ();
+                        fn deserialize<D: Deserializer<'de>>(
+                            self,
+                            d: D,
+                        ) -> std::result::Result<(), D::Error> {
+                            d.deserialize_seq(SeqCollector(self.0))
+                        }
+                    }
+                    map.next_value_seed(Seed(&mut out.raw_territories))?;
+                }
+                "features" => {
+                    struct FeatCollector<'a>(&'a mut Vec<GeoFeatureDto>);
+                    impl<'de, 'a> Visitor<'de> for FeatCollector<'a> {
+                        type Value = ();
+                        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            f.write_str("features array")
+                        }
+                        fn visit_seq<S>(self, mut seq: S) -> std::result::Result<(), S::Error>
+                        where
+                            S: SeqAccess<'de>,
+                        {
+                            while let Some(item) = seq.next_element::<GeoFeatureDto>()? {
+                                self.0.push(item);
+                            }
+                            Ok(())
+                        }
+                    }
+                    struct FeatSeed<'a>(&'a mut Vec<GeoFeatureDto>);
+                    impl<'de, 'a> de::DeserializeSeed<'de> for FeatSeed<'a> {
+                        type Value = ();
+                        fn deserialize<D: Deserializer<'de>>(
+                            self,
+                            d: D,
+                        ) -> std::result::Result<(), D::Error> {
+                            d.deserialize_seq(FeatCollector(self.0))
+                        }
+                    }
+                    map.next_value_seed(FeatSeed(&mut out.raw_geojson_features))?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn ingest_file(
@@ -498,16 +421,229 @@ fn ingest_file(
     layer_id: usize,
     options: &PolygonBuildOptions,
 ) -> Result<(Vec<RawFeature>, Value)> {
-    let raw = fs::read_to_string(&input.path)
-        .with_context(|| format!("reading {}", input.path.display()))?;
-    let doc: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing JSON in {}", input.path.display()))?;
-    if doc.get("purpose").and_then(Value::as_str) == Some("carnet-territoires") {
-        ingest_carnet_territoires(&doc, layer_id, options)
-            .with_context(|| format!("ingesting carnet-territoires {}", input.path.display()))
-    } else if doc.get("type").and_then(Value::as_str) == Some("FeatureCollection") {
-        ingest_geojson(&doc, &input.layer, layer_id, options)
-            .with_context(|| format!("ingesting GeoJSON {}", input.path.display()))
+    let mut source = BufReader::with_capacity(
+        IO_BUF_BYTES,
+        File::open(&input.path).with_context(|| format!("reading {}", input.path.display()))?,
+    );
+    let reader: Box<dyn Read> = if source.fill_buf()?.starts_with(&[31, 139]) {
+        Box::new(BufReader::with_capacity(
+            IO_BUF_BYTES,
+            MultiGzDecoder::new(source),
+        ))
+    } else {
+        Box::new(source)
+    };
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let doc = de
+        .deserialize_map(PolygonDocVisitor)
+        .with_context(|| format!("streaming JSON in {}", input.path.display()))?;
+
+    if doc.purpose.as_deref() == Some("carnet-territoires") {
+        ensure!(
+            doc.version == Some(1),
+            "unsupported carnet-territoires version"
+        );
+        let from_scale = doc
+            .coord_scale
+            .filter(|s| *s > 0)
+            .unwrap_or(GEO_POLY_DEFAULT_SCALE);
+        let features: Vec<RawFeature> = doc
+            .raw_territories
+            .into_par_iter()
+            .map(|item| -> Result<RawFeature> {
+                let id = item.id;
+                let rights = item.rights.trim();
+                let meta = if rights.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "rights": rights })
+                };
+                let mut bbox: Option<[i32; 4]> = None;
+                let polygons = match item.polygons {
+                    Some(polys_arr) => {
+                        ensure!(!polys_arr.is_empty(), "territory {id} has empty polygons");
+                        let mut polys = Vec::with_capacity(polys_arr.len());
+                        for rings_arr in polys_arr {
+                            ensure!(!rings_arr.is_empty(), "territory {id} has empty ring list");
+                            let mut rings = Vec::with_capacity(rings_arr.len());
+                            for (r_idx, ring_val) in rings_arr.iter().enumerate() {
+                                // Drop duplicate closing vertex for polygon rings.
+                                let coords = decode_carnet_delta_flat(
+                                    ring_val,
+                                    from_scale,
+                                    options.scale,
+                                    true,
+                                    3,
+                                )
+                                .with_context(|| format!("territory {id} ring {r_idx}"))?;
+                                if r_idx == 0 {
+                                    update_bbox(&mut bbox, &coords);
+                                }
+                                let lod = if r_idx == 0 {
+                                    maybe_lod_ring(&coords, options)
+                                } else {
+                                    None
+                                };
+                                rings.push(PolygonGeomCoords { coords, lod });
+                            }
+                            polys.push(rings);
+                        }
+                        Some(polys)
+                    }
+                    None => None,
+                };
+                let lines = match item.lines {
+                    Some(lines_arr) => {
+                        ensure!(!lines_arr.is_empty(), "territory {id} has empty lines");
+                        let mut out_lines = Vec::with_capacity(lines_arr.len());
+                        for (l_idx, line_val) in lines_arr.iter().enumerate() {
+                            let coords = decode_carnet_delta_flat(
+                                line_val,
+                                from_scale,
+                                options.scale,
+                                false,
+                                2,
+                            )
+                            .with_context(|| format!("territory {id} line {l_idx}"))?;
+                            update_bbox(&mut bbox, &coords);
+                            let lod = maybe_lod_line(&coords, options);
+                            out_lines.push(PolygonGeomCoords { coords, lod });
+                        }
+                        Some(out_lines)
+                    }
+                    None => None,
+                };
+                ensure!(
+                    polygons.is_some() ^ lines.is_some(),
+                    "territory {id} must have either polygons or lines (not both or neither)"
+                );
+                let bbox = bbox.with_context(|| format!("territory {id} has empty geometry"))?;
+                Ok(RawFeature {
+                    id,
+                    layer_id,
+                    kind: item.kind,
+                    name: item.name.trim().to_string(),
+                    meta,
+                    bbox,
+                    polygons,
+                    lines,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok((features, Value::Object(doc.layer_meta)))
+    } else if doc.doc_type.as_deref() == Some("FeatureCollection") {
+        let layer = input.layer.as_str();
+        let features: Vec<Option<RawFeature>> = doc
+            .raw_geojson_features
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, item)| -> Result<Option<RawFeature>> {
+                let Some(geom) = item.geometry else {
+                    return Ok(None);
+                };
+                let props = item.properties.unwrap_or_default();
+                let id = item
+                    .id
+                    .as_ref()
+                    .or_else(|| props.get("id"))
+                    .and_then(|v| match v {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| format!("{layer}:{idx}"));
+                let kind = props
+                    .get("kind")
+                    .or_else(|| props.get("type"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| geom.geom_type.to_lowercase());
+                let name = props
+                    .get("name")
+                    .or_else(|| props.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                let mut bbox: Option<[i32; 4]> = None;
+                let (polygons, lines) = match (geom.geom_type.as_str(), geom.coordinates) {
+                    ("Polygon", GeoCoords::PolygonOrMultiLine(rings_arr)) => {
+                        ensure!(!rings_arr.is_empty(), "GeoJSON Polygon has no rings");
+                        let mut rings = Vec::with_capacity(rings_arr.len());
+                        for (r_idx, ring) in rings_arr.iter().enumerate() {
+                            let coords = geojson_positions_to_flat(ring, options.scale, true, 3)?;
+                            if r_idx == 0 {
+                                update_bbox(&mut bbox, &coords);
+                            }
+                            let lod = if r_idx == 0 {
+                                maybe_lod_ring(&coords, options)
+                            } else {
+                                None
+                            };
+                            rings.push(PolygonGeomCoords { coords, lod });
+                        }
+                        (Some(vec![rings]), None)
+                    }
+                    ("MultiPolygon", GeoCoords::MultiPolygon(polys_arr)) => {
+                        ensure!(!polys_arr.is_empty(), "MultiPolygon feature {id} is empty");
+                        let mut polys = Vec::with_capacity(polys_arr.len());
+                        for rings_arr in &polys_arr {
+                            ensure!(!rings_arr.is_empty(), "GeoJSON Polygon has no rings");
+                            let mut rings = Vec::with_capacity(rings_arr.len());
+                            for (r_idx, ring) in rings_arr.iter().enumerate() {
+                                let coords =
+                                    geojson_positions_to_flat(ring, options.scale, true, 3)?;
+                                if r_idx == 0 {
+                                    update_bbox(&mut bbox, &coords);
+                                }
+                                let lod = if r_idx == 0 {
+                                    maybe_lod_ring(&coords, options)
+                                } else {
+                                    None
+                                };
+                                rings.push(PolygonGeomCoords { coords, lod });
+                            }
+                            polys.push(rings);
+                        }
+                        (Some(polys), None)
+                    }
+                    ("LineString", GeoCoords::Line(line)) => {
+                        let coords = geojson_positions_to_flat(&line, options.scale, false, 2)?;
+                        update_bbox(&mut bbox, &coords);
+                        let lod = maybe_lod_line(&coords, options);
+                        (None, Some(vec![PolygonGeomCoords { coords, lod }]))
+                    }
+                    ("MultiLineString", GeoCoords::PolygonOrMultiLine(lines_arr)) => {
+                        ensure!(!lines_arr.is_empty(), "MultiLineString feature {id} is empty");
+                        let mut out_lines = Vec::with_capacity(lines_arr.len());
+                        for line in &lines_arr {
+                            let coords = geojson_positions_to_flat(line, options.scale, false, 2)?;
+                            update_bbox(&mut bbox, &coords);
+                            let lod = maybe_lod_line(&coords, options);
+                            out_lines.push(PolygonGeomCoords { coords, lod });
+                        }
+                        (None, Some(out_lines))
+                    }
+                    (other, _) => {
+                        bail!("unsupported GeoJSON geometry type \"{other}\" on feature {id}")
+                    }
+                };
+                let bbox = bbox.with_context(|| format!("GeoJSON feature {id} has empty geometry"))?;
+                Ok(Some(RawFeature {
+                    id,
+                    layer_id,
+                    kind,
+                    name,
+                    meta: Value::Object(props),
+                    bbox,
+                    polygons,
+                    lines,
+                }))
+            })
+            .collect::<Result<_>>()?;
+        Ok((features.into_iter().flatten().collect(), json!({})))
     } else {
         bail!(
             "unsupported polygon input format in {} (expected carnet-territoires v1 or GeoJSON FeatureCollection)",
@@ -517,9 +653,13 @@ fn ingest_file(
 }
 
 // ---------------------------------------------------------------------------
-// STR (Sort-Tile-Recursive) R-tree packing.
+// O(N log N) STR (Sort-Tile-Recursive) R-tree packing via in-place slices.
 
-fn str_pack<T>(mut items: Vec<T>, page_size: usize, bbox_of: impl Fn(&T) -> [i32; 4]) -> Vec<Vec<T>> {
+fn str_pack<T>(
+    mut items: Vec<T>,
+    page_size: usize,
+    bbox_of: impl Fn(&T) -> [i32; 4],
+) -> Vec<Vec<T>> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -529,27 +669,30 @@ fn str_pack<T>(mut items: Vec<T>, page_size: usize, bbox_of: impl Fn(&T) -> [i32
     let num_leaves = items.len().div_ceil(page_size);
     let slices_per_axis = (num_leaves as f64).sqrt().ceil().max(1.0) as usize;
     let slice_cap = slices_per_axis * page_size;
-    items.sort_by_key(|item| {
+    items.sort_unstable_by_key(|item| {
         let b = bbox_of(item);
         (b[0] as i64) + (b[2] as i64)
     });
-    let mut groups = Vec::with_capacity(num_leaves);
-    let mut rest = items;
-    while !rest.is_empty() {
-        let take = rest.len().min(slice_cap);
-        let tail = rest.split_off(take);
-        let mut slice = rest;
-        rest = tail;
-        slice.sort_by_key(|item| {
+    for slice in items.chunks_mut(slice_cap) {
+        slice.sort_unstable_by_key(|item| {
             let b = bbox_of(item);
             (b[1] as i64) + (b[3] as i64)
         });
-        while !slice.is_empty() {
-            let page_take = slice.len().min(page_size);
-            let page_tail = slice.split_off(page_take);
-            groups.push(slice);
-            slice = page_tail;
+    }
+    let mut groups = Vec::with_capacity(num_leaves);
+    let mut iter = items.into_iter();
+    loop {
+        let mut group = Vec::with_capacity(page_size);
+        for _ in 0..page_size {
+            match iter.next() {
+                Some(item) => group.push(item),
+                None => break,
+            }
         }
+        if group.is_empty() {
+            break;
+        }
+        groups.push(group);
     }
     groups
 }
@@ -614,7 +757,10 @@ pub(crate) fn write_polygon_tree(
         layers.push(input.layer.clone());
         raw_features.extend(feats);
     }
-    ensure!(!raw_features.is_empty(), "no polygon or line features found in inputs");
+    ensure!(
+        !raw_features.is_empty(),
+        "no polygon or line features found in inputs"
+    );
 
     let total_features = raw_features.len() as u64;
     let (kinds, kind_index) = canonical_kind_table(&raw_features);
@@ -634,29 +780,38 @@ pub(crate) fn write_polygon_tree(
 
     let pack_dir = "geo-polygons/packs";
     let pack_path = out.join(pack_dir);
-    let mut archive = Archive::new(pack_path.clone(), options.pack_bytes)?;
+    let mut archive = Archive::new_zstd_sha256(pack_path.clone(), options.pack_bytes)?;
 
-    // Build leaf pages via STR packing.
+    // Build & compress leaf pages in parallel via Rayon.
     let leaf_groups = str_pack(features, options.leaf_size, |f| f.bbox);
     let leaf_count = leaf_groups.len();
+    let encoded_leaves: Vec<([i32; 4], u32, u32, u64, Vec<u8>, usize)> = leaf_groups
+        .into_par_iter()
+        .map(|group| -> Result<_> {
+            let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            let mut mask_lo = 0u32;
+            let mut mask_hi = 0u32;
+            for f in &group {
+                bbox = bbox_union_i32(bbox, f.bbox);
+                let (lo, hi) = layer_mask_from_id(f.layer_id);
+                mask_lo |= lo;
+                mask_hi |= hi;
+            }
+            let feature_count = group.len() as u64;
+            let encoded = encode_polygon_leaf(&group).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let raw_len = encoded.len();
+            let comp = zstd_compress(&encoded)?;
+            Ok((bbox, mask_lo, mask_hi, feature_count, comp, raw_len))
+        })
+        .collect::<Result<_>>()?;
+
     let mut current_nodes = Vec::with_capacity(leaf_count);
     let mut total_bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
     let mut total_raw_bytes = 0u64;
-    for group in leaf_groups {
-        let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-        let mut mask_lo = 0u32;
-        let mut mask_hi = 0u32;
-        for f in &group {
-            bbox = bbox_union_i32(bbox, f.bbox);
-            let (lo, hi) = layer_mask_from_id(f.layer_id);
-            mask_lo |= lo;
-            mask_hi |= hi;
-        }
+    for (bbox, mask_lo, mask_hi, feature_count, comp, raw_len) in encoded_leaves {
         total_bbox = bbox_union_i32(total_bbox, bbox);
-        let feature_count = group.len() as u64;
-        let encoded = encode_polygon_leaf(&group).map_err(|e| anyhow::anyhow!("{e}"))?;
-        total_raw_bytes += encoded.len() as u64;
-        let member = archive.insert(&encoded)?;
+        total_raw_bytes += raw_len as u64;
+        let member = archive.insert_compressed(comp, raw_len)?;
         current_nodes.push(TreeNode {
             bbox,
             layer_mask_lo: mask_lo,
@@ -677,29 +832,39 @@ pub(crate) fn write_polygon_tree(
         });
     }
 
-    // Build internal branch levels bottom-up.
+    // Build internal branch levels bottom-up in parallel.
     let mut current_kind = PolygonChildKind::Leaf;
     let mut branch_count = 0usize;
     let mut depth = 1usize;
     while current_nodes.len() > options.branch_size {
         let groups = str_pack(current_nodes, options.branch_size, |n| n.bbox);
-        let mut next_nodes = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-            let mut mask_lo = 0u32;
-            let mut mask_hi = 0u32;
-            let mut feature_count = 0u64;
-            let mut specs = Vec::with_capacity(group.len());
-            for node in group {
-                bbox = bbox_union_i32(bbox, node.bbox);
-                mask_lo |= node.layer_mask_lo;
-                mask_hi |= node.layer_mask_hi;
-                feature_count += node.feature_count;
-                specs.push(node.spec);
-            }
-            let encoded = encode_polygon_branch(current_kind, &specs);
-            total_raw_bytes += encoded.len() as u64;
-            let member = archive.insert(&encoded)?;
+        let ck = current_kind;
+        let encoded_branches: Vec<([i32; 4], u32, u32, u64, Vec<u8>, usize)> = groups
+            .into_par_iter()
+            .map(|group| -> Result<_> {
+                let mut bbox = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                let mut mask_lo = 0u32;
+                let mut mask_hi = 0u32;
+                let mut feature_count = 0u64;
+                let mut specs = Vec::with_capacity(group.len());
+                for node in group {
+                    bbox = bbox_union_i32(bbox, node.bbox);
+                    mask_lo |= node.layer_mask_lo;
+                    mask_hi |= node.layer_mask_hi;
+                    feature_count += node.feature_count;
+                    specs.push(node.spec);
+                }
+                let encoded = encode_polygon_branch(ck, &specs);
+                let raw_len = encoded.len();
+                let comp = zstd_compress(&encoded)?;
+                Ok((bbox, mask_lo, mask_hi, feature_count, comp, raw_len))
+            })
+            .collect::<Result<_>>()?;
+
+        let mut next_nodes = Vec::with_capacity(encoded_branches.len());
+        for (bbox, mask_lo, mask_hi, feature_count, comp, raw_len) in encoded_branches {
+            total_raw_bytes += raw_len as u64;
+            let member = archive.insert_compressed(comp, raw_len)?;
             branch_count += 1;
             next_nodes.push(TreeNode {
                 bbox,
@@ -725,7 +890,6 @@ pub(crate) fn write_polygon_tree(
         depth += 1;
     }
 
-    // Seal data packs so every pack has its final SHA-256 filename before encoding root.
     let pack_table = archive.finish()?;
     let root_specs: Vec<PolygonChildSpec> = current_nodes.into_iter().map(|n| n.spec).collect();
     let root_raw = encode_polygon_root(
@@ -741,13 +905,13 @@ pub(crate) fn write_polygon_tree(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     total_raw_bytes += root_raw.len() as u64;
-    let root_gz = gzip(&root_raw)?;
-    let root_digest: [u8; 32] = Sha256::digest(&root_gz).into();
+    let root_comp = zstd_compress(&root_raw)?;
+    let root_digest: [u8; 32] = Sha256::digest(&root_comp).into();
     let root_hex = hex(&root_digest);
-    let root_file = format!("root.{}.bin.gz", &root_hex[..24]);
-    fs::write(pack_path.join(&root_file), &root_gz)?;
+    let root_file = format!("root.{}.bin.zst", &root_hex[..24]);
+    fs::write(pack_path.join(&root_file), &root_comp)?;
 
-    let mut total_pack_bytes = root_gz.len() as u64;
+    let mut total_pack_bytes = root_comp.len() as u64;
     for name in &pack_table {
         total_pack_bytes += fs::metadata(pack_path.join(name))?.len();
     }
@@ -759,14 +923,13 @@ pub(crate) fn write_polygon_tree(
         total_bbox[2] as f64 * inv_scale,
         total_bbox[3] as f64 * inv_scale,
     ];
-    let root_sha_file = sha256_hex(&root_gz);
-    debug_assert_eq!(root_sha_file, root_hex);
+    debug_assert_eq!(sha256_hex(&root_comp), root_hex);
 
     Ok(json!({
         "format": GEO_POLY_INDEX_FORMAT,
         "version": 1,
         "storage": "range-pack-v1",
-        "compression": "gzip-member",
+        "compression": "zstd",
         "pack_dir": pack_dir,
         "packs": pack_table.len() + 1,
         "pack_table": pack_table,
@@ -788,7 +951,7 @@ pub(crate) fn write_polygon_tree(
         "root": {
             "pack": root_file,
             "offset": 0,
-            "length": root_gz.len(),
+            "length": root_comp.len(),
             "logicalLength": root_raw.len(),
             "checksum": {
                 "algorithm": "sha256",
@@ -798,31 +961,7 @@ pub(crate) fn write_polygon_tree(
     }))
 }
 
-pub(crate) fn build_sidecar(
-    out: &Path,
-    config: &PolygonBuildConfig,
-    pack_bytes: usize,
-) -> Result<Value> {
-    let inputs: Vec<PolygonInput> = config
-        .inputs
-        .iter()
-        .map(|i| PolygonInput {
-            layer: i.layer.clone(),
-            path: i.path.clone(),
-        })
-        .collect();
-    let options = PolygonBuildOptions {
-        leaf_size: config.leaf_size,
-        branch_size: config.branch_size,
-        scale: config.scale,
-        pack_bytes,
-        lod_vertex_threshold: config.lod_vertex_threshold,
-        lod_tolerance_degrees: config.lod_tolerance_degrees,
-    };
-    write_polygon_tree(out, &inputs, &options)
-}
-
-/// Build a standalone `geoPolygons` static index into a new or empty directory.
+/// Standalone polygon-only static index builder.
 pub fn build_polygons(
     inputs: &[PolygonInput],
     output: &Path,
@@ -846,23 +985,45 @@ pub fn build_polygons(
     fs::create_dir_all(parent)?;
     let stage = tempfile::tempdir_in(parent)?;
     let out = stage.path();
-
     let geo_polygons = write_polygon_tree(out, inputs, options)?;
+    let total = geo_polygons["feature_count"].clone();
     let manifest = json!({
         "version": 1,
         "engine": "rangefind",
-        "total": geo_polygons["feature_count"],
-        "features": {
-            "objectPointers": true,
-            "checksummedObjects": true,
-            "geoPolygons": true
-        },
+        "kind": "polygons",
+        "total": total,
+        "features": { "geoPolygons": true },
         "geoPolygons": geo_polygons
     });
     let bytes = serde_json::to_vec(&manifest)?;
     fs::write(out.join("manifest.json"), &bytes)?;
-    fs::write(out.join("manifest.min.json"), &bytes)?;
+    fs::write(out.join("manifest.min.json"), bytes)?;
     vacant()?;
     fs::rename(out, output)?;
     Ok(manifest)
+}
+
+/// Build `geoPolygons` sidecar inside an existing staging directory.
+pub(crate) fn build_sidecar(
+    out: &Path,
+    cfg: &PolygonBuildConfig,
+    pack_bytes: usize,
+) -> Result<Value> {
+    let inputs: Vec<PolygonInput> = cfg
+        .inputs
+        .iter()
+        .map(|i| PolygonInput {
+            layer: i.layer.clone(),
+            path: i.path.clone(),
+        })
+        .collect();
+    let opts = PolygonBuildOptions {
+        leaf_size: cfg.leaf_size,
+        branch_size: cfg.branch_size,
+        scale: cfg.scale,
+        pack_bytes,
+        lod_vertex_threshold: cfg.lod_vertex_threshold,
+        lod_tolerance_degrees: cfg.lod_tolerance_degrees,
+    };
+    write_polygon_tree(out, &inputs, &opts)
 }
