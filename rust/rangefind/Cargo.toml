@@ -7,6 +7,10 @@ edition = "2021"
 license = "MIT"
 description = "Rangefind query engine: range-packed static search for native and WebAssembly hosts."
 repository = "https://github.com/xjodoin/rangefind"
+readme = "../../README.md"
+keywords = ["search", "static-search", "bm25", "vector-search", "http-range"]
+categories = ["text-processing", "algorithms", "wasm"]
+exclude = ["js/*.wasm"]
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]

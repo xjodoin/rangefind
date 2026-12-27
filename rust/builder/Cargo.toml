@@ -8,7 +8,10 @@ version = "2.0.0"
 edition = "2021"
 license = "MIT"
 description = "Standalone JSONL and HTML builder for Rangefind 2.0 static search indexes"
-publish = false
+repository = "https://github.com/xjodoin/rangefind"
+readme = "README.md"
+keywords = ["search", "static-search", "indexer", "bm25", "vector-search"]
+categories = ["command-line-utilities", "text-processing"]
 
 [profile.release]
 opt-level = 3
@@ -28,7 +31,7 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libdeflater = "1"
 memchr = "2"
-rangefind = { path = "../rangefind", default-features = false, features = ["engine", "zstd-pages"] }
+rangefind = { version = "2.0.0", path = "../rangefind", default-features = false, features = ["engine", "zstd-pages"] }
 rayon = "1"
 roaring = "0.11"
 rustc-hash = "2"
