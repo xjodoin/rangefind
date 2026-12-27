@@ -28,9 +28,6 @@
     "package-lock.json",
     "Cargo.lock"
   ],
-  "includeExtensions": [
-    ".md"
-  ],
   "rules": [
     "Use rangefind-cli (`npx rangefind-cli html ...` / `rangefind-build`) to build static indexes; never emit the legacy 0.x `npx rangefind build` command.",
     "Use `createSearch({ baseUrl })` from `rangefind` to unlock the zero-WASM RFBT v3 compact browser fast path (0 .wasm requests on standard single- or two-language lexical queries).",
