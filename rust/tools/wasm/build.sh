@@ -44,7 +44,7 @@ done
 export CARGO_ENCODED_RUSTFLAGS="$encoded_flags"
 
 c_remap="-ffile-prefix-map=$repo_root=/workspace -ffile-prefix-map=$HOME=/home/build -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=/Users/=/u/"
-export CFLAGS_wasm32_unknown_unknown="${CFLAGS_wasm32_unknown_unknown:+$CFLAGS_wasm32_unknown_unknown }$c_remap"
+export CFLAGS_wasm32_unknown_unknown="${CFLAGS_wasm32_unknown_unknown:+$CFLAGS_wasm32_unknown_unknown }-Os -DZSTD_STRIP_ERROR_STRINGS=1 -DHUF_FORCE_DECOMPRESS_X1=1 $c_remap"
 
 # Default to opt-level="s" for best size/performance balance (lto=true,
 # codegen-units=1, panic="abort", strip=true come from [profile.wasm-release]).
@@ -70,7 +70,7 @@ have_wasm_opt=0
 if command -v wasm-opt >/dev/null 2>&1; then
   have_wasm_opt=1
 else
-  echo "note: wasm-opt not found in PATH; skipping binaryen -Oz post-pass" >&2
+  echo "note: wasm-opt not found in PATH; skipping binaryen -O1 post-pass" >&2
 fi
 
 optimize_and_check() {
@@ -80,11 +80,17 @@ optimize_and_check() {
 
   if [ "$have_wasm_opt" -eq 1 ]; then
     local tmp="${dest}.opt"
-    wasm-opt -Oz \
+    # -O1 + strip shrinks raw (~10%), gzip-9 (~3%), and brotli-11 (~0.6%);
+    # higher levels (-O2/-Os/-Oz) reorder code in ways that bloat gzip/brotli.
+    wasm-opt -O1 \
       --enable-bulk-memory \
       --enable-nontrapping-float-to-int \
       --enable-sign-ext \
       --enable-simd \
+      --enable-multivalue \
+      --enable-reference-types \
+      --strip-debug \
+      --strip-producers \
       "$src" -o "$tmp"
     mv "$tmp" "$dest"
   else
@@ -119,8 +125,8 @@ cargo build --profile wasm-release --target wasm32-unknown-unknown --lib "$@"
 optimize_and_check "$target_wasm" "$crate/js/rangefind_wasm.wasm" "rangefind_wasm.wasm"
 install -m 644 "$crate/js/rangefind_wasm.wasm" "$dist_dir/rangefind_wasm.wasm"
 
-echo "Building lean rangefind_core.wasm (--no-default-features --features engine,zstd-pages,spatial-pages)..."
-cargo build --profile wasm-release --target wasm32-unknown-unknown --lib --no-default-features --features engine,zstd-pages,spatial-pages "$@"
+echo "Building lean rangefind_core.wasm (opt-level=z, --no-default-features --features engine,zstd-pages,spatial-pages)..."
+CARGO_PROFILE_WASM_RELEASE_OPT_LEVEL=z cargo build --profile wasm-release --target wasm32-unknown-unknown --lib --no-default-features --features engine,zstd-pages,spatial-pages "$@"
 optimize_and_check "$target_wasm" "$crate/js/rangefind_core.wasm" "rangefind_core.wasm"
 install -m 644 "$crate/js/rangefind_core.wasm" "$dist_dir/rangefind_core.wasm"
 

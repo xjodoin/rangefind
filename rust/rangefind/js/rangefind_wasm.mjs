@@ -1431,23 +1431,206 @@ function hexOf(bytes) {
 
 function bucketMeta(entry, defaultEncoding, version) {
   if (entry && typeof entry === "object") {
+    const digest = String(entry.sha256 || "").toLowerCase();
     return {
-      digest: String(entry.sha256 || "").toLowerCase(),
+      digest,
+      file: entry.file ? String(entry.file) : (digest ? "browser/" + digest + ".bin" : ""),
       encoding: entry.encoding || defaultEncoding || "gzip"
     };
   }
   const str = String(entry || "");
   if (version === 1 || /^[0-9a-f]{64}$/i.test(str)) {
-    return { digest: str.toLowerCase(), encoding: defaultEncoding || "gzip" };
+    const digest = str.toLowerCase();
+    const file = version === 3 ? "browser/" + digest.slice(0, 16) + ".bin" : "browser/" + digest + ".bin";
+    return { digest, file, encoding: defaultEncoding || "gzip" };
   }
   const raw = Uint8Array.from(atob(str), ch => ch.charCodeAt(0));
-  return { digest: hexOf(raw), encoding: defaultEncoding || "gzip" };
+  const digest = hexOf(raw);
+  const file = version === 3 ? "browser/" + digest.slice(0, 16) + ".bin" : "browser/" + digest + ".bin";
+  return { digest, file, encoding: defaultEncoding || "gzip" };
+}
+
+// Decode an RFPC v4 columnar typed binary doc page (all 8 column tags).
+function readZigzagBig(bytes, cursor) {
+  let z = 0n;
+  let shift = 0n;
+  while (cursor.pos < bytes.length) {
+    const b = BigInt(bytes[cursor.pos++]);
+    z |= (b & 0x7fn) << shift;
+    if ((b & 0x80n) === 0n) {
+      return (z >> 1n) ^ -(z & 1n);
+    }
+    shift += 7n;
+    if (shift > 70n) throw new Error("Corrupt RFPC v4 zigzag varint");
+  }
+  throw new Error("Truncated RFPC v4 zigzag varint");
+}
+
+function readBitmapBytes(bytes, cursor, count) {
+  const len = (count + 7) >> 3;
+  if (cursor.pos + len > bytes.length) throw new Error("Truncated RFPC v4 bitmap");
+  const slice = bytes.subarray(cursor.pos, cursor.pos + len);
+  cursor.pos += len;
+  return slice;
+}
+
+function bitmapBit(slice, i) {
+  return ((slice[i >> 3] >> (i & 7)) & 1) !== 0;
+}
+
+function readU32Array(bytes, view, cursor, count) {
+  if (cursor.pos + count * 4 > bytes.length) throw new Error("Truncated RFPC v4 u32 array");
+  const out = new Array(count);
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint32(cursor.pos, true);
+    cursor.pos += 4;
+  }
+  return out;
+}
+
+function decodeDocPageV4(raw, fields, pageBaseIndex, wantedSlots = null) {
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (raw.length < 4 || view.getUint32(0, true) !== 0x43504652) {
+    throw new Error("Invalid RFPC v4 magic");
+  }
+  const cursor = { pos: 4 };
+  const version = readVarintFrom(raw, cursor);
+  if (version !== 4) throw new Error(`Unsupported RFPC version ${version}`);
+  const count = readVarintFrom(raw, cursor);
+  const fieldCount = readVarintFrom(raw, cursor);
+  if (cursor.pos + fieldCount * 4 > raw.length) throw new Error("Truncated RFPC v4 column table");
+  const colOffsets = new Array(fieldCount);
+  for (let fi = 0; fi < fieldCount; fi++) {
+    colOffsets[fi] = view.getUint32(cursor.pos, true);
+    cursor.pos += 4;
+  }
+  const rows = new Array(count);
+  const wantAll = !wantedSlots;
+  for (let i = 0; i < count; i++) {
+    if (wantAll || wantedSlots.has(i)) rows[i] = { index: pageBaseIndex + i };
+  }
+  const limit = Math.min(fieldCount, fields.length);
+  for (let fi = 0; fi < limit; fi++) {
+    const colStart = colOffsets[fi];
+    if (colStart >= raw.length) throw new Error("Corrupt RFPC v4 column offset");
+    cursor.pos = colStart;
+    const tag = raw[cursor.pos++];
+    const key = fields[fi];
+    if (tag === 0) {
+      continue;
+    } else if (tag === 1) {
+      const present = readBitmapBytes(raw, cursor, count);
+      const flags = readBitmapBytes(raw, cursor, count);
+      for (let i = 0; i < count; i++) {
+        if (rows[i] && bitmapBit(present, i)) rows[i][key] = bitmapBit(flags, i);
+      }
+    } else if (tag === 2) {
+      const present = readBitmapBytes(raw, cursor, count);
+      let prev = 0n;
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        prev += readZigzagBig(raw, cursor);
+        if (rows[i]) {
+          rows[i][key] = prev >= BigInt(Number.MIN_SAFE_INTEGER) && prev <= BigInt(Number.MAX_SAFE_INTEGER)
+            ? Number(prev)
+            : prev.toString();
+        }
+      }
+    } else if (tag === 3) {
+      const present = readBitmapBytes(raw, cursor, count);
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        if (cursor.pos + 8 > raw.length) throw new Error("Truncated RFPC v4 f64");
+        const val = view.getFloat64(cursor.pos, true);
+        cursor.pos += 8;
+        if (rows[i]) rows[i][key] = val;
+      }
+    } else if (tag === 4) {
+      if (cursor.pos + 8 > raw.length) throw new Error("Truncated RFPC v4 scale");
+      const scale = view.getFloat64(cursor.pos, true);
+      cursor.pos += 8;
+      const present = readBitmapBytes(raw, cursor, count);
+      let prev = 0n;
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        prev += readZigzagBig(raw, cursor);
+        if (rows[i]) rows[i][key] = Number(prev) / scale;
+      }
+    } else if (tag === 5) {
+      const present = readBitmapBytes(raw, cursor, count);
+      const dictLen = readVarintFrom(raw, cursor);
+      const offsets = readU32Array(raw, view, cursor, dictLen + 1);
+      if (cursor.pos + 4 > raw.length) throw new Error("Truncated RFPC v4 dict blob length");
+      const blobLen = view.getUint32(cursor.pos, true);
+      cursor.pos += 4;
+      if (cursor.pos + blobLen > raw.length) throw new Error("Truncated RFPC v4 dict blob");
+      const blob = raw.subarray(cursor.pos, cursor.pos + blobLen);
+      cursor.pos += blobLen;
+      const codeWidth = raw[cursor.pos++];
+      const dict = new Array(dictLen);
+      for (let d = 0; d < dictLen; d++) {
+        dict[d] = decoder.decode(blob.subarray(offsets[d], offsets[d + 1]));
+      }
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        let code;
+        if (codeWidth === 1) {
+          code = raw[cursor.pos++];
+        } else if (codeWidth === 2) {
+          code = view.getUint16(cursor.pos, true);
+          cursor.pos += 2;
+        } else {
+          code = view.getUint32(cursor.pos, true);
+          cursor.pos += 4;
+        }
+        if (rows[i]) rows[i][key] = dict[code];
+      }
+    } else if (tag === 6) {
+      const present = readBitmapBytes(raw, cursor, count);
+      let presentCount = 0;
+      for (let i = 0; i < count; i++) if (bitmapBit(present, i)) presentCount++;
+      const offsets = readU32Array(raw, view, cursor, presentCount + 1);
+      if (cursor.pos + 4 > raw.length) throw new Error("Truncated RFPC v4 string blob length");
+      const blobLen = view.getUint32(cursor.pos, true);
+      cursor.pos += 4;
+      if (cursor.pos + blobLen > raw.length) throw new Error("Truncated RFPC v4 string blob");
+      const blob = raw.subarray(cursor.pos, cursor.pos + blobLen);
+      cursor.pos += blobLen;
+      let p = 0;
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        if (rows[i]) rows[i][key] = decoder.decode(blob.subarray(offsets[p], offsets[p + 1]));
+        p++;
+      }
+    } else if (tag === 7) {
+      const present = readBitmapBytes(raw, cursor, count);
+      let presentCount = 0;
+      for (let i = 0; i < count; i++) if (bitmapBit(present, i)) presentCount++;
+      const offsets = readU32Array(raw, view, cursor, presentCount + 1);
+      if (cursor.pos + 4 > raw.length) throw new Error("Truncated RFPC v4 json blob length");
+      const blobLen = view.getUint32(cursor.pos, true);
+      cursor.pos += 4;
+      if (cursor.pos + blobLen > raw.length) throw new Error("Truncated RFPC v4 json blob");
+      const blob = raw.subarray(cursor.pos, cursor.pos + blobLen);
+      cursor.pos += blobLen;
+      let p = 0;
+      for (let i = 0; i < count; i++) {
+        if (!bitmapBit(present, i)) continue;
+        if (rows[i]) rows[i][key] = JSON.parse(decoder.decode(blob.subarray(offsets[p], offsets[p + 1])));
+        p++;
+      }
+    } else {
+      throw new Error(`Unsupported RFPC v4 column tag ${tag}`);
+    }
+  }
+  return rows;
 }
 
 // Compact reader for default bilingual text indexes (v1/v2 JSON & v3 binary RFBT\x03).
 export function compactReader(base, manifest, transport) {
   const parts = new Map();
   const docs = new Map();
+  const pageCache = new Map();
   const columns = new Map();
   const rankings = new Map();
   const initialByIndex = new Map();
@@ -1458,7 +1641,8 @@ export function compactReader(base, manifest, transport) {
     }
   }
 
-  const { hashes, stopwords, version, encoding: defaultEncoding } = manifest.browserText;
+  const bucketList = manifest.browserText.buckets ?? manifest.browserText.hashes ?? [];
+  const { stopwords, version, encoding: defaultEncoding } = manifest.browserText;
 
   function cached(cache, key, max, read) {
     const hit = lruGet(cache, key);
@@ -1493,9 +1677,9 @@ export function compactReader(base, manifest, transport) {
   function bucketFor(key, signal) {
     let hash = 2166136261;
     for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
-    const meta = bucketMeta(hashes[(hash >>> 0) % hashes.length], defaultEncoding, version);
+    const meta = bucketMeta(bucketList[(hash >>> 0) % bucketList.length], defaultEncoding, version);
     return cached(parts, meta.digest, 64, async () => {
-      const response = await transport(base + "browser/" + meta.digest + ".bin", [], undefined, signal);
+      const response = await transport(base + meta.file, [], undefined, signal);
       if (!response?.[0]) throw Error("Rangefind browser bucket missing");
       if (version === 3) {
         const raw = await unpack(response[0], meta.digest, meta.encoding, "bytes");
@@ -1541,7 +1725,69 @@ export function compactReader(base, manifest, transport) {
     }
 
     if (missing.length) {
-      const ptr = manifest.docs.pointers;
+      const pages = manifest.docs?.pages;
+      if (pages?.encoding === "rfdocpagecols-v4" && pages?.compression === "gzip" && pages?.pointers?.recordBytes === 48) {
+        const pageSize = pages.page_size || 32;
+        const ptr = pages.pointers;
+        const packsPath = pages.packs_path || "docs/page-packs/";
+        const fields = Array.isArray(pages.fields) ? pages.fields : [];
+        const neededPages = new Set();
+        for (const { index } of missing) {
+          const pageId = Math.floor(index / pageSize);
+          if (!lruGet(pageCache, pageId)) neededPages.add(pageId);
+        }
+        if (neededPages.size) {
+          const pageIds = [...neededPages];
+          const ptrItems = pageIds.map(pid => ({ key: pid, offset: ptr.dataOffset + 48 * pid, length: 48 }));
+          const batchPromise = (async () => {
+            const ptrBytes = await fetchCoalesced(base + ptr.file, ptrItems, signal);
+            const byPack = new Map();
+            const metaByPage = new Map();
+            for (const pid of pageIds) {
+              const bytes = ptrBytes.get(pid);
+              if (!bytes || bytes.byteLength !== 48) throw Error("Rangefind page pointer read truncated");
+              const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+              const pack = ptr.pack_table[view.getUint32(0, true)];
+              const offset = view.getUint32(4, true);
+              const length = view.getUint32(8, true);
+              const digest = hexOf(bytes.subarray(16));
+              metaByPage.set(pid, { pack, digest });
+              let list = byPack.get(pack);
+              if (!list) { list = []; byPack.set(pack, list); }
+              list.push({ key: pid, offset, length });
+            }
+            const decoded = new Map();
+            await Promise.all([...byPack].map(async ([pack, items]) => {
+              const bodies = await fetchCoalesced(base + packsPath + pack, items, signal);
+              await Promise.all(items.map(async item => {
+                const { digest } = metaByPage.get(item.key);
+                const raw = await unpack(bodies.get(item.key), digest, "gzip", "bytes");
+                decoded.set(item.key, decodeDocPageV4(raw, fields, item.key * pageSize));
+              }));
+            }));
+            return decoded;
+          })();
+          for (const pid of pageIds) {
+            const pageTask = batchPromise.then(map => map.get(pid));
+            pageTask.catch(() => {
+              if (pageCache.get(pid) === pageTask) pageCache.delete(pid);
+            });
+            lruSet(pageCache, pid, pageTask, 64);
+          }
+        }
+        for (const { slot, index } of missing) {
+          const pid = Math.floor(index / pageSize);
+          const local = index % pageSize;
+          missingPromises.push(lruGet(pageCache, pid).then(rows => { out[slot] = rows[local]; }));
+        }
+        await Promise.all(missingPromises);
+        return out;
+      }
+
+      const ptr = manifest.docs?.pointers;
+      if (!ptr || ptr.recordBytes !== 48) {
+        return null;
+      }
       const unique = [...new Set(missing.map(m => m.index))];
       const ptrItems = unique.map(index => ({ key: index, offset: ptr.dataOffset + 48 * index, length: 48 }));
       const batchPromise = (async () => {
@@ -1785,16 +2031,49 @@ export function compactReader(base, manifest, transport) {
     if (!tokens || tokens.length > 10) return null;
     const words = tokens.map(word => word.replace(/[\u0300-\u036f]/g, ""));
 
-    const wordBuckets = await Promise.all(words.map(word => bucketFor(word, signal)));
+    const langCount = Array.isArray(manifest.browserText.languages)
+      ? manifest.browserText.languages.length
+      : Math.max(1, Array.isArray(stopwords) ? stopwords.length : 2);
+    const stopSets = (Array.isArray(stopwords) ? stopwords : []).map(list => new Set(list));
+    const useStopwords = manifest.analysis?.stopwords !== "off";
+    const minLength = Number.isFinite(manifest.analysis?.minLength) ? manifest.analysis.minLength : 2;
+
+    const contentWords = [];
+    const contentTokens = [];
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const singleDigit = w.length === 1 && w >= "0" && w <= "9";
+      if (!singleDigit && w.length < minLength) continue;
+      if (useStopwords && langCount > 0 && stopSets.length >= langCount) {
+        let isStopInAll = true;
+        for (let l = 0; l < langCount; l++) {
+          if (!stopSets[l].has(w)) {
+            isStopInAll = false;
+            break;
+          }
+        }
+        if (isStopInAll) continue;
+      }
+      contentWords.push(w);
+      contentTokens.push(tokens[i]);
+    }
+    if (!contentWords.length) return null;
+
+    const wordBuckets = await Promise.all(contentWords.map(word => bucketFor(word, signal)));
     const forms = wordBuckets.map((b, i) => {
-      if (version === 3) return b.words.get(words[i]);
-      return b["w" + words[i]];
+      if (version === 3) return b.words.get(contentWords[i]);
+      return b["w" + contentWords[i]];
     });
     if (forms.some(pair => !pair)) return null;
 
-    const plans = [0, 1].map(i => [...new Set(forms.map(pair => pair[i]).filter(Boolean))]);
-    const votes = stopwords.map(list => words.filter(word => list.includes(word)).length);
-    if (votes[1] >= 2 && votes[1] > votes[0]) plans.reverse();
+    let plans;
+    if (langCount === 1) {
+      plans = [[...new Set(forms.map(pair => pair[0]).filter(Boolean))]];
+    } else {
+      plans = [0, 1].map(i => [...new Set(forms.map(pair => pair[i]).filter(Boolean))]);
+      const votes = stopSets.map(set => words.filter(word => set.has(word)).length);
+      if (votes[1] >= 2 && votes[1] > votes[0]) plans.reverse();
+    }
     if (!plans[0].length) return null;
 
     const terms = new Set();
@@ -1805,7 +2084,7 @@ export function compactReader(base, manifest, transport) {
     }
     if (plans.some(plan => plan.some(term => !terms.has(term)))) return null;
     if (manifest.search?.exactSpelling) {
-      tokens.forEach((token, i) => terms.add(words[i] + "~" + token));
+      contentTokens.forEach((token, i) => terms.add(contentWords[i] + "~" + token.normalize("NFC")));
     }
 
     const postings = new Map(await Promise.all([...terms].map(async term => {
@@ -1892,6 +2171,7 @@ export function compactReader(base, manifest, transport) {
     const start = (page - 1) * size;
     const pageRows = ranked.slice(start, start + size);
     const loadedDocs = await documentsAt(pageRows.map(([index]) => index), signal);
+    if (!loadedDocs) return undefined;
     const results = loadedDocs.map((row, i) => {
       const cloned = structuredClone(row);
       cloned.score = pageRows[i][1];
@@ -1911,7 +2191,7 @@ export function compactReader(base, manifest, transport) {
 
 // ------------------------------------------------------------------ public entry points
 
-const COMPACT_ALLOWED_OPTIONS = new Set(["baseUrl", "allowCompact", "fetch", "cache", "signal", "includeManifest"]);
+const COMPACT_ALLOWED_OPTIONS = new Set(["baseUrl", "allowCompact", "fetch", "cache", "signal", "includeManifest", "wasm"]);
 
 function isSameOriginOrLocal(base) {
   if (base.startsWith("file://")) return true;
@@ -1923,30 +2203,24 @@ function isSameOriginOrLocal(base) {
   }
 }
 
-async function fetchManifestParallel(base, transport, signal) {
-  const minController = typeof AbortController === "function" ? new AbortController() : null;
-  const fullController = typeof AbortController === "function" ? new AbortController() : null;
-  const forwardAbort = () => {
-    minController?.abort(signal.reason);
-    fullController?.abort(signal.reason);
-  };
+async function fetchManifest(base, transport, signal) {
   if (signal?.aborted) throw abortError(signal.reason);
-  signal?.addEventListener("abort", forwardAbort, { once: true });
-
-  const minTask = transport(base + "manifest.min.json", [], undefined, minController?.signal);
-  const fullTask = transport(base + "manifest.json", [], undefined, fullController?.signal).catch(() => null);
-  try {
-    const minRes = await minTask;
-    if (minRes?.[0]) {
-      fullController?.abort();
-      return JSON.parse(decoder.decode(minRes[0]));
-    }
-    const fullRes = await fullTask;
-    if (fullRes?.[0]) return JSON.parse(decoder.decode(fullRes[0]));
+  const minRes = await transport(base + "manifest.min.json", [], undefined, signal).catch(err => {
+    if (signal?.aborted) throw err;
     return null;
-  } finally {
-    signal?.removeEventListener("abort", forwardAbort);
+  });
+  if (minRes?.[0]) {
+    return JSON.parse(decoder.decode(minRes[0]));
   }
+  if (signal?.aborted) throw abortError(signal.reason);
+  const fullRes = await transport(base + "manifest.json", [], undefined, signal).catch(err => {
+    if (signal?.aborted) throw err;
+    return null;
+  });
+  if (fullRes?.[0]) {
+    return JSON.parse(decoder.decode(fullRes[0]));
+  }
+  return null;
 }
 
 /** Map-compatible open: exposes root manifest and zero-WASM compact fast path when supported. */
@@ -1966,7 +2240,7 @@ export async function createSearch(options = {}) {
   const transport = fetchTransport(options.fetch, { cache: options.cache });
   let manifest;
   try {
-    manifest = await fetchManifestParallel(base, transport, options.signal);
+    manifest = await fetchManifest(base, transport, options.signal);
   } catch (error) {
     transport.close();
     throw error;
@@ -1977,9 +2251,13 @@ export async function createSearch(options = {}) {
   }
 
   const sessionOptions = { ...options, manifest, transport, _builtinTransport: true, includeManifest: true };
+  const pages = manifest.docs?.pages;
+  const hasGzipDocPagesV4 = pages?.encoding === "rfdocpagecols-v4" &&
+    pages?.compression === "gzip" && pages?.pointers?.recordBytes === 48;
+  const hasAllInitial = Array.isArray(manifest.initial_results) && manifest.initial_results.length >= (manifest.total ?? Infinity);
   if ((manifest.geoPolygons && !manifest.directory) || ![1, 2, 3].includes(manifest?.browserText?.version) ||
       "min_rangefind_version" in manifest || manifest.shards || manifest.generations ||
-      manifest.docs?.pointers?.recordBytes !== 48) {
+      (manifest.docs?.pointers?.recordBytes !== 48 && !hasGzipDocPagesV4 && !hasAllInitial)) {
     try {
       const { handle } = await openSession(sessionOptions);
       const origClose = handle.close;

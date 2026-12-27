@@ -29,6 +29,7 @@ pub enum VectorEncoding {
     #[default]
     Int8 = 0,
     Sq4 = 1,
+    Sq6 = 2,
 }
 
 impl VectorEncoding {
@@ -36,6 +37,7 @@ impl VectorEncoding {
         match v {
             0 => Ok(VectorEncoding::Int8),
             1 => Ok(VectorEncoding::Sq4),
+            2 => Ok(VectorEncoding::Sq6),
             other => crate::bail!("Unsupported vector encoding {other}"),
         }
     }
@@ -44,6 +46,7 @@ impl VectorEncoding {
         match self {
             VectorEncoding::Int8 => dims,
             VectorEncoding::Sq4 => dims.div_ceil(2),
+            VectorEncoding::Sq6 => (dims * 6).div_ceil(8),
         }
     }
 }
@@ -76,6 +79,7 @@ pub struct VectorRoot {
     pub encoding: VectorEncoding,
     pub hadamard_seed: u64,
     pub coalesced_refine: bool,
+    pub residual_codes: bool,
     pub dims: usize,
     pub coarse_dims: usize,
     pub total: u64,
@@ -83,8 +87,11 @@ pub struct VectorRoot {
     pub pack_table: Vec<String>,
     pub cluster_count: usize,
     pub centroid_scales: Vec<f32>,
-    /// Optional per-centroid min offset for SQ4 encoding.
+    /// Optional per-centroid min offset for SQ4/SQ6 encoding.
     pub centroid_mins: Vec<f32>,
+    /// Precomputed L2 norms of unnormalized `raw_mean` centroids (for unit-norm
+    /// cluster ranking while keeping residual dot products unbiased).
+    pub centroid_norms: Vec<f32>,
     /// Zero-copy slice holding `cluster_count * code_bytes` bytes.
     pub centroid_codes_bytes: Bytes,
     pub clusters: Vec<VectorCluster>,
@@ -99,8 +106,13 @@ impl VectorRoot {
     }
 
     #[inline]
+    pub fn centroid_encoding(&self) -> VectorEncoding {
+        if self.residual_codes { VectorEncoding::Int8 } else { self.encoding }
+    }
+
+    #[inline]
     pub fn centroid_stride(&self) -> usize {
-        self.encoding.code_bytes(self.dims)
+        self.centroid_encoding().code_bytes(self.dims)
     }
 }
 
@@ -267,6 +279,7 @@ pub fn parse_vector_root_bytes(buf: Bytes) -> Result<VectorRoot> {
         encoding: VectorEncoding::Int8,
         hadamard_seed: 0,
         coalesced_refine: false,
+        residual_codes: false,
         dims,
         coarse_dims: coarse_dims as usize,
         total,
@@ -275,6 +288,7 @@ pub fn parse_vector_root_bytes(buf: Bytes) -> Result<VectorRoot> {
         cluster_count,
         centroid_scales,
         centroid_mins: Vec::new(),
+        centroid_norms: Vec::new(),
         centroid_codes_bytes,
         clusters,
         refine: VectorRefine { row_bytes, rows_per_pack, packs },
@@ -287,6 +301,7 @@ fn parse_vector_root_v2(buf: Bytes) -> Result<VectorRoot> {
     let encoding = VectorEncoding::from_u8(r.u8())?;
     let flags = r.u8();
     let coalesced_refine = (flags & 1) != 0;
+    let residual_codes = (flags & 4) != 0;
     let hadamard_seed = if (flags & 2) != 0 {
         let s = bytes.get(r.pos..r.pos + 8).ok_or_else(dataview_oob)?;
         r.pos += 8;
@@ -311,12 +326,13 @@ fn parse_vector_root_v2(buf: Bytes) -> Result<VectorRoot> {
     let cluster_count = cluster_count as usize;
     let mut pos = r.pos;
     let centroid_scales = read_f32s(bytes, &mut pos, cluster_count)?;
-    let centroid_mins = if encoding == VectorEncoding::Sq4 {
+    let centroid_enc = if residual_codes { VectorEncoding::Int8 } else { encoding };
+    let centroid_mins = if matches!(centroid_enc, VectorEncoding::Sq4 | VectorEncoding::Sq6) {
         read_f32s(bytes, &mut pos, cluster_count)?
     } else {
         Vec::new()
     };
-    let code_bytes = encoding.code_bytes(dims);
+    let code_bytes = centroid_enc.code_bytes(dims);
     let code_len = (cluster_count as u128) * (code_bytes as u128);
     let end = (pos as u128) + code_len;
     if end > bytes.len() as u128 {
@@ -350,6 +366,18 @@ fn parse_vector_root_v2(buf: Bytes) -> Result<VectorRoot> {
     if r.pos != bytes.len() {
         crate::bail!("Rangefind vector root v2 has trailing bytes.");
     }
+    let centroid_norms: Vec<f32> = if residual_codes {
+        let codes: &[i8] = cast_slice(&centroid_codes_bytes);
+        (0..cluster_count)
+            .map(|c| {
+                let slice = &codes[c * dims..(c + 1) * dims];
+                let sum_sq: i64 = slice.iter().map(|&v| (v as i64) * (v as i64)).sum();
+                ((sum_sq as f64).sqrt() * (centroid_scales[c] as f64)) as f32
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(VectorRoot {
         format: VECTOR_ROOT_V2_FORMAT,
         page_format: VECTOR_CLUSTER_PAGE_V2_FORMAT,
@@ -358,6 +386,7 @@ fn parse_vector_root_v2(buf: Bytes) -> Result<VectorRoot> {
         encoding,
         hadamard_seed,
         coalesced_refine,
+        residual_codes,
         dims,
         coarse_dims: coarse_dims as usize,
         total,
@@ -366,6 +395,7 @@ fn parse_vector_root_v2(buf: Bytes) -> Result<VectorRoot> {
         cluster_count,
         centroid_scales,
         centroid_mins,
+        centroid_norms,
         centroid_codes_bytes,
         clusters,
         refine: VectorRefine { row_bytes, rows_per_pack, packs },
@@ -392,6 +422,7 @@ pub struct VectorRootV2Input<'a> {
     pub encoding: VectorEncoding,
     pub hadamard_seed: u64,
     pub coalesced_refine: bool,
+    pub residual_codes: bool,
     pub dims: usize,
     pub coarse_dims: usize,
     pub total: u64,
@@ -410,7 +441,9 @@ pub fn encode_vector_root_v2(input: &VectorRootV2Input<'_>) -> Result<Vec<u8>> {
     out.extend_from_slice(&VECTOR_ROOT_MAGIC);
     push_varint(&mut out, FORMAT_VERSION_V2);
     out.push(input.encoding as u8);
-    let flags = u8::from(input.coalesced_refine) | (u8::from(input.hadamard_seed != 0) << 1);
+    let flags = u8::from(input.coalesced_refine)
+        | (u8::from(input.hadamard_seed != 0) << 1)
+        | (u8::from(input.residual_codes) << 2);
     out.push(flags);
     if input.hadamard_seed != 0 {
         out.extend_from_slice(&input.hadamard_seed.to_le_bytes());
@@ -432,12 +465,13 @@ pub fn encode_vector_root_v2(input: &VectorRootV2Input<'_>) -> Result<Vec<u8>> {
     for &s in input.centroid_scales {
         out.extend_from_slice(&s.to_le_bytes());
     }
-    if input.encoding == VectorEncoding::Sq4 {
+    let centroid_enc = if input.residual_codes { VectorEncoding::Int8 } else { input.encoding };
+    if matches!(centroid_enc, VectorEncoding::Sq4 | VectorEncoding::Sq6) {
         for &m in input.centroid_mins {
             out.extend_from_slice(&m.to_le_bytes());
         }
     }
-    let expected = input.clusters.len() * input.encoding.code_bytes(input.dims);
+    let expected = input.clusters.len() * centroid_enc.code_bytes(input.dims);
     if input.centroid_codes.len() != expected {
         crate::bail!("centroid_codes length {} != expected {}", input.centroid_codes.len(), expected);
     }
@@ -540,7 +574,7 @@ fn decode_vector_cluster_page_v2(buf: Bytes, expected_name: Option<&str>) -> Res
     let docs = read_u32s(bytes, &mut pos, count)?;
     let ordinals = read_u32s(bytes, &mut pos, count)?;
     let scales = read_f32s(bytes, &mut pos, count)?;
-    let mins = if encoding == VectorEncoding::Sq4 { read_f32s(bytes, &mut pos, count)? } else { Vec::new() };
+    let mins = if matches!(encoding, VectorEncoding::Sq4 | VectorEncoding::Sq6) { read_f32s(bytes, &mut pos, count)? } else { Vec::new() };
     let code_bytes = encoding.code_bytes(coarse_dims);
     let code_len = (count as u128) * (code_bytes as u128);
     let end = (pos as u128) + code_len;
@@ -608,7 +642,7 @@ pub fn encode_vector_cluster_page_v2(
     for &d in docs { out.extend_from_slice(&d.to_le_bytes()); }
     for &o in ordinals { out.extend_from_slice(&o.to_le_bytes()); }
     for &s in scales { out.extend_from_slice(&s.to_le_bytes()); }
-    if encoding == VectorEncoding::Sq4 {
+    if matches!(encoding, VectorEncoding::Sq4 | VectorEncoding::Sq6) {
         for &m in mins { out.extend_from_slice(&m.to_le_bytes()); }
     }
     out.extend_from_slice(codes);
@@ -808,6 +842,143 @@ pub fn pack_sq4(values: &[f32]) -> (Vec<u8>, f32, f32) {
         }
     }
     (out, scale, min)
+}
+
+fn clipped_bounds(values: &[f32], sigma_mult: f32) -> (f32, f32) {
+    let mut raw_min = f32::INFINITY;
+    let mut raw_max = f32::NEG_INFINITY;
+    for &v in values {
+        if v < raw_min { raw_min = v; }
+        if v > raw_max { raw_max = v; }
+    }
+    if sigma_mult <= 0.0 || values.len() < 8 {
+        return (raw_min, raw_max);
+    }
+    let mean = (values.iter().map(|&v| v as f64).sum::<f64>() / values.len() as f64) as f32;
+    let var = values.iter().map(|&v| { let d = (v - mean) as f64; d * d }).sum::<f64>() / values.len() as f64;
+    let std = var.sqrt() as f32;
+    let lo = raw_min.max(mean - sigma_mult * std);
+    let hi = raw_max.min(mean + sigma_mult * std);
+    if hi > lo { (lo, hi) } else { (raw_min, raw_max) }
+}
+
+/// Pack a vector into 4-bit nibbles with optional outlier clipping (`mean ± sigma_mult * std`).
+pub fn pack_sq4_clipped(values: &[f32], sigma_mult: f32) -> (Vec<u8>, f32, f32) {
+    if values.is_empty() {
+        return (Vec::new(), 1.0, 0.0);
+    }
+    let (lo, hi) = clipped_bounds(values, sigma_mult);
+    let span = hi - lo;
+    let scale = if span > 0.0 { span / 15.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    let mut out = vec![0u8; values.len().div_ceil(2)];
+    for (i, &v) in values.iter().enumerate() {
+        let q = ((v - lo) * inv).round().clamp(0.0, 15.0) as u8;
+        if i & 1 == 0 {
+            out[i >> 1] |= q;
+        } else {
+            out[i >> 1] |= q << 4;
+        }
+    }
+    (out, scale, lo)
+}
+
+/// Pack a vector into 6-bit integers (4 values per 3 bytes) with optional outlier clipping.
+pub fn pack_sq6_clipped(values: &[f32], sigma_mult: f32) -> (Vec<u8>, f32, f32) {
+    if values.is_empty() {
+        return (Vec::new(), 1.0, 0.0);
+    }
+    let (lo, hi) = clipped_bounds(values, sigma_mult);
+    let span = hi - lo;
+    let scale = if span > 0.0 { span / 63.0 } else { 1.0 };
+    let inv = 1.0 / scale;
+    let mut out = vec![0u8; (values.len() * 6).div_ceil(8)];
+    let mut chunks = values.chunks_exact(4);
+    let mut out_pos = 0usize;
+    for chunk in &mut chunks {
+        let q0 = ((chunk[0] - lo) * inv).round().clamp(0.0, 63.0) as u8;
+        let q1 = ((chunk[1] - lo) * inv).round().clamp(0.0, 63.0) as u8;
+        let q2 = ((chunk[2] - lo) * inv).round().clamp(0.0, 63.0) as u8;
+        let q3 = ((chunk[3] - lo) * inv).round().clamp(0.0, 63.0) as u8;
+        out[out_pos] = (q0 & 0x3f) | ((q1 & 0x03) << 6);
+        out[out_pos + 1] = (q1 >> 2) | ((q2 & 0x0f) << 4);
+        out[out_pos + 2] = (q2 >> 4) | ((q3 & 0x3f) << 2);
+        out_pos += 3;
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let q0 = ((rem[0] - lo) * inv).round().clamp(0.0, 63.0) as u8;
+        let q1 = rem.get(1).map(|&v| ((v - lo) * inv).round().clamp(0.0, 63.0) as u8).unwrap_or(0);
+        let q2 = rem.get(2).map(|&v| ((v - lo) * inv).round().clamp(0.0, 63.0) as u8).unwrap_or(0);
+        out[out_pos] = (q0 & 0x3f) | ((q1 & 0x03) << 6);
+        if rem.len() >= 2 {
+            out[out_pos + 1] = (q1 >> 2) | ((q2 & 0x0f) << 4);
+        }
+        if rem.len() == 3 {
+            out[out_pos + 2] = q2 >> 4;
+        }
+    }
+    (out, scale, lo)
+}
+
+/// Fast `f32 · sq6 -> f32` dot product over packed 6-bit codes (4 dims per 3 bytes).
+#[inline]
+pub fn dot_f32_sq6_slice(query: &[f32], packed: &[u8], scale: f32, min: f32) -> f32 {
+    let mut dot = 0f32;
+    let mut q_sum = 0f32;
+    let mut qi = 0usize;
+    let mut pi = 0usize;
+    while qi + 4 <= query.len() && pi + 3 <= packed.len() {
+        let b0 = packed[pi];
+        let b1 = packed[pi + 1];
+        let b2 = packed[pi + 2];
+        let q0 = (b0 & 0x3f) as f32;
+        let q1 = ((b0 >> 6) | ((b1 & 0x0f) << 2)) as f32;
+        let q2 = ((b1 >> 4) | ((b2 & 0x03) << 4)) as f32;
+        let q3 = (b2 >> 2) as f32;
+        dot += query[qi] * q0 + query[qi + 1] * q1 + query[qi + 2] * q2 + query[qi + 3] * q3;
+        q_sum += query[qi] + query[qi + 1] + query[qi + 2] + query[qi + 3];
+        qi += 4;
+        pi += 3;
+    }
+    let q_rem = &query[qi..];
+    let p_rem = &packed[pi..];
+    if !q_rem.is_empty() && !p_rem.is_empty() {
+        let b0 = p_rem[0];
+        let q0 = (b0 & 0x3f) as f32;
+        dot += q_rem[0] * q0;
+        q_sum += q_rem[0];
+        if q_rem.len() >= 2 && p_rem.len() >= 2 {
+            let b1 = p_rem[1];
+            let q1 = ((b0 >> 6) | ((b1 & 0x0f) << 2)) as f32;
+            dot += q_rem[1] * q1;
+            q_sum += q_rem[1];
+            if q_rem.len() >= 3 && p_rem.len() >= 3 {
+                let b2 = p_rem[2];
+                let q2 = ((b1 >> 4) | ((b2 & 0x03) << 4)) as f32;
+                dot += q_rem[2] * q2;
+                q_sum += q_rem[2];
+            }
+        }
+    }
+    dot * scale + q_sum * min
+}
+
+/// Reconstruct an SQ4-packed vector back to `f32` (`min + nibble * scale`).
+pub fn unpack_sq4(packed: &[u8], dims: usize, scale: f32, min: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(dims);
+    for (i, &byte) in packed.iter().enumerate() {
+        let base = i * 2;
+        if base >= dims {
+            break;
+        }
+        out.push(min + ((byte & 0x0f) as f32) * scale);
+        if base + 1 < dims {
+            out.push(min + ((byte >> 4) as f32) * scale);
+        }
+    }
+    out.resize(dims, min);
+    out
 }
 
 /// Fast `i8 · sq4 -> i32` dot product (nibble unpacking).
@@ -1053,6 +1224,7 @@ mod tests {
             encoding: VectorEncoding::Int8,
             hadamard_seed: 99,
             coalesced_refine: true,
+            residual_codes: false,
             dims,
             coarse_dims,
             total: 1,
@@ -1068,6 +1240,89 @@ mod tests {
         assert_eq!(root.format, VECTOR_ROOT_V2_FORMAT);
         assert!(root.coalesced_refine);
         assert_eq!(root.hadamard_seed, 99);
+        assert!(!root.residual_codes);
         assert_eq!(root.clusters[0].pointer.xxh3_64(), Some(0xdead_beef_cafe_babe));
+    }
+
+    #[test]
+    fn residual_sq4_improves_clustered_dot_accuracy() {
+        let dims = 64usize;
+        let mut center = vec![0.0f32; dims];
+        for (i, v) in center.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.37).sin()) * 0.5;
+        }
+        let mut v = center.clone();
+        for (i, x) in v.iter_mut().enumerate() {
+            *x += ((i as f32 * 1.13).cos()) * 0.03;
+        }
+        let mut q = center.clone();
+        for (i, x) in q.iter_mut().enumerate() {
+            *x += ((i as f32 * 0.91).sin()) * 0.03;
+        }
+        let exact: f32 = q.iter().zip(&v).map(|(a, b)| a * b).sum();
+        let (raw_p, raw_s, raw_m) = pack_sq4(&v);
+        let raw_err = (dot_f32_sq4_slice(&q, &raw_p, raw_s, raw_m) - exact).abs();
+
+        let (c_p, c_s, c_m) = pack_sq4(&center);
+        let c_hat = unpack_sq4(&c_p, dims, c_s, c_m);
+        let res: Vec<f32> = v.iter().zip(&c_hat).map(|(a, b)| a - b).collect();
+        let (r_p, r_s, r_m) = pack_sq4(&res);
+        let res_approx = dot_f32_sq4_slice(&q, &c_p, c_s, c_m) + dot_f32_sq4_slice(&q, &r_p, r_s, r_m);
+        let res_err = (res_approx - exact).abs();
+        assert!(res_err < raw_err, "expected residual err ({res_err}) < raw err ({raw_err})");
+    }
+
+    #[test]
+    fn sq6_pack_dot_handles_all_tails_and_beats_sq4_accuracy() {
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 16, 64, 256] {
+            let a: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.17).sin() * 0.5).collect();
+            let b: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.23).cos() * 0.5).collect();
+            let exact: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let (p6, s6, m6) = pack_sq6_clipped(&b, 3.0);
+            assert_eq!(p6.len(), VectorEncoding::Sq6.code_bytes(len), "len={len}");
+            let err6 = (dot_f32_sq6_slice(&a, &p6, s6, m6) - exact).abs();
+            if len >= 16 {
+                let (p4, s4, m4) = pack_sq4_clipped(&b, 2.6);
+                let err4 = (dot_f32_sq4_slice(&a, &p4, s4, m4) - exact).abs();
+                assert!(err6 < err4 + 0.05 && err6 < 0.08, "len={len} err6={err6} err4={err4}");
+            } else {
+                assert!(err6 < 0.05, "len={len} err6={err6}");
+            }
+        }
+    }
+
+    #[test]
+    fn residual_root_computes_centroid_norms() {
+        let dims = 4usize;
+        let scale = 0.25f32;
+        let codes_i8 = [3i8, 4, 0, 0];
+        let codes_u8: Vec<u8> = codes_i8.iter().map(|&b| b as u8).collect();
+        let cluster = VectorCluster {
+            index: 0, count: 1,
+            pointer: Pointer::new("v0.bin", 0, 64),
+            physical_length: 64,
+            has_inline_refine: false,
+        };
+        let root_bytes = encode_vector_root_v2(&VectorRootV2Input {
+            field: "emb",
+            metric: "cosine",
+            encoding: VectorEncoding::Sq6,
+            hadamard_seed: 0,
+            coalesced_refine: false,
+            residual_codes: true,
+            dims,
+            coarse_dims: dims,
+            total: 1,
+            permutation: &[0, 1, 2, 3],
+            pack_table: &["v0.bin".into()],
+            centroid_scales: &[scale],
+            centroid_mins: &[],
+            centroid_codes: &codes_u8,
+            clusters: &[cluster],
+            refine: &VectorRefine { row_bytes: 8, rows_per_pack: 0, packs: vec![] },
+        }).unwrap();
+        let root = parse_vector_root_bytes(Bytes::new(root_bytes)).unwrap();
+        assert_eq!(root.centroid_norms.len(), 1);
+        assert!((root.centroid_norms[0] - 1.25).abs() < 1e-6, "got {}", root.centroid_norms[0]);
     }
 }

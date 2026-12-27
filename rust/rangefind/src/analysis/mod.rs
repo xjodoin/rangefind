@@ -325,17 +325,6 @@ fn bigram_tokens(run: &str, out: &mut Vec<String>) {
         token.push(pair[1]);
         out.push(token);
     }
-    // Unigram fallback alongside bigrams for 1-char lookups inside compounds
-    // (bounded to avoid blowing up query term budgets on long passages).
-    if chars.len() <= 8 {
-        for &ch in &chars {
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            if !out.iter().any(|existing| existing == s) {
-                out.push(s.to_owned());
-            }
-        }
-    }
 }
 
 fn is_single_digit(value: &str) -> bool {
@@ -786,6 +775,7 @@ impl Analyzer {
                         ranges.push([offset, offset + chars[0].len_utf16()]);
                     }
                 } else {
+                    let before = ranges.len();
                     let mut char_offset = offset;
                     let mut pair = String::with_capacity(8);
                     for i in 0..chars.len() - 1 {
@@ -801,6 +791,17 @@ impl Analyzer {
                             }
                         }
                         char_offset += chars[i].len_utf16();
+                    }
+                    if ranges.len() == before {
+                        let mut char_offset = offset;
+                        let mut buffer = [0u8; 4];
+                        for &ch in &chars {
+                            let len16 = ch.len_utf16();
+                            if term_set.contains(ch.encode_utf8(&mut buffer)) {
+                                ranges.push([char_offset, char_offset + len16]);
+                            }
+                            char_offset += len16;
+                        }
                     }
                 }
                 offset += len16(run);
@@ -845,7 +846,8 @@ mod tests {
     fn default_profile_tokenizes() {
         let analyzer = default_analyzer();
         assert_eq!(analyzer.tokenize("The quick brown foxes", "", true), vec!["quick", "brown", "fox"]);
-        assert_eq!(analyzer.tokenize("東京都", "", true), vec!["東京", "京都", "東", "京", "都"]);
+        assert_eq!(analyzer.tokenize("東京都", "", true), vec!["東京", "京都"]);
+        assert_eq!(analyzer.tokenize("橋", "", true), vec!["橋"]);
         assert_eq!(analyzer.detect_language("les chats et les chiens"), "fr");
     }
 

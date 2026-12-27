@@ -462,7 +462,8 @@ impl PostingSegment {
             prev.truncate(prefix_len.min(prev.len()));
             prev.extend_from_slice(suffix);
             let term = String::from_utf8_lossy(&prev).into_owned();
-            if let Some(cached) = v7.parsed_cache.borrow().get(&term).cloned() {
+            let cached = v7.parsed_cache.borrow().get(&term).cloned();
+            if let Some(cached) = cached {
                 out.push((term, cached));
             } else if let Ok(entry) = parse_term_entry_v7(&self.bytes, v7, idx) {
                 let rc = Rc::new(entry);

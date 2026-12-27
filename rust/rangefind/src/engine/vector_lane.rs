@@ -21,7 +21,7 @@ use crate::pointer::{group_ranges, Pointer};
 use crate::rt::{join2, PromiseCache};
 use crate::util::json::{num, num_or, string_or_empty, to_number, truthy, NULL};
 use crate::vector::{
-    apply_permutation, decode_vector_cluster_page_bytes, dot_f32_sq4_slice, dot_int8, dot_int8_bytes,
+    apply_permutation, decode_vector_cluster_page_bytes, dot_f32_sq4_slice, dot_f32_sq6_slice, dot_int8, dot_int8_bytes,
     normalized_query_vector, parse_vector_root_bytes, sign_flip_fwht, VectorClusterPage, VectorEncoding, VectorRoot,
 };
 
@@ -161,9 +161,9 @@ impl IndexEngine {
         let refine = get("refine") != &Value::Bool(false);
 
         let stride = root.centroid_stride();
-        let mut centroid_order: Vec<(usize, f64)> = (0..root.cluster_count)
+        let mut centroid_order: Vec<(usize, f64, f64)> = (0..root.cluster_count)
             .map(|c| {
-                let score = match root.encoding {
+                let score = match root.centroid_encoding() {
                     VectorEncoding::Int8 => {
                         dot_int8(&query, root.centroid_codes(), c * dims, dims, root.centroid_scales[c] as f64)
                     }
@@ -172,12 +172,25 @@ impl IndexEngine {
                         let packed = &root.centroid_codes_bytes[start..start + stride];
                         dot_f32_sq4_slice(&query, packed, root.centroid_scales[c], root.centroid_mins[c]) as f64
                     }
+                    VectorEncoding::Sq6 => {
+                        let start = c * stride;
+                        let packed = &root.centroid_codes_bytes[start..start + stride];
+                        dot_f32_sq6_slice(&query, packed, root.centroid_scales[c], root.centroid_mins[c]) as f64
+                    }
                 };
-                (c, score)
+                // Rank unnormalized `raw_mean` centroids by cosine (`score / ||mu||`)
+                // while keeping the exact unnormalized `score` for unbiased residuals.
+                let rank_score = if root.residual_codes {
+                    let norm = root.centroid_norms.get(c).copied().unwrap_or(1.0) as f64;
+                    if norm > 1e-9 { score / norm } else { score }
+                } else {
+                    score
+                };
+                (c, score, rank_score)
             })
             .collect();
-        // Sort centroids only as needed; full list is tiny, unstable sort is fast.
-        centroid_order.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort centroids descending by cosine rank score.
+        centroid_order.sort_unstable_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
 
         let state = self.vector_state();
         let verify = self.verify_checksums;
@@ -195,13 +208,13 @@ impl IndexEngine {
         // Dynamic over-probe loop when an in-scan filter is active!
         loop {
             let mut items: Vec<((String, usize), Pointer)> = Vec::new();
-            let mut batch_clusters = Vec::new();
-            for &(c, _) in &centroid_order[probed_end..current_target] {
+            let mut batch_clusters: Vec<(usize, f64)> = Vec::new();
+            for &(c, centroid_score, _) in &centroid_order[probed_end..current_target] {
                 let Some(cluster) = root.clusters.get(c) else { continue };
                 if !seen_clusters.insert(cluster.index) {
                     continue;
                 }
-                batch_clusters.push(cluster.index);
+                batch_clusters.push((cluster.index, centroid_score));
                 items.push(((meta.name.clone(), cluster.index), cluster.pointer.clone()));
             }
             probed_end = current_target;
@@ -220,7 +233,7 @@ impl IndexEngine {
                     )
                     .await?;
                 pages_fetched += page_stats.fetched;
-                for index in batch_clusters {
+                for (index, centroid_score) in batch_clusters {
                     let key = (meta.name.clone(), index);
                     let promise = state.pages.get(&key).ok_or_else(|| Error::new("vector cluster page missing"))?;
                     let page = promise.await?;
@@ -235,7 +248,7 @@ impl IndexEngine {
                             }
                         }
                         scanned += 1;
-                        let score = match page.encoding {
+                        let raw_score = match page.encoding {
                             VectorEncoding::Int8 => {
                                 dot_int8(&query, page.codes(), i * page.coarse_dims, page.coarse_dims, page.scales[i] as f64)
                             }
@@ -244,7 +257,13 @@ impl IndexEngine {
                                 let packed = &page.codes_bytes[start..start + p_stride];
                                 dot_f32_sq4_slice(&query, packed, page.scales[i], page.mins[i]) as f64
                             }
+                            VectorEncoding::Sq6 => {
+                                let start = i * p_stride;
+                                let packed = &page.codes_bytes[start..start + p_stride];
+                                dot_f32_sq6_slice(&query, packed, page.scales[i], page.mins[i]) as f64
+                            }
                         };
+                        let score = if root.residual_codes { centroid_score + raw_score } else { raw_score };
                         candidates.push((doc_u as i32, page.ordinals[i], score, has_inline.then_some((p_slot, i))));
                     }
                     loaded_pages.push(page);

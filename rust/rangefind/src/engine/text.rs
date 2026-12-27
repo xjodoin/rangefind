@@ -1018,7 +1018,7 @@ impl IndexEngine {
         // Fast path: DAAT Block-Max WAND (BMW) for doc-ID-ordered v7 segments!
         if !entries.is_empty() && entries.iter().all(|h| h.entry.is_v7 && !h.entry.external) {
             if let Some(response) = self
-                .run_bmw_text_search(request, &entries, &base_set, block_plan.as_ref(), doc_plan.as_ref(), deferred_plan.as_ref(), candidate_k)
+                .run_bmw_text_search(request, &entries, &base_set, block_plan.as_ref(), doc_plan.as_ref(), deferred_plan.as_ref(), candidate_k, min_should_match)
                 .await?
             {
                 return Ok(response);
@@ -2030,8 +2030,22 @@ pub fn execute_bmw<'a>(
     top_k: usize,
     coord_bonus: i64,
     block_plan: Option<&BlockFilterPlan>,
+    doc_accept: impl FnMut(i32) -> bool,
+) -> (Vec<(i32, i64)>, usize, usize) {
+    execute_bmw_with_min_hits(items, top_k, coord_bonus, 1, block_plan, doc_accept)
+}
+
+/// Same as [`execute_bmw`], additionally enforcing that at least `min_hits`
+/// distinct base query terms match each returned document.
+pub fn execute_bmw_with_min_hits<'a>(
+    items: &[(&'a postings::PostingSegment, &'a TermEntry, bool, bool)],
+    top_k: usize,
+    coord_bonus: i64,
+    min_hits: usize,
+    block_plan: Option<&BlockFilterPlan>,
     mut doc_accept: impl FnMut(i32) -> bool,
 ) -> (Vec<(i32, i64)>, usize, usize) {
+    let required_hits = min_hits.max(1) as u32;
     if items.is_empty() || top_k == 0 {
         return (Vec::new(), 0, 0);
     }
@@ -2151,8 +2165,8 @@ pub fn execute_bmw<'a>(
                 cursors[ci].next(block_plan);
             }
         }
-        // Ignore pure-bonus docs with zero base hits!
-        if base_hits == 0 {
+        // Require the configured quorum of base terms!
+        if base_hits < required_hits {
             continue;
         }
         let doc_i32 = pivot_doc as i32;
@@ -2192,6 +2206,7 @@ impl IndexEngine {
         doc_plan: Option<&DocFilterPlan>,
         deferred_plan: Option<&DocFilterPlan>,
         candidate_k: f64,
+        min_should_match: usize,
     ) -> Result<Option<Value>> {
         let base_count = entries.iter().filter(|h| base_set.contains(h.term.as_str())).count();
         if base_count == 0 {
@@ -2236,7 +2251,7 @@ impl IndexEngine {
             return Ok(None);
         }
 
-        let (top, skipped, decoded) = execute_bmw(&items, k, coord_bonus, block_plan, |doc| {
+        let (top, skipped, decoded) = execute_bmw_with_min_hits(&items, k, coord_bonus, min_should_match, block_plan, |doc| {
             match &roaring_filter {
                 Some(rb) => rb.contains(doc as u32),
                 None => true,

@@ -600,17 +600,16 @@ pub(super) fn required_term_hits(base: &[String]) -> usize {
     min_should_match_for(lexical_terms(base).len())
 }
 
-/// Progressive soft-OR `minShouldMatchFor`:
-/// - For `<= 4` terms, returns `1` so partial matches never drop to 0 hits;
-///   coordination boost + BM25F naturally ranks all-term matches first!
-/// - For `> 4` terms, requires `count - count / 2` (50%+) initially; the text
-///   engine relaxes progressively down to `1` if zero hits match.
+/// Precision-first `minShouldMatchFor`:
+/// - For `<= 4` terms, requires all base terms so short multi-word queries
+///   (`"Radio France"`, `"static search"`) keep crisp precision and exact counts.
+/// - For `> 4` terms, requires `count - count / 2` (50%+).
 #[inline]
 pub fn min_should_match_for(count: usize) -> usize {
     if count == 0 {
         0
     } else if count <= 4 {
-        1
+        count
     } else {
         (count - count / 2).max(1)
     }

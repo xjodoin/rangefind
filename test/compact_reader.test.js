@@ -363,7 +363,7 @@ test("compactReader rejects SHA-256 mismatch even with parallel decompression", 
   await assert.rejects(read({ q: "search" }), /checksum|digest|corrupt|invalid/i);
 });
 
-test("createSearch with allowCompact:true stays zero-WASM and falls back in parallel to manifest.json", async () => {
+test("createSearch with allowCompact:true stays zero-WASM and fetches only manifest.min.json", async () => {
   const fx = makeFixture({ useInitialResults: true });
   const engine = await createSearch({ baseUrl: "https://idx.test/", allowCompact: true, fetch: fx.customFetch });
   try {
@@ -371,7 +371,22 @@ test("createSearch with allowCompact:true stays zero-WASM and falls back in para
     assert.equal(res.total, 6);
     assert.equal(res.stats.plannerLane, "browserText");
     assert.ok(res.results[0].highlights?.body);
-    // Both manifest.min.json and manifest.json were fired in parallel during open.
+    assert.ok(fx.requests.some(r => r.url.endsWith("/manifest.min.json")));
+    assert.equal(fx.requests.some(r => r.url.endsWith("/manifest.json")), false);
+  } finally {
+    engine.close();
+  }
+});
+
+test("createSearch falls back to manifest.json when manifest.min.json returns 404", async () => {
+  const fx = makeFixture({ useInitialResults: true });
+  fx.files.set("https://idx.test/manifest.json", fx.files.get("https://idx.test/manifest.min.json"));
+  fx.files.delete("https://idx.test/manifest.min.json");
+  const engine = await createSearch({ baseUrl: "https://idx.test/", allowCompact: true, fetch: fx.customFetch });
+  try {
+    const res = await engine.search({ q: "search" });
+    assert.equal(res.total, 6);
+    assert.equal(res.stats.plannerLane, "browserText");
     assert.ok(fx.requests.some(r => r.url.endsWith("/manifest.min.json")));
     assert.ok(fx.requests.some(r => r.url.endsWith("/manifest.json")));
   } finally {

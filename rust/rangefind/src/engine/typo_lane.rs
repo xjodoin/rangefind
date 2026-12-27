@@ -500,18 +500,151 @@ impl IndexEngine {
         }
         let runtime = &config.options;
         let max_edits = typo_max_edits_for(scoring, runtime);
-        // Fast 1-RTT path: SymSpell `rftypo-v2` index when shipped!
-        if let Some(symspell) = self.load_typo_index_v2().await? {
-            let mut hits = symspell.lookup(scoring, max_edits, runtime.max_token_candidates as usize);
-            if hits.is_empty() && token != scoring {
-                hits = symspell.lookup(token, max_edits, runtime.max_token_candidates as usize);
+        let mut candidates: Vec<TypoCandidate> = Vec::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        let insert_candidate = |candidates: &mut Vec<TypoCandidate>, positions: &mut HashMap<String, usize>, candidate: TypoCandidate| {
+            match positions.get(&candidate.term) {
+                Some(&position) => {
+                    let previous = &candidates[position];
+                    if candidate.score > previous.score || (candidate.score == previous.score && candidate.df > previous.df) {
+                        candidates[position] = candidate;
+                    }
+                }
+                None => {
+                    positions.insert(candidate.term.clone(), candidates.len());
+                    candidates.push(candidate);
+                }
             }
-            let candidates: Vec<TypoCandidate> = hits
-                .into_iter()
-                .map(|h| TypoCandidate { surface: h.term.clone(), term: h.term, df: h.df as f64, distance: h.distance, score: h.score })
+        };
+        let sort_candidates = |candidates: &mut Vec<TypoCandidate>| {
+            candidates.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.distance.cmp(&b.distance))
+                    .then_with(|| b.df.partial_cmp(&a.df).unwrap_or(Ordering::Equal))
+                    .then_with(|| locale_compare(&a.term, &b.term))
+            });
+        };
+
+        // Generate 1-edit adjacent character transpositions AND position-1 single-char
+        // insertions of `scoring`, stemming them through the analyzer languages so
+        // asymmetric stemming (e.g. FR `rouelttes` -> `roueltt` vs `roulettes` -> `roulet`)
+        // and rare `pos1_del` omissions (`vrhaegen` -> `verhaegen`, `vgenere` -> `vigenere`)
+        // resolve as exact distance-1 edits.
+        let mut direct_edit_stems: Vec<(String, String)> = Vec::new();
+        let mut seen_direct: HashSet<String> = HashSet::new();
+        let scoring_chars: Vec<char> = scoring.chars().collect();
+        if scoring_chars.len() >= 2 && scoring_chars.len() <= 32 {
+            let mut langs: Vec<&str> = self.analyzer.languages.iter().map(String::as_str).collect();
+            if langs.is_empty() && !self.analyzer.primary.is_empty() {
+                langs.push(self.analyzer.primary.as_str());
+            }
+            let mut add_variant = |variant: &str| {
+                for &lang in &langs {
+                    for stemmed in self.analyzer.tokenize(variant, lang, false) {
+                        if stemmed == token || stemmed.is_empty() || !is_typo_correction_token(&stemmed) {
+                            continue;
+                        }
+                        if seen_direct.insert(stemmed.clone()) {
+                            direct_edit_stems.push((stemmed, variant.to_owned()));
+                        }
+                    }
+                }
+            };
+            for i in 0..scoring_chars.len() - 1 {
+                if scoring_chars[i] == scoring_chars[i + 1] {
+                    continue;
+                }
+                let mut swapped = scoring_chars.clone();
+                swapped.swap(i, i + 1);
+                let tr: String = swapped.into_iter().collect();
+                add_variant(&tr);
+            }
+            if scoring_chars.len() >= 3 && scoring_chars.len() <= 31 {
+                let mut ins = String::with_capacity(scoring.len() + 2);
+                for ch in ['e', 'a', 'i', 'o', 'u', 'r', 'h', 'l', 'n', 's'] {
+                    ins.clear();
+                    ins.push(scoring_chars[0]);
+                    ins.push(ch);
+                    for &c in &scoring_chars[1..] {
+                        ins.push(c);
+                    }
+                    add_variant(&ins);
+                }
+            }
+        }
+
+        // Fast 1-RTT path: SymSpell `rftypo-v2` index when shipped!
+        let mut found_direct_in_symspell = false;
+        if let Some(symspell) = self.load_typo_index_v2().await? {
+            // Check stemmed 1-edit transpositions and position-1 insertions in O(log B).
+            for (stemmed, var_raw) in &direct_edit_stems {
+                if let Some(df) = symspell.exact_df(stemmed) {
+                    found_direct_in_symspell = true;
+                    let score = main_index_typo_candidate_score(scoring, var_raw, df as f64, 1.0);
+                    insert_candidate(
+                        &mut candidates,
+                        &mut positions,
+                        TypoCandidate { surface: var_raw.clone(), term: stemmed.clone(), df: df as f64, distance: 1, score },
+                    );
+                }
+            }
+            // `rftypo-v2` stores stemmed index terms (`token`); also probe raw (`scoring`)
+            // when distinct so both stemmed and unstemmed entries are found.
+            let mut hits = symspell.lookup(token, max_edits, runtime.max_token_candidates as usize);
+            if scoring != token {
+                for hit in symspell.lookup(scoring, max_edits, runtime.max_token_candidates as usize) {
+                    if let Some(existing) = hits.iter_mut().find(|h| h.term == hit.term) {
+                        if hit.score > existing.score {
+                            *existing = hit;
+                        }
+                    } else {
+                        hits.push(hit);
+                    }
+                }
+            }
+            for h in hits {
+                insert_candidate(
+                    &mut candidates,
+                    &mut positions,
+                    TypoCandidate { surface: h.term.clone(), term: h.term, df: h.df as f64, distance: h.distance, score: h.score },
+                );
+            }
+            sort_candidates(&mut candidates);
+            if found_direct_in_symspell && candidates.iter().any(|c| c.distance == 1 && c.score >= 0.5) {
+                candidates.truncate(runtime.max_token_candidates as usize);
+                debug.candidates += candidates.len();
+                return Ok(candidates);
+            }
+        }
+        // Before full shard scanning, probe any un-hit direct-edit stems in one batch.
+        if !direct_edit_stems.is_empty() {
+            let missing_stems: Vec<String> = direct_edit_stems
+                .iter()
+                .filter(|(stemmed, _)| !positions.contains_key(stemmed))
+                .map(|(stemmed, _)| stemmed.clone())
                 .collect();
-            debug.candidates += candidates.len();
-            return Ok(candidates);
+            if !missing_stems.is_empty() {
+                let raw_by_stem: HashMap<&str, &str> =
+                    direct_edit_stems.iter().map(|(s, r)| (s.as_str(), r.as_str())).collect();
+                for hit in self.term_entries(&missing_stems).await? {
+                    let df = hit.entry.df as f64;
+                    let var_raw = raw_by_stem.get(hit.term.as_str()).copied().unwrap_or(hit.term.as_str());
+                    let score = main_index_typo_candidate_score(scoring, var_raw, df, 1.0);
+                    insert_candidate(
+                        &mut candidates,
+                        &mut positions,
+                        TypoCandidate { surface: var_raw.to_owned(), term: hit.term, df, distance: 1, score },
+                    );
+                }
+                sort_candidates(&mut candidates);
+                if candidates.iter().any(|c| c.distance == 1 && c.score >= 0.5) {
+                    candidates.truncate(runtime.max_token_candidates as usize);
+                    debug.candidates += candidates.len();
+                    return Ok(candidates);
+                }
+            }
         }
         let probe_options = MainIndexTypoOptions { max_shard_lookups: (runtime.max_shard_lookups * 2).max(24), ..runtime.clone() };
         let probes = main_index_typo_probe_values(raw, token, &probe_options);
@@ -540,8 +673,6 @@ impl IndexEngine {
         let scoring_first = scoring.encode_utf16().next();
         let mut surface_path = traversal::Traversal::new(scoring, max_edits);
         let mut token_path = (token != scoring).then(|| traversal::Traversal::new(token, max_edits));
-        let mut candidates: Vec<TypoCandidate> = Vec::new();
-        let mut positions: HashMap<String, usize> = HashMap::new();
         for (shard, _) in &by_shard {
             debug.shards.insert(shard.clone());
             let Some((_, data)) = loaded.iter().find(|(name, _)| name == shard) else { continue };

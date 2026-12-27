@@ -574,7 +574,7 @@ pub fn main_index_typo_candidate_score(token: &str, surface: &str, df: f64, dist
         + same_first
         + same_last
         + kb_bonus
-        - distance * 2.8
+        - distance * 2.15
         - len_ratio_penalty
 }
 
@@ -612,7 +612,7 @@ fn push_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-fn generate_deletes(chars: &[char], max_edits: u8, out: &mut FxHashSet<u64>) {
+fn generate_deletes(chars: &[char], max_edits: u8, out: &mut FxHashSet<u32>) {
     if chars.is_empty() || max_edits == 0 {
         return;
     }
@@ -628,7 +628,7 @@ fn generate_deletes(chars: &[char], max_edits: u8, out: &mut FxHashSet<u64>) {
             for (j, &c) in word.iter().enumerate() {
                 if j != i { buf.push(c); }
             }
-            out.insert(xxh3_64(buf.as_bytes()));
+            out.insert(xxh3_64(buf.as_bytes()) as u32);
             if depth + 1 < max_edits && word.len() - 1 > 2 {
                 let next: Vec<char> = word.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, &c)| c).collect();
                 if seen.insert(next.clone()) {
@@ -644,7 +644,7 @@ fn generate_deletes(chars: &[char], max_edits: u8, out: &mut FxHashSet<u64>) {
 pub fn encode_typo_index_v2(terms: &[(String, u32)], max_delete_edits: u8) -> Vec<u8> {
     let mut terms_data = Vec::new();
     let mut term_offsets = Vec::with_capacity(terms.len());
-    let mut index_map: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+    let mut index_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
     let mut dels = FxHashSet::default();
 
     for (tid, (term, df)) in terms.iter().enumerate() {
@@ -655,7 +655,7 @@ pub fn encode_typo_index_v2(terms: &[(String, u32)], max_delete_edits: u8) -> Ve
 
         dels.clear();
         // Also index exact term hash for 1-edit deletion queries where query drops a char.
-        dels.insert(xxh3_64(term.as_bytes()));
+        dels.insert(xxh3_64(term.as_bytes()) as u32);
         let chars: Vec<char> = term.chars().collect();
         let effective = if chars.len() >= 6 { max_delete_edits.min(2) } else { max_delete_edits.min(1) };
         if chars.len() >= 3 {
@@ -671,7 +671,7 @@ pub fn encode_typo_index_v2(terms: &[(String, u32)], max_delete_edits: u8) -> Ve
     }
 
     // Sort buckets by hash for zero-alloc binary search over `Bytes`.
-    let mut buckets: Vec<(u64, Vec<u32>)> = index_map.into_iter().collect();
+    let mut buckets: Vec<(u32, Vec<u32>)> = index_map.into_iter().collect();
     buckets.sort_unstable_by_key(|(h, _)| *h);
     let bucket_count = buckets.len();
 
@@ -695,7 +695,7 @@ pub fn encode_typo_index_v2(terms: &[(String, u32)], max_delete_edits: u8) -> Ve
     let term_offsets_pos = header_len;
     let terms_data_pos = term_offsets_pos + term_offsets.len() * 4;
     let hashes_pos = terms_data_pos + terms_data.len();
-    let posting_offsets_pos = hashes_pos + bucket_count * 8;
+    let posting_offsets_pos = hashes_pos + bucket_count * 4;
     let postings_data_pos = posting_offsets_pos + posting_offsets.len() * 4;
 
     let mut out = Vec::with_capacity(postings_data_pos + postings_data.len());
@@ -730,7 +730,7 @@ pub fn parse_typo_index_v2(bytes: Bytes) -> Result<TypoIndexV2> {
     let terms_data_pos = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
     let hashes_pos = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
     let term_offsets_pos = 24usize;
-    let posting_offsets_pos = hashes_pos.saturating_add(bucket_count.saturating_mul(8));
+    let posting_offsets_pos = hashes_pos.saturating_add(bucket_count.saturating_mul(4));
     let postings_data_pos = posting_offsets_pos.saturating_add(bucket_count.saturating_add(1).saturating_mul(4));
     if term_offsets_pos + term_count * 4 > terms_data_pos
         || terms_data_pos > hashes_pos
@@ -764,12 +764,12 @@ impl TypoIndexV2 {
         Some((df, text))
     }
 
-    fn lookup_hash(&self, hash: u64, out: &mut FxHashSet<u32>) {
+    fn lookup_hash(&self, hash: u32, out: &mut FxHashSet<u32>) {
         let (mut lo, mut hi) = (0usize, self.bucket_count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let at = self.hashes_pos + mid * 8;
-            let h = u64::from_le_bytes(self.bytes[at..at + 8].try_into().unwrap());
+            let at = self.hashes_pos + mid * 4;
+            let h = u32::from_le_bytes(self.bytes[at..at + 4].try_into().unwrap());
             match h.cmp(&hash) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -789,6 +789,20 @@ impl TypoIndexV2 {
         }
     }
 
+    /// Exact-term lookup in O(log B) using the indexed exact-term hash bucket.
+    pub fn exact_df(&self, term: &str) -> Option<u32> {
+        let mut ids = FxHashSet::default();
+        self.lookup_hash(xxh3_64(term.as_bytes()) as u32, &mut ids);
+        for tid in ids {
+            if let Some((df, t)) = self.read_term(tid as usize) {
+                if t == term {
+                    return Some(df);
+                }
+            }
+        }
+        None
+    }
+
     /// 1-RTT SymSpell lookup returning top candidate corrections ranked by
     /// edit distance + keyboard proximity + length ratio + `ln_1p(df)`.
     pub fn lookup(&self, query: &str, max_edits: u32, max_results: usize) -> Vec<TypoLookupHit> {
@@ -796,7 +810,7 @@ impl TypoIndexV2 {
         let budget = max_edits.min(self.max_delete_edits as u32);
         let effective_edits = if q_len >= 6 { budget } else { budget.min(1) };
         let mut hashes = FxHashSet::default();
-        hashes.insert(xxh3_64(query.as_bytes()));
+        hashes.insert(xxh3_64(query.as_bytes()) as u32);
         let chars: Vec<char> = query.chars().collect();
         generate_deletes(&chars, effective_edits as u8, &mut hashes);
 
