@@ -7,16 +7,40 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HASH_FILE = ".rangefind-build-hash";
 const BIN_NAME = process.platform === "win32" ? "rangefind-build.exe" : "rangefind-build";
+const PLATFORM_CLI_PKGS = {
+  "darwin-arm64": "@rangefind/cli-darwin-arm64",
+  "darwin-x64": "@rangefind/cli-darwin-x64",
+  "linux-x64": "@rangefind/cli-linux-x64-gnu",
+  "linux-arm64": "@rangefind/cli-linux-arm64-gnu",
+  "win32-x64": "@rangefind/cli-win32-x64-msvc"
+};
+
+function resolvePrebuiltCliBinary(startDir) {
+  const pkg = PLATFORM_CLI_PKGS[`${process.platform}-${process.arch}`];
+  if (!pkg) return null;
+  try {
+    const req = createRequire(join(resolve(startDir), "package.json"));
+    const pkgJson = req.resolve(`${pkg}/package.json`);
+    const bin = join(dirname(pkgJson), "bin", BIN_NAME);
+    if (existsSync(bin)) return bin;
+  } catch {
+    // Optional prebuilt platform package is not installed.
+  }
+  return null;
+}
 
 export function findRangefindBuild({ builderPath, startDir = process.cwd() } = {}) {
   const candidates = [];
   if (builderPath) candidates.push(builderPath);
   if (process.env.RANGEFIND_BUILD_BIN) candidates.push(process.env.RANGEFIND_BUILD_BIN);
+  const prebuilt = resolvePrebuiltCliBinary(startDir);
+  if (prebuilt) candidates.push(prebuilt);
 
   let dir = resolve(startDir);
   for (;;) {

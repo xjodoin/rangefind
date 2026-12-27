@@ -15,11 +15,33 @@ const { pathToFileURL } = require("node:url");
 
 const HASH_FILE = ".rangefind-build-hash";
 const BIN_NAME = process.platform === "win32" ? "rangefind-build.exe" : "rangefind-build";
+const PLATFORM_CLI_PKGS = {
+  "darwin-arm64": "@rangefind/cli-darwin-arm64",
+  "darwin-x64": "@rangefind/cli-darwin-x64",
+  "linux-x64": "@rangefind/cli-linux-x64-gnu",
+  "linux-arm64": "@rangefind/cli-linux-arm64-gnu",
+  "win32-x64": "@rangefind/cli-win32-x64-msvc"
+};
+
+function resolvePrebuiltCliBinary(startDir) {
+  const pkg = PLATFORM_CLI_PKGS[`${process.platform}-${process.arch}`];
+  if (!pkg) return null;
+  try {
+    const pkgJson = require.resolve(`${pkg}/package.json`, { paths: [path.resolve(startDir), __dirname] });
+    const bin = path.join(path.dirname(pkgJson), "bin", BIN_NAME);
+    if (fs.existsSync(bin)) return bin;
+  } catch {
+    // Optional prebuilt platform package is not installed.
+  }
+  return null;
+}
 
 function findRangefindBuild({ builderPath, startDir = process.cwd() } = {}) {
   const candidates = [];
   if (builderPath) candidates.push(builderPath);
   if (process.env.RANGEFIND_BUILD_BIN) candidates.push(process.env.RANGEFIND_BUILD_BIN);
+  const prebuilt = resolvePrebuiltCliBinary(startDir);
+  if (prebuilt) candidates.push(prebuilt);
 
   let dir = path.resolve(startDir);
   for (;;) {

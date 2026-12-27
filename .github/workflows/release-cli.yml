@@ -1,0 +1,129 @@
+name: Release CLI binaries
+
+# Builds prebuilt rangefind-build and rangefind-rs binaries for 5 platforms
+# and publishes @rangefind/cli-* optionalDependencies + rangefind-cli via
+# npm Trusted Publishing (OIDC).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and assemble packages without publishing to npm"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: build (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            exe: ""
+          - id: darwin-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            exe: ""
+          - id: linux-x64-gnu
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+          - id: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            exe: ""
+          - id: win32-x64-msvc
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          key: cli-${{ matrix.id }}
+      - name: Build rangefind-build and rangefind-rs
+        shell: bash
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --manifest-path rust/builder/Cargo.toml --bin rangefind-build
+          cargo build --release --locked --target "${{ matrix.target }}" --manifest-path rust/rangefind/Cargo.toml --bin rangefind-rs
+          mkdir -p "cli-artifacts/${{ matrix.id }}"
+          cp "rust/builder/target/${{ matrix.target }}/release/rangefind-build${{ matrix.exe }}" "cli-artifacts/${{ matrix.id }}/"
+          cp "rust/target/${{ matrix.target }}/release/rangefind-rs${{ matrix.exe }}" "cli-artifacts/${{ matrix.id }}/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.id }}
+          path: cli-artifacts/${{ matrix.id }}/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: cli-*
+      - name: Flatten artifact directories
+        run: |
+          mkdir -p flat-artifacts
+          for dir in artifacts/cli-*; do
+            id="${dir#artifacts/cli-}"
+            mkdir -p "flat-artifacts/$id"
+            cp "$dir"/* "flat-artifacts/$id/"
+          done
+      - name: Assemble platform packages
+        run: |
+          VERSION="$(node -p "require('./packages/rangefind-cli/package.json').version")"
+          node packages/rangefind-cli/scripts/prepare_platform_packages.mjs \
+            --artifacts-dir flat-artifacts \
+            --out-dir dist-cli \
+            --version "$VERSION"
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./packages/rangefind-cli/package.json').version")"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "Release tag ($TAG) does not match rangefind-cli version ($PKG)"
+            exit 1
+          fi
+      - run: npm test --workspace rangefind-cli
+      - name: Publish @rangefind/cli-* and rangefind-cli
+        if: github.event_name == 'release' || inputs.dry_run == false
+        run: |
+          npm install -g npm@latest
+          VERSION="$(node -p "require('./packages/rangefind-cli/package.json').version")"
+          for dir in dist-cli/*; do
+            NAME="$(node -p "require('./$dir/package.json').name")"
+            if npm view "$NAME@$VERSION" version --prefer-online >/dev/null 2>&1; then
+              echo "Already published $NAME@$VERSION"
+              continue
+            fi
+            (cd "$dir" && npm publish --provenance --access public)
+          done
+          if npm view "rangefind-cli@$VERSION" version --prefer-online >/dev/null 2>&1; then
+            echo "Already published rangefind-cli@$VERSION"
+          else
+            (cd packages/rangefind-cli && npm publish --provenance --access public)
+          fi

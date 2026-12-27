@@ -1,0 +1,51 @@
+{
+  "name": "rangefind-cli",
+  "version": "1.7.1",
+  "description": "Zero-Rust prebuilt CLI wrapper for rangefind-build and rangefind-rs across macOS, Linux, and Windows.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Xavier Jodoin <xavier@jodoin.me> (https://xavierjodoin.com/)",
+  "homepage": "https://rangefind.dev/docs/cli-mcp/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xjodoin/rangefind.git",
+    "directory": "packages/rangefind-cli"
+  },
+  "bugs": {
+    "url": "https://github.com/xjodoin/rangefind/issues"
+  },
+  "keywords": [
+    "rangefind",
+    "static-search",
+    "cli",
+    "search-index",
+    "bm25",
+    "vector-search"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "rangefind-cli": "./bin/rangefind-cli.js",
+    "rangefind-build": "./bin/rangefind-build.js",
+    "rangefind-rs": "./bin/rangefind-rs.js"
+  },
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "bin/",
+    "index.js",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@rangefind/cli-darwin-arm64": "1.7.1",
+    "@rangefind/cli-darwin-x64": "1.7.1",
+    "@rangefind/cli-linux-x64-gnu": "1.7.1",
+    "@rangefind/cli-linux-arm64-gnu": "1.7.1",
+    "@rangefind/cli-win32-x64-msvc": "1.7.1"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
