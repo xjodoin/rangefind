@@ -542,8 +542,13 @@ impl IndexEngine {
                 |key, pointer, slice| {
                     let inflated = inflate_object(&slice, pointer, &format!("posting block {}", key.1), verify)?;
                     let entry = &owners[key];
-                    let codec = entry.blocks[key.1].codec;
-                    Ok(Rc::new(postings::decode_posting_bytes(&inflated, codec)))
+                    let block = &entry.blocks[key.1];
+                    let rows = if block.codec == postings::BlockCodec::Bp128 {
+                        postings::decode_bp128_rows(&inflated, block)
+                    } else {
+                        postings::decode_posting_bytes(&inflated, block.codec)
+                    };
+                    Ok(Rc::new(rows))
                 },
             )
             .await?;
@@ -563,7 +568,7 @@ impl IndexEngine {
         // evicted the key. Load it once more so the real error surfaces
         // instead of the block reading as empty.
         let verify = self.verify_checksums;
-        let codec = block.codec;
+        let block = block.clone();
         let (_, observed) = self
             .load_batch_observed(
                 &self.external_blocks,
@@ -572,7 +577,12 @@ impl IndexEngine {
                 |pack| self.url(&format!("terms/block-packs/{pack}")),
                 |key, pointer, slice| {
                     let inflated = inflate_object(&slice, pointer, &format!("posting block {}", key.1), verify)?;
-                    Ok(Rc::new(postings::decode_posting_bytes(&inflated, codec)))
+                    let rows = if block.codec == postings::BlockCodec::Bp128 {
+                        postings::decode_bp128_rows(&inflated, &block)
+                    } else {
+                        postings::decode_posting_bytes(&inflated, block.codec)
+                    };
+                    Ok(Rc::new(rows))
                 },
             )
             .await?;
@@ -719,7 +729,12 @@ impl IndexEngine {
                 out.push((block_index, found, scanned));
             } else if let Some(bytes) = self.external_block_bytes.get(&key).or(snap_bytes).or_else(observed_bytes) {
                 let bytes = bytes.await?;
-                let (found, scanned) = postings::lookup_posting_bytes(&bytes, candidates, hit.entry.blocks[block_index].codec);
+                let block = &hit.entry.blocks[block_index];
+                let (found, scanned) = if block.codec == postings::BlockCodec::Bp128 {
+                    postings::lookup_bp128(&bytes, block, candidates)
+                } else {
+                    postings::lookup_posting_bytes(&bytes, candidates, block.codec)
+                };
                 out.push((block_index, found, scanned));
             } else {
                 out.push((block_index, Vec::new(), 0));

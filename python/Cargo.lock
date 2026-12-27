@@ -360,7 +360,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rangefind"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "rangefind-build"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "rangefind-py"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "pyo3",
  "rangefind",

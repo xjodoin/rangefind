@@ -253,22 +253,22 @@ fn resolve_templates(doc: &mut Map<String, Value>, flags: u8) -> Result<()> {
         }
         if flags & CIVIC_TITLE != 0 {
             if flags & NAME_FROM_TITLE != 0 {
-                doc["name"] = Value::String(value.clone());
+                doc.insert("name".into(), Value::String(value.clone()));
             }
             if flags & (CIVIC_ADDRESS | ADDRESS_FROM_TITLE) != 0 {
-                doc["address"] = Value::String(value.clone());
+                doc.insert("address".into(), Value::String(value.clone()));
             }
-            doc["title"] = Value::String(value);
+            doc.insert("title".into(), Value::String(value));
             return Ok(());
         } else {
-            doc["address"] = Value::String(value);
+            doc.insert("address".into(), Value::String(value));
         }
     }
     if flags & NAME_FROM_TITLE != 0 {
-        doc["name"] = Value::String(string_field(doc, "title")?.to_owned());
+        doc.insert("name".into(), Value::String(string_field(doc, "title")?.to_owned()));
     }
     if flags & ADDRESS_FROM_TITLE != 0 {
-        doc["address"] = Value::String(string_field(doc, "title")?.to_owned());
+        doc.insert("address".into(), Value::String(string_field(doc, "title")?.to_owned()));
     }
     Ok(())
 }
@@ -1009,6 +1009,10 @@ mod delta_tests {
         let decode = |data: &[u8]| decode_primary_page(data, &fields, 7, &Value::Null, true);
         assert!(decode_doc_page_columns(&bytes, &fields, 7).is_err());
         let rows = decode(&bytes).unwrap();
+        let selected = decode_primary_page_rows(&bytes, &fields, 7, &Value::Null, true, &[0, 1]).unwrap();
+        assert_eq!(selected, vec![(0, rows[0].clone()), (1, rows[1].clone())]);
+        let selected_second = decode_primary_page_rows(&bytes, &fields, 7, &Value::Null, true, &[1]).unwrap();
+        assert_eq!(selected_second, vec![(1, rows[1].clone())]);
         assert_eq!(rows[0], json!({"index":7,"id":"way/1","title":"A-01 Main, Q","name":"A-01 Main, Q",
             "address":"A-01 Main, Q","house_number":"01","street":"Main","unit":"A","city":"Q","url":"https://www.openstreetmap.org/way/1"}));
         assert_eq!(rows[1], json!({"index":8,"id":"way/2","title":"B","name":"B",

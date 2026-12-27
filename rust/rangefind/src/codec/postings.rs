@@ -1616,7 +1616,7 @@ fn lookup_partitioned_deltas<T: PostingTargets + ?Sized>(bytes: &[u8], targets: 
     (rows, scanned)
 }
 
-fn lookup_bp128<T: PostingTargets + ?Sized>(bytes: &[u8], block: &PostingBlock, targets: &T) -> (Vec<i32>, usize) {
+pub fn lookup_bp128<T: PostingTargets + ?Sized>(bytes: &[u8], block: &PostingBlock, targets: &T) -> (Vec<i32>, usize) {
     let target_docs = targets.ordered_docs_u32();
     let Some(&max_target) = target_docs.last() else {
         return (Vec::new(), 0);
