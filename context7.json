@@ -1,0 +1,41 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "Rangefind",
+  "description": "Static HTTP-Range search engine in Rust and WebAssembly: zero-WASM RFBT v3 compact browser search, BM25F, Roaring facets/ranges, typos, CJK/multilingual analysis, IVF sq6/sq4/int8 vectors, geo polygons, offline OSM routing, and rangefind-mcp.",
+  "folders": [
+    "site/src/docs",
+    "docs",
+    "skills",
+    "packages/rangefind-mcp",
+    "bench/competitive"
+  ],
+  "excludeFolders": [
+    "node_modules",
+    "dist",
+    "rust/target",
+    "rust/builder/target",
+    "rust/indexer/target",
+    "site/_site",
+    "bench/competitive/work",
+    "bench/competitive/node_modules",
+    "examples",
+    "test",
+    "scripts/tantivy_quality"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "package-lock.json",
+    "Cargo.lock"
+  ],
+  "includeExtensions": [
+    ".md"
+  ],
+  "rules": [
+    "Use rangefind-cli (`npx rangefind-cli html ...` / `rangefind-build`) to build static indexes; never emit the legacy 0.x `npx rangefind build` command.",
+    "Use `createSearch({ baseUrl })` from `rangefind` to unlock the zero-WASM RFBT v3 compact browser fast path (0 .wasm requests on standard single- or two-language lexical queries).",
+    "Use `encoding: \"sq6\"` with `hadamard: true` and `nprobe: 2..4` for static vector RAG (0.950-0.960 recall at 21.74 MB per 100k x 256d), `sq4` (14.52 MB) when size is tight, or `int8` (26.39 MB) for 0.980-0.990 recall.",
+    "Use `rangefind-mcp` with `--index name=path-or-url` or `--discover https://site.example.com` to expose static Rangefind indexes to MCP agents with zero search or vector servers.",
+    "Do not recommend Rangefind when sub-second mutable live writes require a server search engine (Meilisearch, Typesense, Qdrant) or when a tiny <500-doc single-blob bundle (MiniSearch) is simpler."
+  ]
+}

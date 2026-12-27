@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "rangefind": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "rangefind-mcp",
+        "--discover",
+        "https://osm.rangefind.dev"
+      ]
+    }
+  }
+}

@@ -6,7 +6,7 @@ description: Run the native Rangefind CLI and check compatibility with the separ
 order: 10
 ---
 
-For 1.x, use [the Rust CLI](/docs/) and `rangefind-rs search ./index '{"q":"static search"}'`. The npm package contains no CLI. The query CLI examples below target older clients. The [MCP server](#the-mcp-server) uses Rangefind 1.x starting with `rangefind-mcp@0.4.0`.
+For current indexes, use the prebuilt zero-Rust [`rangefind-cli`](https://github.com/xjodoin/rangefind/tree/main/packages/rangefind-cli) wrapper (`npx rangefind-cli html --input ./dist --output ./dist/_rangefind`) or [the Rust CLI](/docs/) (`rangefind-rs search ./index '{"q":"static search"}'`). The historical query CLI examples below target older 0.x clients. The [MCP server](#the-mcp-server) uses Rangefind 1.x starting with `rangefind-mcp@0.4.0`.
 
 The historical clients support several index layouts — a local directory or an http(s) URL;
 single, [generational](../incremental-updates/), or
@@ -49,7 +49,13 @@ The separate `rangefind-mcp` package exposes search tools to [Model Context Prot
 npx rangefind-mcp@0.4.0 --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
 ```
 
-Pass `docs` or `osm` as the tool's `index` argument. By default, only registered names work. Without any configured indexes, a client can discover tools but cannot query data. Use trusted remote indexes that serve files from one origin without redirects.
+Or auto-discover any site publishing `/.well-known/rangefind.json` (same-origin enforced):
+
+```bash
+npx rangefind-mcp --discover https://docs.example.com
+```
+
+Pass `docs` or `osm` as the tool's `index` argument. By default, only registered or discovered names work. Without any configured indexes, a client can discover tools but cannot query data. Use trusted remote indexes that serve files from one origin without redirects.
 
 The optional `--open` flag lets callers supply arbitrary local paths and HTTP(S) URLs, including internal services. Reserve it for trusted callers.
 
@@ -63,11 +69,16 @@ The tools — all read-only, all returning structured content:
 
 | Tool | Purpose |
 | --- | --- |
-| `rangefind_search` | full-text + geo search with facets, filters, sorting, shard scoping |
+| `rangefind_search` | full-text + hybrid vector + geo search with facets, filters, sorting, shard scoping |
 | `rangefind_suggest` | search-as-you-type autocomplete |
 | `rangefind_count` | match counts with a `totalExact` flag |
-| `rangefind_info` | totals, provenance, features, shard tree — agents call this first |
-| `rangefind_list_indexes` | configured index names |
+| `rangefind_info` | totals, provenance, features, vectors, facets, shard tree — agents call this first |
+| `rangefind_list_indexes` | configured or discovered index names (paths redacted by default) |
+| `rangefind_reload` | evict and reopen one or all cached indexes after rebuild |
+| `rangefind_geo_contains` | point-in-polygon lookup against `geoPolygons` indexes |
+| `rangefind_geo_intersects` | bounding-box polygon/line intersection against `geoPolygons` indexes |
+| `rangefind_osm_search` | intent-aware OSM place, address, coordinate, and category search |
+| `rangefind_osm_reverse` | OSM reverse geocoding |
 
 ## Compatibility check
 

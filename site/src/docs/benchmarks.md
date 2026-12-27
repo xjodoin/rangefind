@@ -24,9 +24,12 @@ so ranking comparisons reflect real production tuning instead of unboosted
 defaults.
 
 The table above reflects the latest committed browser snapshot in
-`bench/site/results.json`. Re-run `bench/site/compare.mjs` after rebuilding
-the Rangefind 2.0 native builder and WebAssembly package to refresh the
-published numbers.
+`bench/site/results.json`. For the newer 5-engine Chromium comparison
+(Rangefind 2.0, Pagefind, MiniSearch, FlexSearch, and Orama) plus 100k-doc
+scale, CJK precision, and IVF vector recall, see
+[Engine comparisons](/docs/comparisons/). Re-run `bench/site/compare.mjs` after
+rebuilding the Rangefind 2.0 native builder and WebAssembly package to refresh
+the published `bench/site/results.json` numbers.
 
 ## What the test measures
 

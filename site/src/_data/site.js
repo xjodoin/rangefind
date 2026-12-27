@@ -40,7 +40,8 @@ export default {
         { title: "Query API", url: "/docs/query-api/" },
         { title: "Search component", url: "/docs/search-component/" },
         { title: "Node runtime", url: "/docs/node-runtime/" },
-        { title: "CLI & MCP server", url: "/docs/cli-mcp/" }
+        { title: "CLI & MCP server", url: "/docs/cli-mcp/" },
+        { title: "AI agents & static RAG", url: "/docs/ai-agents-and-rag/" }
       ]
     },
     {
@@ -57,7 +58,8 @@ export default {
       items: [
         { title: "Geo search", url: "/docs/geo-search/" },
         { title: "Sharded indexes", url: "/docs/sharded-indexes/" },
-        { title: "Benchmarks", url: "/docs/benchmarks/" }
+        { title: "Benchmarks", url: "/docs/benchmarks/" },
+        { title: "Engine comparisons", url: "/docs/comparisons/" }
       ]
     },
     {

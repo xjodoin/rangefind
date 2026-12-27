@@ -7,7 +7,19 @@ eleventyExcludeFromCollections: true
 {% include "creator.njk" %}
 > Rangefind is a static search engine: it packs a corpus into an index of plain immutable files, and the browser or Node answers queries by reading only the byte ranges it needs over HTTP. Full-text BM25F relevance, typo correction, facets, autocomplete, geo search, and vector/hybrid semantic search — with no search server, no SaaS, and no per-query cost.
 
-Rangefind 1.x uses Rust for indexing and searching. Install the native JSONL builder from the [repository](https://github.com/xjodoin/rangefind). Install browser and Node bindings with `npm install rangefind@1`. Keep the WebAssembly file beside its loader. Routing and PulseMesh are separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md).
+Rangefind 1.x/2.0 uses Rust for indexing and searching, with a prebuilt zero-Rust npm CLI wrapper (`rangefind-cli`). Install browser and Node bindings with `npm install rangefind`. Keep the WebAssembly file beside its loader. Routing and PulseMesh are separate map clients. See the [migration guide](https://github.com/xjodoin/rangefind/blob/v1.0.0/MIGRATION.md).
+
+## When to choose Rangefind
+
+- **Choose Rangefind** for static sites, docs, catalogs (1k–100k+ docs), and zero-server vector/geo RAG over HTTP Range: on 10k `frwiki` in Chromium, Rangefind builds in **1.03 s**, transfers **108.1 KiB gzip** with **0 `.wasm` requests** on standard queries, answers in **21.1 ms cold p50 / 0.1 ms warm p50**, and achieves **1.0000 R@10 / 0.9928 MRR@10 / 0.9946 NDCG@10** (vs Pagefind 35.69 s / 308.7 KiB / 98.7 ms). At 100k docs it builds in **5.21 s** (`39.57 MB` disk, `125 KB` cold wire p50).
+- **Honest tradeoffs:** Queries off the zero-WASM fast path (typos, vectors, CJK, geo, complex filters) fetch `rangefind_core.wasm` (**668.2 KiB brotli-11**). Choose **MiniSearch** for tiny (<500-doc) single-blob JSON sites, or a server engine (**Meilisearch**, **Typesense**, **Qdrant**) for sub-second mutable live writes.
+
+## Quickstart for AI agents
+
+- Build static HTML index (zero Rust): `npx rangefind-cli html --input ./dist --output ./dist/_rangefind`
+- Install official Agent Skills: `npx skills add xjodoin/rangefind` (`rangefind-search`, `rangefind-vectors-rag`, `rangefind-geo-osm`)
+- Connect MCP via auto-discovery: `npx rangefind-mcp --discover https://docs.example.com` (reads `/.well-known/rangefind.json`)
+- Repository Context7 config: `https://github.com/xjodoin/rangefind/blob/main/context7.json`
 
 ## Documentation
 
@@ -19,7 +31,7 @@ Rangefind 1.x uses Rust for indexing and searching. Install the native JSONL bui
 - [Travel time matrix](https://rangefind.dev/google-distance-matrix-api-alternative/): Standalone map client, separate from npm search.
 - [OSM service discovery](https://osm.rangefind.dev/.well-known/rangefind.json): Resolve endpoints relative to this document.
 
-The npm 1.x package has no CLI. Use rangefind-build and rangefind-rs from Rust. The separate rangefind-mcp 0.4.0 uses rangefind ^1.7.1. Register each trusted index with `--index name=path-or-url` and pass its name to tools. Check both rangefind_info and a known search.
+Use `rangefind-cli` (`npx rangefind-cli html|build|polygons|search|info`) or the native `rangefind-build` and `rangefind-rs` Rust binaries. The separate `rangefind-mcp` 0.4.0 uses `rangefind` ^1.7.1. Register trusted indexes with `--index name=path-or-url` or auto-discover same-origin indexes via `--discover https://site.example.com` (`/.well-known/rangefind.json`). Check both `rangefind_info` and a known search.
 
 
 - [Free Google Maps API alternative]({{ site.origin }}{{ '/google-maps-api-alternative/' | url }}): Replace Google Places search, autocomplete, nearby search, place details, and forward/reverse geocoding with Rangefind and OpenStreetMap.

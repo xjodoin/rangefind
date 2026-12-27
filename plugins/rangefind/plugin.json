@@ -1,0 +1,18 @@
+{
+  "name": "rangefind",
+  "version": "1.7.1",
+  "description": "Rangefind 2.0 static HTTP-Range search, IVF sq6/sq4 vector RAG, geo/OSM, and MCP server bundle for AI coding agents.",
+  "author": {
+    "name": "Xavier Jodoin",
+    "url": "https://xavierjodoin.com/"
+  },
+  "repository": "https://github.com/xjodoin/rangefind",
+  "homepage": "https://rangefind.dev",
+  "license": "MIT",
+  "skills": [
+    "../../skills/rangefind-search",
+    "../../skills/rangefind-vectors-rag",
+    "../../skills/rangefind-geo-osm"
+  ],
+  "mcpConfig": "./mcp_config.json"
+}
