@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 
 use serde_json::{json, Map, Value};
@@ -38,15 +38,83 @@ pub trait OsmQueryBackend {
 /// spelling (`TYPE_ALIASES`).
 pub const GOOGLE_TYPE_ALIASES: &[(&str, &str)] = &[
     ("amusement_park", "theme park"),
+    ("art_gallery", "gallery"),
+    ("auto_repair", "car repair"),
+    ("barber_shop", "hairdresser"),
+    ("beauty_salon", "beauty"),
+    ("book_store", "books"),
+    ("bowling_alley", "bowling alley"),
+    ("bus_station", "bus station"),
+    ("campground", "camp site"),
+    ("car_dealer", "car"),
+    ("car_rental", "car rental"),
+    ("car_wash", "car wash"),
+    ("clothing_store", "clothes"),
     ("coffee_shop", "cafe"),
+    ("convenience_store", "convenience"),
+    ("department_store", "department store"),
+    ("drugstore", "pharmacy"),
+    ("electric_vehicle_charging_station", "charging station"),
+    ("electronics_store", "electronics"),
+    ("fast_food_restaurant", "fast food"),
+    ("fire_station", "fire station"),
+    ("florist", "florist"),
+    ("furniture_store", "furniture"),
     ("gas_station", "fuel"),
     ("grocery_store", "supermarket"),
+    ("gym", "fitness centre"),
+    ("hair_care", "hairdresser"),
+    ("hardware_store", "hardware"),
+    ("health_club", "fitness centre"),
+    ("ice_cream_shop", "ice cream"),
+    ("jewelry_store", "jewelry"),
+    ("laundry", "laundry"),
+    ("liquor_store", "alcohol"),
+    ("lodging", "hotel"),
+    ("meal_takeaway", "fast food"),
     ("movie_theater", "cinema"),
+    ("night_club", "nightclub"),
     ("park_and_ride", "park and ride"),
+    ("pet_store", "pet"),
+    ("post_office", "post office"),
     ("public_bath", "public bath"),
+    ("real_estate_agency", "estate agent"),
+    ("shoe_store", "shoes"),
     ("shopping_mall", "mall"),
+    ("spa", "spa"),
+    ("stadium", "stadium"),
+    ("storage", "storage rental"),
+    ("subway_station", "subway entrance"),
     ("tourist_attraction", "attraction"),
+    ("train_station", "station"),
+    ("transit_station", "public transport"),
+    ("travel_agency", "travel agency"),
+    ("veterinary_care", "veterinary"),
 ];
+
+const PLACE_CACHE_CAPACITY: usize = 512;
+
+fn wrap_lon(lon: f64) -> f64 {
+    if lon > 180.0 {
+        lon - 360.0
+    } else if lon < -180.0 {
+        lon + 360.0
+    } else {
+        lon
+    }
+}
+
+fn midpoint_lon(west: f64, east: f64) -> f64 {
+    if west <= east {
+        (west + east) / 2.0
+    } else {
+        wrap_lon((west + east + 360.0) / 2.0)
+    }
+}
+
+fn facet_type_value(value: &Value) -> String {
+    canonical_type(value).replace(' ', "_")
+}
 
 type Opt<'a> = Option<&'a Value>;
 
@@ -110,19 +178,19 @@ fn low_high(rectangle: Opt) -> Result<Option<(LatLon, LatLon)>> {
     Ok(None)
 }
 
-/// `centerOfRectangle(rectangle)`.
+/// `centerOfRectangle(rectangle)` with antimeridian wrap handling.
 fn center_of_rectangle(rectangle: Opt) -> Result<Option<LatLon>> {
     if !is_truthy(rectangle) {
         return Ok(None);
     }
     if let Some((low, high)) = low_high(rectangle)? {
-        return Ok(Some(LatLon { lat: (low.lat + high.lat) / 2.0, lon: (low.lon + high.lon) / 2.0 }));
+        return Ok(Some(LatLon { lat: (low.lat + high.lat) / 2.0, lon: midpoint_lon(low.lon, high.lon) }));
     }
     Ok(rectangle_bounds(rectangle)
-        .map(|[north, south, east, west]| LatLon { lat: (north + south) / 2.0, lon: (east + west) / 2.0 }))
+        .map(|[north, south, east, west]| LatLon { lat: (north + south) / 2.0, lon: midpoint_lon(west, east) }))
 }
 
-/// `rectangleGeo(rectangle)`.
+/// `rectangleGeo(rectangle)` preserving antimeridian wrap (`west > east`).
 fn rectangle_geo(rectangle: Opt) -> Result<Option<Value>> {
     if !is_truthy(rectangle) {
         return Ok(None);
@@ -131,9 +199,9 @@ fn rectangle_geo(rectangle: Opt) -> Result<Option<Value>> {
         return Ok(Some(json!({
             "box": {
                 "minLat": num(low.lat.min(high.lat)),
-                "minLon": num(low.lon.min(high.lon)),
+                "minLon": num(low.lon),
                 "maxLat": num(low.lat.max(high.lat)),
-                "maxLon": num(low.lon.max(high.lon))
+                "maxLon": num(high.lon)
             }
         })));
     }
@@ -358,6 +426,9 @@ pub fn to_migration_place(result: &Value) -> Value {
     if is_truthy(prop(r, "geometry")) {
         out.insert("geometry".into(), or_null(prop(r, "geometry")));
     }
+    if is_truthy(prop(r, "addressComponents")) {
+        out.insert("addressComponents".into(), or_null(prop(r, "addressComponents")));
+    }
     out.insert("details".into(), details_value.clone());
     let dataset = prop(r, "source");
     out.insert(
@@ -424,16 +495,52 @@ pub struct MapsAdapterOptions {
     pub defaults: Value,
 }
 
+struct LruPlaceCache {
+    capacity: usize,
+    entries: HashMap<String, Value>,
+    order: VecDeque<String>,
+}
+
+impl LruPlaceCache {
+    fn new(capacity: usize) -> Self {
+        Self { capacity: capacity.max(1), entries: HashMap::new(), order: VecDeque::new() }
+    }
+
+    fn insert(&mut self, key: String, value: Value) {
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        } else if self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn get(&mut self, key: &str) -> Option<Value> {
+        let value = self.entries.get(key)?.clone();
+        self.order.retain(|existing| existing != key);
+        self.order.push_back(key.to_string());
+        Some(value)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 /// The adapter object `createRangefindMapsAdapter` returns.
 pub struct RangefindMapsAdapter<B> {
     backend: B,
     defaults: Value,
-    place_cache: RefCell<HashMap<String, Value>>,
+    place_cache: RefCell<LruPlaceCache>,
 }
 
 /// `createRangefindMapsAdapter(engine, options)`.
 pub fn create_rangefind_maps_adapter<B: OsmQueryBackend>(backend: B, options: MapsAdapterOptions) -> RangefindMapsAdapter<B> {
-    RangefindMapsAdapter { backend, defaults: options.defaults, place_cache: RefCell::new(HashMap::new()) }
+    RangefindMapsAdapter { backend, defaults: options.defaults, place_cache: RefCell::new(LruPlaceCache::new(PLACE_CACHE_CAPACITY)) }
 }
 
 /// `{ ...(request.constraints || {}), ...(request.openNow === true ? { openNow: true } : {}) }`.
@@ -568,9 +675,16 @@ impl<B: OsmQueryBackend> RangefindMapsAdapter<B> {
             _ => String::new(),
         };
         let mut query = js_trim(&base).to_string();
-        if is_truthy(prop(r, "includedType")) {
-            query = js_trim(&format!("{} {query}", canonical_type(prop(r, "includedType").unwrap()))).to_string();
-        }
+        let included_facet = if is_truthy(prop(r, "includedType")) {
+            let value = prop(r, "includedType").unwrap();
+            let facet = facet_type_value(value);
+            if query.is_empty() {
+                query = canonical_type(value);
+            }
+            (!facet.is_empty()).then_some(facet)
+        } else {
+            None
+        };
         let size = clamp_size(nullish(prop(r, "maxResultCount"), prop(r, "pageSize")), 10.0, 50.0);
         let geo = request_restriction(request, false)?;
         let bias = if geo.is_some() { None } else { request_bias(request)?.map(LatLon::to_json) };
@@ -587,6 +701,9 @@ impl<B: OsmQueryBackend> RangefindMapsAdapter<B> {
         params.insert("size".into(), num(size));
         params.insert("limit".into(), num(size));
         params.insert("constraints".into(), request_constraints(request));
+        if let Some(facet) = included_facet {
+            params.insert("filters".into(), json!({ "facets": { "type": [facet] } }));
+        }
         if let Some(geo) = &geo {
             params.insert("geo".into(), geo.clone());
         }
@@ -617,37 +734,43 @@ impl<B: OsmQueryBackend> RangefindMapsAdapter<B> {
         let size = clamp_size(prop(r, "maxResultCount"), 10.0, 50.0);
         let included: Vec<String> =
             array_items(prop(r, "includedTypes")).iter().map(canonical_type).filter(|type_| !type_.is_empty()).collect();
-        let queries = if included.is_empty() { vec![String::new()] } else { included.clone() };
-        let fetch_size = num(50f64.min(size * 2.0));
-        let calls = queries.iter().map(|query| {
-            let mut params = Map::new();
-            params.insert("query".into(), Value::String(query.clone()));
-            params.insert("q".into(), Value::String(query.clone()));
-            params.insert("geo".into(), geo.clone());
-            params.insert("size".into(), fetch_size.clone());
-            params.insert("limit".into(), fetch_size.clone());
-            params.insert("constraints".into(), request_constraints(request));
-            self.put_time_zone_if_set(&mut params, request);
-            self.put_trace(&mut params, request);
-            self.backend.search_osm_query(Value::Object(params))
-        });
-        let responses = crate::rt::try_join_all(calls).await?;
+        let included_facets: Vec<String> = {
+            let mut seen = HashSet::new();
+            array_items(prop(r, "includedTypes"))
+                .iter()
+                .map(facet_type_value)
+                .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+                .collect()
+        };
         let excluded: Vec<String> = array_items(prop(r, "excludedTypes")).iter().map(canonical_type).collect();
+        let fetch_size = num(50f64.min(if excluded.is_empty() { size * 2.0 } else { size * 3.0 }));
+        let mut params = Map::new();
+        params.insert("query".into(), Value::String(String::new()));
+        params.insert("q".into(), Value::String(String::new()));
+        params.insert("geo".into(), geo);
+        params.insert("size".into(), fetch_size.clone());
+        params.insert("limit".into(), fetch_size);
+        params.insert("constraints".into(), request_constraints(request));
+        if !included_facets.is_empty() {
+            params.insert("filters".into(), json!({ "facets": { "type": included_facets } }));
+        }
+        self.put_time_zone_if_set(&mut params, request);
+        self.put_trace(&mut params, request);
+        let responses = vec![self.backend.search_osm_query(Value::Object(params)).await?];
         let included_set: Vec<String> = {
             let mut seen = HashSet::new();
             included.iter().filter(|type_| seen.insert((*type_).clone())).cloned().collect()
         };
-        // `new Map()` keyed by source id: insertion ordered, value replaced
-        // in place by a higher score.
+        // Pre-filter excludedTypes before dedup/ranking/truncation.
         let mut order: Vec<String> = Vec::new();
         let mut merged: HashMap<String, Value> = HashMap::new();
         for response in &responses {
             for result in array_items(prop(Some(response), "results")) {
                 let types: HashSet<String> = result_types(result).iter().map(|t| canonical_type(&Value::String(t.clone()))).collect();
-                if !included_set.is_empty() && !included_set.iter().any(|type_| types.contains(type_)) {
+                if excluded.iter().any(|type_| types.contains(type_)) {
                     continue;
                 }
-                if excluded.iter().any(|type_| types.contains(type_)) {
+                if !included_set.is_empty() && !included_set.iter().any(|type_| types.contains(type_)) {
                     continue;
                 }
                 let key = source_id(result).filter(|id| !id.is_empty()).unwrap_or_else(|| {
@@ -796,7 +919,7 @@ impl<B: OsmQueryBackend> RangefindMapsAdapter<B> {
         if place_id.is_empty() {
             return Err(type_error("placeDetails needs placeId.".into()));
         }
-        let Some(place) = self.place_cache.borrow().get(&place_id).cloned() else {
+        let Some(place) = self.place_cache.borrow_mut().get(&place_id) else {
             return Err(Error::new(format!(
                 "Place {place_id} is not in this adapter's result cache. Rangefind returns indexed details inline; retain the selected Place instead of issuing a second request."
             )));
@@ -807,5 +930,75 @@ impl<B: OsmQueryBackend> RangefindMapsAdapter<B> {
     /// `clearPlaceCache()`.
     pub fn clear_place_cache(&self) {
         self.place_cache.borrow_mut().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubBackend(RefCell<Vec<Value>>);
+
+    impl OsmQueryBackend for StubBackend {
+        fn search_osm_query(&self, params: Value) -> impl Future<Output = Result<Value>> {
+            self.0.borrow_mut().push(params);
+            async {
+                Ok(json!({
+                    "total": 2,
+                    "results": [
+                        { "id": "p1", "name": "Bean", "type": "cafe", "lat": 45.5, "lon": -73.5, "distanceMeters": 10.0,
+                          "addressComponents": [{ "longText": "100", "shortText": "100", "types": ["street_number"] }] },
+                        { "id": "p2", "name": "Burger", "type": "fast_food", "lat": 45.5, "lon": -73.5, "distanceMeters": 5.0 }
+                    ]
+                }))
+            }
+        }
+        fn suggest_osm_query(&self, _: Value) -> impl Future<Output = Result<Value>> {
+            async { Ok(json!({ "suggestions": [] })) }
+        }
+        fn reverse_geocode_osm(&self, _: Value) -> impl Future<Output = Result<Value>> {
+            async { Ok(json!({ "results": [] })) }
+        }
+        fn search_along_route_osm(&self, _: Value) -> impl Future<Output = Result<Value>> {
+            async { Ok(json!({ "results": [] })) }
+        }
+    }
+
+    #[test]
+    fn antimeridian_center_excluded_types_components_and_lru_cache() {
+        assert!(GOOGLE_TYPE_ALIASES.len() >= 45);
+        let center = center_of_rectangle(Some(&json!({ "west": 170.0, "east": -170.0, "south": -5.0, "north": 5.0 })))
+            .unwrap()
+            .unwrap();
+        assert!((center.lon.abs() - 180.0).abs() < 1e-9);
+
+        let adapter = create_rangefind_maps_adapter(StubBackend(RefCell::new(Vec::new())), MapsAdapterOptions::default());
+        let req = json!({
+            "locationRestriction": { "circle": { "center": { "latitude": 45.5, "longitude": -73.5 }, "radius": 500.0 } },
+            "includedTypes": ["coffee_shop", "fast_food_restaurant"],
+            "excludedTypes": ["fast_food_restaurant"]
+        });
+        let mut fut = std::pin::pin!(adapter.nearby_search(&req));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let resp = match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(res) => res.unwrap(),
+            std::task::Poll::Pending => panic!("stub backend resolves immediately"),
+        };
+        assert_eq!(adapter.backend().0.borrow().len(), 1);
+        assert_eq!(adapter.backend().0.borrow()[0]["filters"]["facets"]["type"], json!(["cafe", "fast_food"]));
+        let places = resp["places"].as_array().unwrap();
+        assert_eq!(places.len(), 1);
+        assert_eq!(places[0]["id"], "p1");
+        assert!(places[0]["addressComponents"].is_array());
+
+        // Bounded LRU cache evicts oldest past PLACE_CACHE_CAPACITY.
+        let mut cache = LruPlaceCache::new(2);
+        cache.insert("a".into(), json!(1));
+        cache.insert("b".into(), json!(2));
+        assert_eq!(cache.get("a"), Some(json!(1))); // promotes "a"
+        cache.insert("c".into(), json!(3)); // evicts "b"
+        assert!(cache.get("b").is_none());
+        assert_eq!(cache.get("a"), Some(json!(1)));
+        assert_eq!(cache.get("c"), Some(json!(3)));
     }
 }

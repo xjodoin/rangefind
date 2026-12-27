@@ -97,9 +97,22 @@ pub fn shard_coverage(raw: &serde_json::Value, bbox: Option<[f64; 4]>) -> Vec<[f
         let boxes: Option<Vec<_>> = rows.iter().map(|row| {
             if row.as_array()?.len() != 4 { return None; }
             let b = [row[0].as_f64()?, row[1].as_f64()?, row[2].as_f64()?, row[3].as_f64()?];
-            (b[0] >= -90. && b[2] <= 90. && b[0] <= b[2] && b[1] >= -180. && b[3] <= 180. && b[1] <= b[3]).then_some(b)
+            // Allow antimeridian-wrapping coverage boxes where min_lon > max_lon.
+            (b[0] >= -90. && b[2] <= 90. && b[0] <= b[2] && b[1] >= -180. && b[3] <= 180.).then_some(b)
         }).collect();
         if let Some(cover) = boxes { return cover; }
     }
     bbox.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shard_coverage_accepts_antimeridian_wrap() {
+        let cover = shard_coverage(&json!([[-10.0, 175.0, 10.0, -175.0]]), None);
+        assert_eq!(cover, vec![[-10.0, 175.0, 10.0, -175.0]]);
+    }
 }

@@ -184,6 +184,7 @@ fn hours_options(options: &Value, default_zone: &str) -> OpeningHoursOptions {
         at: options.get("at").cloned().unwrap_or(Value::Null),
         time_zone: options.get("timeZone").cloned().unwrap_or(Value::Null),
         require_complete: options.get("requireComplete").cloned().unwrap_or(Value::Null),
+        lon: options.get("lon").and_then(Value::as_f64),
         now_ms: None,
         default_time_zone: Some(default_zone.to_string()),
         zone_resolver: None,

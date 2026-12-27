@@ -12,6 +12,8 @@
 mod date;
 mod tz;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use serde_json::{Map, Value};
@@ -42,8 +44,13 @@ pub struct OpeningHoursOptions {
     /// `options.timeZone`: `null` means the host default zone; any other
     /// non-string is stringified like `Intl` does (and is then invalid).
     pub time_zone: Value,
-    /// `options.requireComplete`: only an explicit `false` disables it.
+    /// `options.requireComplete`: when explicitly `true`, `PH` rules block
+    /// evaluation even on ordinary weekdays; otherwise `PH` only marks
+    /// common public holidays unknown.
     pub require_complete: Value,
+    /// Optional POI longitude (degrees) used to derive a coarse UTC offset
+    /// when `time_zone`, `default_time_zone`, and `zone_resolver` are omitted.
+    pub lon: Option<f64>,
     /// Pins `Date.now()` (epoch ms) for `at: null`.
     pub now_ms: Option<f64>,
     /// Overrides the host default zone (an IANA name or offset).
@@ -128,12 +135,52 @@ pub fn js_date_ms(value: &Value, default_time_zone: Option<&str>) -> f64 {
     date::date_value(value, &local_zone)
 }
 
-/// One parsed `;`-separated rule.
+/// One parsed `;`-separated (or inline-override) rule.
 #[derive(Clone, Debug)]
 enum Rule {
     Unsupported,
-    Closed { days: u8 },
-    Open { days: u8, intervals: Vec<(u32, u32)> },
+    Holiday { months: u16 },
+    Closed { days: u8, months: u16 },
+    Open { days: u8, months: u16, intervals: Vec<(u32, u32)> },
+}
+
+const COMPILED_CACHE_CAP: usize = 512;
+
+#[derive(Default)]
+struct CompiledCache {
+    clock: u64,
+    entries: HashMap<String, (Rc<Vec<(Rule, String)>>, u64)>,
+}
+
+impl CompiledCache {
+    fn get_or_compile(&mut self, raw: &str) -> Rc<Vec<(Rule, String)>> {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((compiled, stamp)) = self.entries.get_mut(raw) {
+            *stamp = self.clock;
+            return compiled.clone();
+        }
+        let compiled = Rc::new(compile_rules(raw));
+        if self.entries.len() >= COMPILED_CACHE_CAP {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(raw.to_string(), (compiled.clone(), self.clock));
+        compiled
+    }
+}
+
+thread_local! {
+    static COMPILED_RULES: RefCell<CompiledCache> = RefCell::new(CompiledCache::default());
+}
+
+fn compiled_rules(raw: &str) -> Rc<Vec<(Rule, String)>> {
+    COMPILED_RULES.with(|cache| cache.borrow_mut().get_or_compile(raw))
 }
 
 /// `/\b(?:words)\b/iu.test(text)`.
@@ -173,8 +220,78 @@ fn has_four_digits(text: &str) -> bool {
     false
 }
 
-const UNSUPPORTED_WORDS: &[&str] = &["ph", "sh", "week", "sunrise", "sunset", "dawn", "dusk", "easter"];
+const UNSUPPORTED_WORDS: &[&str] = &["sh", "week", "sunrise", "sunset", "dawn", "dusk", "easter"];
 const MONTHS: &[&str] = &["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const ALL_MONTHS: u16 = 0x0fff;
+
+fn month_index(token: &str) -> Option<u8> {
+    if token.len() != 3 || !token.is_ascii() {
+        return None;
+    }
+    let lower = token.to_ascii_lowercase();
+    MONTHS.iter().position(|m| *m == lower).map(|i| i as u8)
+}
+
+/// Parse a leading month or month-range list (`May-Sep `, `Nov-Feb `, `Jan,Mar `).
+fn match_month_prefix(clean: &str) -> Option<(u16, usize)> {
+    let bytes = clean.as_bytes();
+    let month_at = |at: usize| -> Option<u8> {
+        let slice = bytes.get(at..at + 3)?;
+        let s = std::str::from_utf8(slice).ok()?;
+        month_index(s)
+    };
+    let mut at = 0;
+    let mut months = 0u16;
+    loop {
+        let start = month_at(at)?;
+        at += 3;
+        let mut end = start;
+        if bytes.get(at) == Some(&b'-') {
+            if let Some(m) = month_at(at + 1) {
+                end = m;
+                at += 4;
+            }
+        }
+        let mut current = start;
+        for _ in 0..12 {
+            months |= 1u16 << current;
+            if current == end {
+                break;
+            }
+            current = (current + 1) % 12;
+        }
+        if bytes.get(at) == Some(&b',') && month_at(at + 1).is_some() {
+            at += 1;
+            continue;
+        }
+        break;
+    }
+    let rest = &clean[at..];
+    let sep_len: usize = rest
+        .chars()
+        .take_while(|c| is_js_space(*c) || *c == ':')
+        .map(char::len_utf8)
+        .sum();
+    (sep_len > 0).then_some((months, at + sep_len))
+}
+
+fn is_common_public_holiday(month: u8, day: u8) -> bool {
+    matches!(
+        (month, day),
+        (1, 1) | (12, 25) | (12, 26) | (5, 1) | (7, 1) | (7, 4) | (11, 11)
+    )
+}
+
+fn parse_local_month_day(date: &str) -> Option<(u8, u8)> {
+    let mut parts = date.split('-');
+    let _year = parts.next()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((month, day))
+}
 
 /// `^(Mo|..)(?:-(Mo|..))?(?:,(Mo|..)(?:-(Mo|..))?)*\s+` → the day set and
 /// the matched length.
@@ -216,7 +333,8 @@ fn match_day_prefix(clean: &str) -> Option<(u8, usize)> {
 }
 
 /// `/^(\d{1,2}):(\d{2})-(\d{1,2}):(\d{2})(?:\+)?$/u` → minutes or `None`
-/// (no match, or a clock value outside 0..=1440).
+/// (no match, or a clock value outside 0..=1440 for start or 0..=2880 for end,
+/// supporting extended OSM hours such as `20:00-26:00`).
 fn parse_interval(item: &str) -> Option<Option<(u32, u32)>> {
     let bytes = item.as_bytes();
     let mut at = 0;
@@ -252,8 +370,7 @@ fn parse_interval(item: &str) -> Option<Option<(u32, u32)>> {
     if at != bytes.len() {
         return None;
     }
-    // `clockMinutes`: 0..=1440, else the rule is unsupported.
-    Some((start <= 1440 && end <= 1440).then_some((start, end)))
+    Some((start <= 1440 && end <= 2880).then_some((start, end)))
 }
 
 fn strip_quoted(surface: &str) -> String {
@@ -279,55 +396,166 @@ fn eq_iu(text: &str, word: &str) -> bool {
     match_iu(text, 0, word) == Some(text.len())
 }
 
+/// Split comma-separated inline overrides such as
+/// `Mo-Fr 09:00-17:00, Tu 12:00-13:00 off` while keeping interval lists like
+/// `Mo-Fr 09:00-12:00, 13:00-17:00` intact.
+fn split_inline_overrides(segment: &str) -> Vec<String> {
+    let clean = js_trim(&strip_quoted(segment)).to_string();
+    if !clean.contains(',') {
+        return vec![clean];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = clean.as_bytes();
+    for (idx, b) in bytes.iter().enumerate() {
+        if *b != b',' {
+            continue;
+        }
+        let after = js_trim(&clean[idx + 1..]);
+        let starts_new_rule = match_day_prefix(after).is_some()
+            || match_month_prefix(after).is_some()
+            || match_iu(after, 0, "ph")
+                .is_some_and(|end| after[end..].chars().next().is_some_and(is_js_space));
+        if starts_new_rule {
+            parts.push(js_trim(&clean[start..idx]).to_string());
+            start = idx + 1;
+        }
+    }
+    parts.push(js_trim(&clean[start..]).to_string());
+    parts
+}
+
+fn compile_rules(raw: &str) -> Vec<(Rule, String)> {
+    let mut out = Vec::new();
+    for segment in raw.split(';') {
+        for part in split_inline_overrides(segment) {
+            if let Some(parsed) = parse_rule(&part) {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
 /// `parseRule(surface)` → `None` for an empty rule.
 fn parse_rule(surface: &str) -> Option<(Rule, String)> {
     let clean = js_trim(&strip_quoted(surface)).to_string();
     if clean.is_empty() {
         return None;
     }
-    if contains_word_iu(&clean, UNSUPPORTED_WORDS) || has_four_digits(&clean) || contains_word_iu(&clean, MONTHS) {
+    if contains_word_iu(&clean, UNSUPPORTED_WORDS) || has_four_digits(&clean) {
         return Some((Rule::Unsupported, clean));
     }
-    let (days, body) = match match_day_prefix(&clean) {
-        Some((days, length)) => (days, js_trim(&clean[length..]).to_string()),
-        None => (0x7f, clean.clone()),
+    let (months, after_months) = match match_month_prefix(&clean) {
+        Some((months, len)) => (months, js_trim(&clean[len..]).to_string()),
+        None => {
+            if contains_word_iu(&clean, MONTHS) {
+                return Some((Rule::Unsupported, clean));
+            }
+            (ALL_MONTHS, clean.clone())
+        }
+    };
+    if eq_iu(&after_months, "ph") || eq_iu(&after_months, "ph off") || eq_iu(&after_months, "ph closed") || eq_iu(&after_months, "ph open") {
+        return Some((Rule::Holiday { months }, clean));
+    }
+    if contains_word_iu(&after_months, &["ph"]) {
+        return Some((Rule::Holiday { months }, clean));
+    }
+    let (days, body) = match match_day_prefix(&after_months) {
+        Some((days, length)) => (days, js_trim(&after_months[length..]).to_string()),
+        None => (0x7f, after_months),
     };
     if eq_iu(&body, "off") || eq_iu(&body, "closed") {
-        return Some((Rule::Closed { days }, clean));
+        return Some((Rule::Closed { days, months }, clean));
     }
     if eq_iu(&body, "open") || body == "24/7" {
-        return Some((Rule::Open { days, intervals: vec![(0, 1440)] }, clean));
+        return Some((Rule::Open { days, months, intervals: vec![(0, 1440)] }, clean));
     }
     let mut intervals = Vec::new();
-    for item in body.split(',') {
+    let mut is_override_off = false;
+    let body_trimmed = if let Some(stripped) = strip_trailing_word_iu(&body, "off") {
+        is_override_off = true;
+        stripped
+    } else if let Some(stripped) = strip_trailing_word_iu(&body, "closed") {
+        is_override_off = true;
+        stripped
+    } else {
+        body.as_str()
+    };
+    for item in body_trimmed.split(',') {
         match parse_interval(js_trim(item)) {
             Some(Some(interval)) => intervals.push(interval),
             _ => return Some((Rule::Unsupported, clean)),
         }
     }
-    Some((Rule::Open { days, intervals }, clean))
+    if is_override_off {
+        return Some((Rule::Open { days, months, intervals: intervals.into_iter().map(|(s, e)| (s | 0x8000_0000, e)).collect() }, clean));
+    }
+    Some((Rule::Open { days, months, intervals }, clean))
+}
+
+fn strip_trailing_word_iu<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let trimmed = js_trim(text);
+    if trimmed.len() <= word.len() {
+        return None;
+    }
+    let split = trimmed.len() - word.len();
+    if !trimmed.is_char_boundary(split) {
+        return None;
+    }
+    let tail = &trimmed[split..];
+    if !eq_iu(tail, word) {
+        return None;
+    }
+    let before = trimmed[..split].chars().next_back()?;
+    is_js_space(before).then(|| js_trim(&trimmed[..split]))
 }
 
 fn has_day(days: u8, weekday: u8) -> bool {
     days & (1 << weekday) != 0
 }
 
-fn rule_state(rule: &Rule, weekday: u8, minutes: u32) -> Option<bool> {
+fn has_month(months: u16, month: Option<u8>) -> bool {
+    match month {
+        Some(m) if (1..=12).contains(&m) => months & (1u16 << (m - 1)) != 0,
+        _ => months == ALL_MONTHS,
+    }
+}
+
+fn interval_matches(start: u32, end: u32, days: u8, weekday: u8, minutes: u32) -> bool {
+    if end > 1440 {
+        let overflow = end - 1440;
+        (has_day(days, weekday) && minutes >= start)
+            || (has_day(days, (weekday + 6) % 7) && minutes < overflow)
+    } else if end > start {
+        has_day(days, weekday) && minutes >= start && minutes < end
+    } else {
+        (has_day(days, weekday) && minutes >= start)
+            || (has_day(days, (weekday + 6) % 7) && minutes < end)
+    }
+}
+
+fn rule_state(rule: &Rule, weekday: u8, minutes: u32, month: Option<u8>) -> Option<bool> {
     match rule {
-        Rule::Unsupported => None,
-        Rule::Closed { days } => has_day(*days, weekday).then_some(false),
-        Rule::Open { days, intervals } => {
-            for &(start, end) in intervals {
-                if end > start && has_day(*days, weekday) && minutes >= start && minutes < end {
-                    return Some(true);
+        Rule::Unsupported | Rule::Holiday { .. } => None,
+        Rule::Closed { days, months } => (has_month(*months, month) && has_day(*days, weekday)).then_some(false),
+        Rule::Open { days, months, intervals } => {
+            if !has_month(*months, month) {
+                return None;
+            }
+            let override_closed = intervals.first().is_some_and(|&(s, _)| s & 0x8000_0000 != 0);
+            if override_closed {
+                for &(raw_start, end) in intervals {
+                    let start = raw_start & 0x7fff_ffff;
+                    if interval_matches(start, end, *days, weekday, minutes) {
+                        return Some(false);
+                    }
                 }
-                if end <= start {
-                    if has_day(*days, weekday) && minutes >= start {
-                        return Some(true);
-                    }
-                    if has_day(*days, (weekday + 6) % 7) && minutes < end {
-                        return Some(true);
-                    }
+                return None;
+            }
+            for &(start, end) in intervals {
+                if interval_matches(start, end, *days, weekday, minutes) {
+                    return Some(true);
                 }
             }
             has_day(*days, weekday).then_some(false)
@@ -392,24 +620,42 @@ pub fn evaluate_opening_hours(value: &Value, options: &OpeningHoursOptions) -> R
     let time_zone = if options.time_zone.is_null() { None } else { Some(js_string(&options.time_zone)) };
     let local = match &options.zone_resolver {
         Some(resolver) => resolver(at, time_zone.as_deref()),
-        None => zoned_parts(at, time_zone.as_deref(), options.default_time_zone.as_deref()),
+        None => match (time_zone.as_deref(), options.default_time_zone.as_deref(), options.lon) {
+            (None, None, Some(lon)) if lon.is_finite() => {
+                let offset = tz::coarse_offset_seconds_from_lon(lon);
+                Some(format_parts(at as i64 + offset * 1000))
+            }
+            _ => zoned_parts(at, time_zone.as_deref(), options.default_time_zone.as_deref()),
+        },
     };
     let Some(local) = local else {
         return Ok(evaluation("unknown", None, "invalid-time-zone", None, Some(raw), None));
     };
-    let rules: Vec<(Rule, String)> = raw.split(';').filter_map(parse_rule).collect();
+    let rules = compiled_rules(raw);
     if rules.is_empty() {
         return Ok(evaluation("unknown", None, "unsupported", None, Some(raw), None));
     }
+    let month_day = parse_local_month_day(&local.date);
+    let month = month_day.map(|(m, _)| m);
+    let on_public_holiday = month_day.is_some_and(|(m, d)| is_common_public_holiday(m, d));
     let mut state: Option<bool> = None;
     let mut matched: Option<&str> = None;
     let mut unsupported = false;
-    for (rule, clean) in &rules {
-        if matches!(rule, Rule::Unsupported) {
-            unsupported = true;
-            continue;
+    for (rule, clean) in rules.iter() {
+        match rule {
+            Rule::Unsupported => {
+                unsupported = true;
+                continue;
+            }
+            Rule::Holiday { months } => {
+                if has_month(*months, month) && (options.require_complete == Value::Bool(true) || on_public_holiday) {
+                    unsupported = true;
+                }
+                continue;
+            }
+            _ => {}
         }
-        if let Some(next) = rule_state(rule, local.weekday, local.minutes) {
+        if let Some(next) = rule_state(rule, local.weekday, local.minutes, month) {
             state = Some(next);
             matched = Some(clean);
         }
@@ -444,13 +690,36 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_like_the_js_tests() {
+    fn evaluates_common_and_extended_rules() {
         let monday = at("2026-08-03T15:00:00Z");
         assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00"), &monday).unwrap().state, "open");
         assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-14:00"), &monday).unwrap().state, "closed");
         let night = at("2026-08-04T01:00:00Z");
         assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 22:00-02:00"), &night).unwrap().state, "open");
         assert_eq!(evaluate_opening_hours(&json!("24/7"), &monday).unwrap().state, "open");
-        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00; PH off"), &monday).unwrap().state, "unknown");
+        // Non-blocking PH on an ordinary Monday evaluates open; on Jan 1 it is unknown.
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00; PH off"), &monday).unwrap().state, "open");
+        let new_year = at("2026-01-01T15:00:00Z");
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00; PH off"), &new_year).unwrap().state, "unknown");
+        // require_complete: true blocks on PH even on an ordinary Monday.
+        let strict = OpeningHoursOptions { require_complete: json!(true), ..monday.clone() };
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00; PH off"), &strict).unwrap().state, "unknown");
+        // Month ranges (including wrap-around).
+        assert_eq!(evaluate_opening_hours(&json!("May-Sep Mo-Fr 09:00-17:00"), &monday).unwrap().state, "open");
+        assert_eq!(evaluate_opening_hours(&json!("May-Sep Mo-Fr 09:00-17:00"), &new_year).unwrap().state, "closed");
+        assert_eq!(evaluate_opening_hours(&json!("Nov-Feb Mo-Fr 09:00-17:00"), &new_year).unwrap().state, "open");
+        // Extended hours (>24:00).
+        let after_midnight = at("2026-08-04T01:30:00Z");
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 20:00-26:00"), &after_midnight).unwrap().state, "open");
+        // Inline override (`Tu 12:00-13:00 off`).
+        let tue_lunch = at("2026-08-04T12:30:00Z");
+        let tue_open = at("2026-08-04T14:00:00Z");
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00, Tu 12:00-13:00 off"), &tue_lunch).unwrap().state, "closed");
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00, Tu 12:00-13:00 off"), &tue_open).unwrap().state, "open");
+        // Coarse UTC offset from longitude when time_zone is omitted (Montreal ~ -73.5 => UTC-5).
+        let lon_opts = OpeningHoursOptions { at: json!("2026-08-03T15:00:00Z"), lon: Some(-73.5), ..Default::default() };
+        assert_eq!(evaluate_opening_hours(&json!("Mo-Fr 09:00-12:00"), &lon_opts).unwrap().state, "open");
+        // Invalid calendar date rejected.
+        assert!(evaluate_opening_hours(&json!("Mo-Fr 09:00-17:00"), &at("2026-02-31T12:00:00Z")).is_err());
     }
 }

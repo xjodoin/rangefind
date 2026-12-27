@@ -2,7 +2,7 @@
 //! `resolveLocality`, the ambiguous/named category-locality probes, global
 //! named text, intersections and street + locality addresses.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -11,7 +11,7 @@ use super::deps::{default_category_lexicon, fold, fold_value, build_category_lex
 use super::host::{Ctx, ExactAuthority, Locality};
 use super::js::*;
 use crate::error::Result;
-use crate::rt::{join2, join_all, Promise};
+use crate::rt::{join2, join_all, try_join_all, Promise};
 
 /// `value || fallback` for a JSON value with a string fallback.
 pub fn value_or(value: Option<&Value>, fallback: &str) -> Value {
@@ -29,28 +29,28 @@ pub fn string_or(value: Option<&Value>, fallback: &str) -> String {
 // ------------------------------------------------------------ caches
 
 /// `engineCategoryLexicon(engine)`.
-pub async fn engine_category_lexicon(ctx: &Ctx<'_>) -> Rc<CategoryLexicon> {
+pub async fn engine_category_lexicon(ctx: &Ctx<'_>) -> Arc<CategoryLexicon> {
     let existing = ctx.caches.category_lexicon.borrow().clone();
     if let Some(promise) = existing {
         return promise.await.unwrap_or_else(|_| default_category_lexicon());
     }
-    let promise: Promise<Rc<CategoryLexicon>> = Promise::pending();
+    let promise: Promise<Arc<CategoryLexicon>> = Promise::pending();
     *ctx.caches.category_lexicon.borrow_mut() = Some(promise.clone());
     let lexicon = load_category_lexicon(ctx).await;
     promise.resolve(lexicon.clone());
     lexicon
 }
 
-async fn load_category_lexicon(ctx: &Ctx<'_>) -> Rc<CategoryLexicon> {
+async fn load_category_lexicon(ctx: &Ctx<'_>) -> Arc<CategoryLexicon> {
     let embedded = at(&ctx.manifest, "category_lexicon");
     if field(embedded, "types").and_then(Value::as_array).map(|types| !types.is_empty()).unwrap_or(false) {
-        return Rc::new(build_category_lexicon(Some(embedded)));
+        return Arc::new(build_category_lexicon(Some(embedded)));
     }
     let sharded = truthy_value(at(at(&ctx.manifest, "features"), "shards"));
     if !sharded && ctx.has("loadFacetValues") {
         if let Ok(values) = ctx.engine.call("loadFacetValues", json!({ "field": "type" })).await {
             if values.as_array().map(|items| !items.is_empty()).unwrap_or(false) {
-                return Rc::new(build_category_lexicon(Some(&values)));
+                return Arc::new(build_category_lexicon(Some(&values)));
             }
         }
     }
@@ -785,17 +785,25 @@ pub async fn resolve_intersection_locality(ctx: &Ctx<'_>, surface: &str, params:
     };
     let routed_params = if coverage.is_empty() { params.clone() } else { with(params, vec![("shards", strings(&coverage))]) };
     let max_locality_tokens = 4i64.min(right_tokens.len() as i64 - 2);
-    let mut found: Option<(Locality, ParsedStreet)> = None;
-    let mut locality_length = 1i64;
-    while locality_length <= max_locality_tokens {
+    let mut split_candidates: Vec<(ParsedStreet, String)> = Vec::new();
+    for locality_length in 1i64..=max_locality_tokens {
         let split = right_tokens.len() - locality_length as usize;
-        locality_length += 1;
         let Some(candidate_street) = parsed_street_surface(&right_tokens[..split].join(" ")) else { continue };
-        let locality_surface = right_tokens[split..].join(" ");
-        let candidate = match exact_authority_scope(ctx, &locality_surface).await.filter(|authority| !authority.shards.is_empty()) {
-            Some(authority) => Some(authority_locality(&authority, &locality_surface)),
-            None => resolve_locality(ctx, &locality_surface, &routed_params, LocalityOptions::final_miss()).await?,
-        };
+        split_candidates.push((candidate_street, right_tokens[split..].join(" ")));
+    }
+    // Probe all intersection locality split candidates concurrently.
+    let probes = try_join_all(split_candidates.iter().map(|(_, locality_surface)| {
+        let routed_params = &routed_params;
+        async move {
+            match exact_authority_scope(ctx, locality_surface).await.filter(|authority| !authority.shards.is_empty()) {
+                Some(authority) => Ok(Some(authority_locality(&authority, locality_surface))),
+                None => resolve_locality(ctx, locality_surface, routed_params, LocalityOptions::final_miss()).await,
+            }
+        }
+    }))
+    .await?;
+    let mut found: Option<(Locality, ParsedStreet)> = None;
+    for ((candidate_street, _), candidate) in split_candidates.into_iter().zip(probes) {
         if let Some(candidate) = candidate {
             found = Some((candidate, candidate_street));
             break;
@@ -1079,6 +1087,7 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
     }
     let size = number_or(field(params, "size"), 10.0);
     let max_locality_tokens = 4.min(tokens.len() - 2);
+    let mut street_splits = Vec::new();
     for locality_length in 1..=max_locality_tokens {
         let split = tokens.len() - locality_length;
         let street_tokens = civic_query_tokens(&tokens[..split]);
@@ -1099,6 +1108,21 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         } else {
             distinctive.unwrap_or_else(|| core_tokens.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" "))
         };
+        street_splits.push((street_tokens, locality_surface, street_surface, street_key, street_lookup_query));
+    }
+    // Prefetch authority scopes and localities concurrently across all split lengths.
+    let split_auths = if shards_param(params).is_none() {
+        join_all(street_splits.iter().map(|(_, loc, _, _, _)| exact_authority_scope(ctx, loc))).await
+    } else {
+        vec![None; street_splits.len()]
+    };
+    let split_localities = try_join_all(
+        street_splits.iter().map(|(_, loc, _, _, _)| resolve_locality(ctx, loc, params, LocalityOptions::default())),
+    )
+    .await?;
+    for (((street_tokens, locality_surface, street_surface, street_key, street_lookup_query), prefetched_auth), prefetched_loc) in
+        street_splits.into_iter().zip(split_auths).zip(split_localities)
+    {
         let search_street = |shards: Option<Vec<String>>, typo: bool| {
             let mut request = without(
                 &with(
@@ -1126,35 +1150,27 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         let mut locality: Option<Locality> = None;
         let mut response: Option<Value> = None;
         let mut authority_proven = false;
-        // The authority-scoped street search, kept even when its city check
-        // fails: if the resolved locality lands on that same scope, the
-        // search below would be the identical request.
         let mut authority_search: Option<(Vec<String>, Value)> = None;
-        if shards_param(params).is_none() {
-            if let Some(authority) = exact_authority_scope(ctx, &locality_surface).await.filter(|a| !a.shards.is_empty()) {
-                if let Ok(candidate) = search_street(Some(authority.shards.clone()), false).await {
-                    let keys: Vec<String> =
-                        [fold(&locality_surface), fold_value(Some(&authority.text))].into_iter().filter(|key| !key.is_empty()).collect();
-                    let results = field(&candidate, "results").and_then(Value::as_array);
-                    let validated = results
-                        .map(|results| results.iter().any(|result| exact_street_result(result) && keys.contains(&fold_value(field(result, "city")))))
-                        .unwrap_or(false);
-                    if validated {
-                        locality = Some(authority_locality(&authority, &locality_surface));
-                        response = Some(candidate);
-                        authority_proven = true;
-                    } else {
-                        authority_search = Some((authority.shards.clone(), candidate));
-                    }
+        if let Some(authority) = prefetched_auth.filter(|a| !a.shards.is_empty()) {
+            if let Ok(candidate) = search_street(Some(authority.shards.clone()), false).await {
+                let keys: Vec<String> =
+                    [fold(&locality_surface), fold_value(Some(&authority.text))].into_iter().filter(|key| !key.is_empty()).collect();
+                let results = field(&candidate, "results").and_then(Value::as_array);
+                let validated = results
+                    .map(|results| results.iter().any(|result| exact_street_result(result) && keys.contains(&fold_value(field(result, "city")))))
+                    .unwrap_or(false);
+                if validated {
+                    locality = Some(authority_locality(&authority, &locality_surface));
+                    response = Some(candidate);
+                    authority_proven = true;
+                } else {
+                    authority_search = Some((authority.shards.clone(), candidate));
                 }
             }
         }
-        let locality = match locality {
+        let locality = match locality.or(prefetched_loc) {
             Some(locality) => locality,
-            None => match resolve_locality(ctx, &locality_surface, params, LocalityOptions::default()).await? {
-                Some(locality) => locality,
-                None => continue,
-            },
+            None => continue,
         };
         let shard = locality_shard(&locality);
         let reusable = authority_search.filter(|(scope, _)| !shard.is_empty() && scope.len() == 1 && scope[0] == shard).map(|(_, response)| response);

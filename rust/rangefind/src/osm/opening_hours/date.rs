@@ -66,6 +66,19 @@ fn parse_date(text: &str, local: &dyn Fn() -> std::rc::Rc<Zone>) -> f64 {
     parse_iso(text, local).map(time_clip).unwrap_or(f64::NAN)
 }
 
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn month_length(year: i64, month: i64) -> i64 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 fn parse_iso(text: &str, local: &dyn Fn() -> std::rc::Rc<Zone>) -> Option<f64> {
     let mut cursor = Cursor { bytes: text.as_bytes(), at: 0 };
     let year = match cursor.peek()? {
@@ -92,12 +105,12 @@ fn parse_iso(text: &str, local: &dyn Fn() -> std::rc::Rc<Zone>) -> Option<f64> {
         }
         if cursor.eat(b'-') {
             day = cursor.digits(2)?;
-            if !(1..=31).contains(&day) {
+            if day < 1 || day > month_length(year, month) {
                 return None;
             }
         }
     }
-    let date_ms = days_from_civil(year, month, 1) as f64 * MS_PER_DAY + (day - 1) as f64 * MS_PER_DAY;
+    let date_ms = days_from_civil(year, month, day) as f64 * MS_PER_DAY;
     if cursor.at == cursor.bytes.len() {
         return Some(date_ms);
     }

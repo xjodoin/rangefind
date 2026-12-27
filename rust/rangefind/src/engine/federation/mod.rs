@@ -118,7 +118,7 @@ pub(crate) fn spread(params: &Value) -> Map<String, Value> {
 /// `{ ...params, key: undefined }`: JSON drops undefined keys.
 pub(crate) fn without(map: &mut Map<String, Value>, keys: &[&str]) {
     for key in keys {
-        map.shift_remove(*key);
+        map.remove(*key);
     }
 }
 
@@ -198,13 +198,13 @@ pub(crate) fn geo_sort_is(params: &Value, value: &str) -> bool {
 /// would make every child reopen the federation root.
 pub(crate) fn child_options(options: &EngineOptions, manifest_name: Option<String>, extra: &[(&str, Value)]) -> EngineOptions {
     let mut raw = options.raw.as_object().cloned().unwrap_or_default();
-    raw.shift_remove("manifest");
+    raw.remove("manifest");
     match manifest_name {
         Some(name) => {
             raw.insert("manifestName".into(), Value::String(name));
         }
         None => {
-            raw.shift_remove("manifestName");
+            raw.remove("manifestName");
         }
     }
     for (key, value) in extra {
@@ -312,7 +312,7 @@ pub(crate) fn merge_boost_stats(stats: &mut Map<String, Value>, responses: &[&Va
                 stats.insert("rankPriorField".into(), field.clone());
             }
             None => {
-                stats.shift_remove("rankPriorField");
+                stats.remove("rankPriorField");
             }
         }
     }

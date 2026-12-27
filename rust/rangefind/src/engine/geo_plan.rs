@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 use crate::codec::doc_values::DocValue;
 use crate::error::{Error, Result};
 use crate::geo::{
-    box_contains_point_e7, boxes_for_radius_e7, haversine_meters_e7, lat_to_e7, lat_to_e7_f64, lon_to_e7, lon_to_e7_f64, match_point_to_route,
-    prepare_route, GeoBox, PreparedRoute,
+    box_contains_point_e7, boxes_for_radius_e7, haversine_a_e7, lat_to_e7, lat_to_e7_f64, lon_to_e7, lon_to_e7_f64, match_point_to_route,
+    prepare_route, radius_to_haversine_a, GeoBox, PreparedRoute,
 };
 use crate::util::json::{num, to_number, truthy, NULL};
 
@@ -60,8 +60,11 @@ impl GeoPlan {
         self.doc_set_stats.borrow().clone()
     }
 
-    /// `geoPointMatchesE7`.
+    /// `geoPointMatchesE7` with bbox short-circuit before route/haversine math.
     pub fn point_matches_e7(&self, lat_e7: i64, lon_e7: i64) -> bool {
+        if !self.boxes.is_empty() && !self.boxes.iter().any(|b| box_contains_point_e7(b, lat_e7, lon_e7)) {
+            return false;
+        }
         if let Some(route) = &self.route {
             return match match_point_to_route(route, lat_e7 as f64 / 1e7, lon_e7 as f64 / 1e7) {
                 Ok(Some(found)) => found.distance_meters <= route.corridor_meters,
@@ -70,13 +73,10 @@ impl GeoPlan {
         }
         if let Some(near) = self.near {
             if let Some(radius) = near.radius_meters {
-                return haversine_meters_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64) <= radius;
+                return haversine_a_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64) <= radius_to_haversine_a(radius);
             }
         }
-        if self.boxes.is_empty() {
-            return true;
-        }
-        self.boxes.iter().any(|b| box_contains_point_e7(b, lat_e7, lon_e7))
+        true
     }
 
     /// `geoDocMatches`.

@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -200,7 +200,14 @@ impl ShardedEngine {
             && truthy(path(text_block, &["directory", "root"]))
         {
             let ids: Vec<String> = shards.iter().map(|shard| shard.id.clone()).collect();
-            Some(TextRoutingState::new(text_block, &base_url, io.clone(), &ids, &|id| shard_id_index.get(id).copied()))
+            Some(TextRoutingState::new(
+                text_block,
+                &base_url,
+                io.clone(),
+                options.verify_checksums,
+                &ids,
+                &|id| shard_id_index.get(id).copied(),
+            ))
         } else {
             None
         };
@@ -439,17 +446,17 @@ impl ShardedEngine {
 
     /// `expandingNearestQuery(front, params, need)`: visit shards in bbox
     /// distance order until the next cannot beat the page's worst kept
-    /// distance.
+    /// distance (tracked with a bounded max-heap of size `need`).
     async fn expanding_nearest_query(&self, front: &[(usize, f64)], params: &Value, need: f64) -> Result<(Vec<(usize, Value)>, bool)> {
         let mut queried: Vec<(usize, Value)> = Vec::new();
-        let mut distances: Vec<f64> = Vec::new();
+        let cap = (need.max(1.0) as usize).max(1);
+        let mut heap: BinaryHeap<u64> = BinaryHeap::with_capacity(cap.min(1024));
         let by_distance = geo_sort_is(params, "distance");
         let mut seen = std::collections::HashSet::new();
         let mut cursor = 0usize;
         while cursor < front.len() {
-            let worst = if distances.len() as f64 >= need {
-                distances.sort_by(|a, b| ordering_of(a - b));
-                distances.get((need as usize).saturating_sub(1)).copied()
+            let worst = if heap.len() >= cap {
+                heap.peek().map(|&bits| f64::from_bits(bits))
             } else {
                 None
             };
@@ -472,10 +479,21 @@ impl ShardedEngine {
             let results = try_join_all(batch.iter().map(|(index, _)| self.search_shard(*index, params.clone()))).await?;
             for item in results {
                 for result in results_of(&item.1) {
-                    if by_distance {
-                        distances.extend(distinct_distance(result, &mut seen));
-                    } else if let Some(distance) = present(result.get("distanceMeters")) {
-                        distances.push(to_number(distance));
+                    let distance = if by_distance {
+                        distinct_distance(result, &mut seen)
+                    } else {
+                        present(result.get("distanceMeters")).map(to_number).filter(|d| d.is_finite() && *d >= 0.0)
+                    };
+                    if let Some(d) = distance {
+                        let bits = d.to_bits();
+                        if heap.len() < cap {
+                            heap.push(bits);
+                        } else if let Some(&top) = heap.peek() {
+                            if bits < top {
+                                heap.pop();
+                                heap.push(bits);
+                            }
+                        }
                     }
                 }
                 queried.push(item);
@@ -572,6 +590,16 @@ impl ShardedEngine {
         without(&mut per_shard, &["shards"]);
         per_shard.insert("page".into(), json!(1));
         per_shard.insert("size".into(), num(super::js_min(1000.0, need)));
+        let defer_hydrate = active.get("includeResults") != Some(&Value::Bool(false))
+            && sort_plan.is_none()
+            && !geo_distance_sort
+            && !geo_route_sort
+            && !truthy(active.get("geo").unwrap_or(&NULL))
+            && active.get("highlight").is_none()
+            && !matches!(&route, Route::Selected(s) if s.len() <= 1);
+        if defer_hydrate {
+            per_shard.insert("includeResults".into(), Value::Bool(false));
+        }
         let per_shard = Value::Object(per_shard);
 
         let mut partial = need > 1000.0;
@@ -581,9 +609,27 @@ impl ShardedEngine {
         let mut queried = self.run_fanout(&route, &first_params, need, &mut partial).await?;
         if typo_deferred {
             let merged_total: f64 = queried.iter().map(|(_, response)| number_or_zero(response.get("total"))).sum();
-            let weak = typo.trigger == "zero-or-weak" && merged_total <= typo.weak_result_total as f64;
+            let weak_limit = typo.weak_result_total as f64;
+            let weak = typo.trigger == "zero-or-weak" && merged_total <= weak_limit;
             if merged_total == 0.0 || weak {
-                queried = self.run_fanout(&route, &per_shard, need, &mut partial).await?;
+                // Retain strong round-1 shard hits; re-query only empty/weak shards.
+                let retry_indexes: Vec<usize> = queried
+                    .iter()
+                    .filter(|(_, response)| {
+                        let t = number_or_zero(response.get("total"));
+                        t == 0.0 || (weak && t <= weak_limit)
+                    })
+                    .map(|(index, _)| *index)
+                    .collect();
+                if !retry_indexes.is_empty() {
+                    let retried = try_join_all(retry_indexes.iter().map(|&index| self.search_shard(index, per_shard.clone()))).await?;
+                    let mut by_shard: HashMap<usize, Value> = retried.into_iter().collect();
+                    for (index, response) in &mut queried {
+                        if let Some(next) = by_shard.remove(index) {
+                            *response = next;
+                        }
+                    }
+                }
             }
         }
 
@@ -643,23 +689,69 @@ impl ShardedEngine {
         }
 
         // Overlapping shard bboxes may place one logical document in more
-        // than one shard: collapse by public id after ranking.
+        // than one shard: collapse by public id after ranking. When hydration
+        // was deferred (`includeResults: false`), hydrate only winners and
+        // refill if dedup drops any row.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut unique: Vec<ShardRow> = Vec::new();
         let mut collapsed = 0usize;
-        for row in rows {
-            let id = match present(row.result.get("id")) {
-                None => String::new(),
-                Some(id) => js_string(id),
-            };
-            if !id.is_empty() && seen.contains(&id) {
-                collapsed += 1;
-                continue;
+        if defer_hydrate {
+            let target = need.ceil().max(0.0) as usize;
+            let mut cursor = 0usize;
+            while unique.len() < target && cursor < rows.len() {
+                let batch_len = (target - unique.len()).max(4).min(rows.len() - cursor);
+                let end = cursor + batch_len;
+                let slice = &rows[cursor..end];
+                let mut groups: HashMap<usize, Vec<(usize, Row)>> = HashMap::new();
+                for (pos, row) in slice.iter().enumerate() {
+                    let idx = row.result.get("index").map(to_number).unwrap_or(-1.0) as i32;
+                    let score = number_or_zero(row.result.get("score"));
+                    groups.entry(row.shard).or_default().push((pos, (idx, score)));
+                }
+                let hydrated_groups = try_join_all(groups.into_iter().map(|(shard, entries)| async move {
+                    let engine = self.engine_at(shard).await?;
+                    let req: Vec<Row> = entries.iter().map(|(_, r)| *r).collect();
+                    let docs = Box::pin(engine.hydrate_rows(&req, json!({}))).await?;
+                    Ok::<_, Error>(entries.into_iter().zip(docs).map(|((pos, _), doc)| (pos, shard, doc)).collect::<Vec<_>>())
+                }))
+                .await?;
+                let mut batch_hydrated: Vec<Option<ShardRow>> = (0..batch_len).map(|_| None).collect();
+                for group in hydrated_groups {
+                    for (pos, shard, doc) in group {
+                        batch_hydrated[pos] = Some(ShardRow { shard, result: doc });
+                    }
+                }
+                for row in batch_hydrated.into_iter().flatten() {
+                    let id = match present(row.result.get("id")) {
+                        None => String::new(),
+                        Some(id) => js_string(id),
+                    };
+                    if !id.is_empty() && seen.contains(&id) {
+                        collapsed += 1;
+                        continue;
+                    }
+                    if !id.is_empty() {
+                        seen.insert(id);
+                    }
+                    unique.push(row);
+                }
+                cursor = end;
             }
-            if !id.is_empty() {
-                seen.insert(id);
+        } else {
+            for row in rows {
+                let id = match present(row.result.get("id")) {
+                    None => String::new(),
+                    Some(id) => js_string(id),
+                };
+                if !id.is_empty() && seen.contains(&id) {
+                    collapsed += 1;
+                    continue;
+                }
+                if !id.is_empty() {
+                    seen.insert(id);
+                }
+                unique.push(row);
             }
-            unique.push(row);
         }
         let results: Vec<Value> = js_slice(unique, offset, need).iter().map(|row| self.stamp_shard(&row.result, row.shard)).collect();
         let responses: Vec<&Value> = queried.iter().map(|(_, response)| response).collect();
@@ -677,6 +769,9 @@ impl ShardedEngine {
         };
         let mut response = self.shard_response_shell(&responses, results, page, size, partial, meta_stats);
         if collapsed > 0 {
+            let current_total = number_or_zero(response.get("total"));
+            let result_count = response.get("results").and_then(Value::as_array).map(Vec::len).unwrap_or(0) as f64;
+            response.insert("total".into(), num((current_total - collapsed as f64).max(result_count)));
             response.insert("approximate".into(), Value::Bool(true));
         }
         if let Some(stats) = response.get_mut("stats").and_then(Value::as_object_mut) {
@@ -721,24 +816,21 @@ impl ShardedEngine {
         let selected = route.indexes();
         let pool_size = super::js_max(size * 3.0, super::js_min(100.0, size * 5.0));
 
-        let lane = |lane_params: Map<String, Value>| {
-            let selected = selected.clone();
-            async move {
-                let mut child = lane_params;
-                without(&mut child, &["shards"]);
-                child.insert("page".into(), json!(1));
-                child.insert("size".into(), num(super::js_min(1000.0, pool_size)));
-                let child = Value::Object(child);
-                let queried = try_join_all(selected.iter().map(|index| self.search_shard(*index, child.clone()))).await?;
-                let mut rows: Vec<ShardRow> = Vec::new();
-                for (index, response) in &queried {
-                    for result in results_of(response) {
-                        rows.push(ShardRow { shard: *index, result: result.clone() });
-                    }
+        let lane = |lane_params: Map<String, Value>, target_shards: Vec<usize>| async move {
+            let mut child = lane_params;
+            without(&mut child, &["shards"]);
+            child.insert("page".into(), json!(1));
+            child.insert("size".into(), num(super::js_min(1000.0, pool_size)));
+            let child = Value::Object(child);
+            let queried = try_join_all(target_shards.iter().map(|index| self.search_shard(*index, child.clone()))).await?;
+            let mut rows: Vec<ShardRow> = Vec::new();
+            for (index, response) in &queried {
+                for result in results_of(response) {
+                    rows.push(ShardRow { shard: *index, result: result.clone() });
                 }
-                rows.sort_by(compare_by_score);
-                Ok::<_, Error>((js_slice(rows, 0.0, pool_size), queried.into_iter().map(|(_, response)| response).collect::<Vec<_>>()))
             }
+            rows.sort_by(compare_by_score);
+            Ok::<_, Error>((js_slice(rows, 0.0, pool_size), queried.into_iter().map(|(_, response)| response).collect::<Vec<_>>()))
         };
         let mut vector_params = Map::new();
         vector_params.insert("q".into(), json!(""));
@@ -748,17 +840,19 @@ impl ShardedEngine {
             }
         }
         if q.is_empty() {
-            let (rows, responses) = lane(vector_params).await?;
+            let (rows, responses) = lane(vector_params, selected).await?;
             let results: Vec<Value> = js_slice(rows, offset, offset + size).iter().map(|row| self.stamp_shard(&row.result, row.shard)).collect();
             let refs: Vec<&Value> = responses.iter().collect();
             let mut response = self.shard_response_shell(&refs, results, page, size, false, None);
             response.insert("approximate".into(), Value::Bool(true));
             return Ok(Value::Object(response));
         }
+        let (text_route, route_stats) = self.with_text_route(route, &q).await;
+        let text_selected = text_route.indexes();
         let rrf_k = super::js_max(1.0, super::num_or_fallback(params.get("hybrid").and_then(|h| h.get("rrfK")), 60.0).floor());
         let mut text_params = spread(params);
         without(&mut text_params, &["vector", "vectorField", "hybrid"]);
-        let (text_lane, vector_lane) = join2(lane(text_params), lane(vector_params)).await;
+        let (text_lane, vector_lane) = join2(lane(text_params, text_selected.clone()), lane(vector_params, selected.clone())).await;
         let (text_rows, _) = text_lane?;
         let (vector_rows, _) = vector_lane?;
 
@@ -803,13 +897,17 @@ impl ShardedEngine {
                 Value::Object(stamped)
             })
             .collect();
+        let mut stats = json!({ "shards": self.shards.len(), "shardsQueried": selected.len(), "textShardsQueried": text_selected.len(), "hybrid": true });
+        if let Some(rs) = route_stats {
+            stats["textRouting"] = rs;
+        }
         Ok(json!({
             "total": total,
             "results": results,
             "page": num(page),
             "size": num(size),
             "approximate": true,
-            "stats": { "shards": self.shards.len(), "shardsQueried": selected.len(), "hybrid": true }
+            "stats": stats
         }))
     }
 
@@ -940,23 +1038,29 @@ impl ShardedEngine {
         let size = super::js_max(1.0, super::js_min(50.0, super::num_or_fallback(params.get("size"), 8.0).floor()));
         let hydrate = active.get("hydrate") == Some(&Value::Bool(true));
         let mut forwarded = spread(&active);
-        forwarded.shift_remove("hydrate");
+        forwarded.remove("hydrate");
 
+        let mut suggest_fallback_error: Option<String> = None;
         if self.suggest_routing.is_some() && present(params.get("shards")).is_none() {
-            if let Ok(response) = self.root_suggest(&forwarded, size, hydrate).await {
-                let mut out = Map::new();
-                out.insert("q".into(), json!(surface));
-                out.insert("suggestions".into(), response.0);
-                let mut stats = response.1;
-                stats.insert("shards".into(), unum(self.shards.len()));
-                stats.insert("shardsQueried".into(), json!(0));
-                stats.insert("suggestRouting".into(), json!("root-authority"));
-                if normalized != surface {
-                    out.insert("normalizedQuery".into(), json!(normalized));
-                    stats.insert("postalCodeNormalized".into(), json!(true));
+            match self.root_suggest(&forwarded, size, hydrate).await {
+                Ok(response) => {
+                    let mut out = Map::new();
+                    out.insert("q".into(), json!(surface));
+                    out.insert("suggestions".into(), response.0);
+                    let mut stats = response.1;
+                    stats.insert("shards".into(), unum(self.shards.len()));
+                    stats.insert("shardsQueried".into(), json!(0));
+                    stats.insert("suggestRouting".into(), json!("root-authority"));
+                    if normalized != surface {
+                        out.insert("normalizedQuery".into(), json!(normalized));
+                        stats.insert("postalCodeNormalized".into(), json!(true));
+                    }
+                    out.insert("stats".into(), Value::Object(stats));
+                    return Ok(Value::Object(out));
                 }
-                out.insert("stats".into(), Value::Object(stats));
-                return Ok(Value::Object(out));
+                Err(error) => {
+                    suggest_fallback_error = Some(error.to_string());
+                }
             }
         }
 
@@ -1009,7 +1113,7 @@ impl ShardedEngine {
                     None => {
                         let mut entry = spread(item);
                         for key in ["doc", "docs", "generation"] {
-                            entry.shift_remove(key);
+                            entry.remove(key);
                         }
                         entry.insert("shards".into(), json!([shard_id.clone()]));
                         set_shard_docs(&mut entry, item, &shard_id);
@@ -1043,6 +1147,9 @@ impl ShardedEngine {
         stats.insert("shardsQueried".into(), unum(routed.len()));
         if let Some(route_stats) = route_stats {
             stats.insert("textRouting".into(), route_stats);
+        }
+        if let Some(err) = suggest_fallback_error {
+            stats.insert("suggestFallbackError".into(), Value::String(err));
         }
         if normalized != surface {
             out.insert("normalizedQuery".into(), json!(normalized));
@@ -1184,7 +1291,7 @@ impl ShardedEngine {
         };
         let engine = self.engine_at(index).await?;
         let mut rest = spread(&context);
-        rest.shift_remove("shard");
+        rest.remove("shard");
         let docs = Box::pin(engine.hydrate_rows(rows, Value::Object(rest))).await?;
         Ok(docs.iter().map(|doc| self.stamp_shard(doc, index)).collect())
     }
@@ -1234,7 +1341,7 @@ impl ShardedEngine {
 /// `setSuggestionShardDocs(entry, item, shardId)`.
 fn set_shard_docs(entry: &mut Map<String, Value>, item: &Value, shard_id: &str) {
     for key in ["doc", "docs", "docShard", "generation"] {
-        entry.shift_remove(key);
+        entry.remove(key);
     }
     let Some(doc) = present(item.get("doc")) else { return };
     entry.insert("doc".into(), doc.clone());

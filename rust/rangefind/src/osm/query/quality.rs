@@ -115,6 +115,35 @@ fn access(row: &Value) -> u8 {
     }
 }
 
+/// Normalize phone to canonical digits with optional leading `+` (E.164-like).
+fn normalize_phone(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let has_plus = trimmed.starts_with('+');
+    let mut out = String::with_capacity(trimmed.len());
+    if has_plus {
+        out.push('+');
+    }
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            out.push(b as char);
+        }
+    }
+    if out.len() <= usize::from(has_plus) { String::new() } else { out }
+}
+
+/// Strip scheme, `www.`, query/fragment, and trailing slash for URL dedup.
+fn normalize_url(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let no_scheme = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")).unwrap_or(&lower);
+    let no_www = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
+    let cut = no_www.find(['?', '#']).unwrap_or(no_www.len());
+    no_www[..cut].trim_end_matches('/').to_string()
+}
+
+fn normalize_email(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
 // A shared address alone does not identify a POI. Require corroboration
 // across sources and decline to merge conflicting contact or access data.
 fn duplicate(a: &Value, b: &Value) -> bool {
@@ -143,23 +172,16 @@ fn duplicate(a: &Value, b: &Value) -> bool {
         return false;
     }
     let (x, y) = (&a["details"], &b["details"]);
-    if [
-        "level",
-        "phone",
-        "email",
-        "website",
-        "wheelchair",
-        "payment_contactless",
-    ]
-    .iter()
-    .any(|k| x[k] != y[k])
-    {
+    if ["level", "wheelchair", "payment_contactless"].iter().any(|k| x[k] != y[k]) {
         return false;
     }
-    if !["phone", "email", "website"]
-        .iter()
-        .any(|k| !field(x, k).is_empty())
-    {
+    let (pa, pb) = (normalize_phone(field(x, "phone")), normalize_phone(field(y, "phone")));
+    let (ea, eb) = (normalize_email(field(x, "email")), normalize_email(field(y, "email")));
+    let (ua, ub) = (normalize_url(field(x, "website")), normalize_url(field(y, "website")));
+    if pa != pb || ea != eb || ua != ub {
+        return false;
+    }
+    if pa.is_empty() && ea.is_empty() && ua.is_empty() {
         return false;
     }
     let Some(anchor) = a["lat"]
@@ -170,6 +192,38 @@ fn duplicate(a: &Value, b: &Value) -> bool {
         return false;
     };
     distance(b, Some(anchor)).is_some_and(|d| d <= 10.)
+}
+
+/// O(n) hash-bucketed cross-source dedup using normalized E.164 phone,
+/// stripped URL, and lowercase email keys.
+pub(super) fn dedup_normalized_contacts(out: &mut Value) -> usize {
+    let Some(rows) = out.get_mut("results").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    if rows.len() < 2 {
+        return 0;
+    }
+    let mut buckets: std::collections::HashMap<(String, String, String, Option<(String, String, String)>), Vec<usize>> =
+        std::collections::HashMap::with_capacity(rows.len());
+    let mut kept: Vec<Value> = Vec::with_capacity(rows.len());
+    let original_len = rows.len();
+    for row in rows.drain(..) {
+        let bucket_key = (
+            key(field(&row, "name")),
+            field(&row, "type").to_string(),
+            field(&row, "category").to_string(),
+            site_key(&row),
+        );
+        let group = buckets.entry(bucket_key).or_default();
+        if group.iter().any(|&idx| duplicate(&row, &kept[idx])) {
+            continue;
+        }
+        group.push(kept.len());
+        kept.push(row);
+    }
+    let removed = original_len - kept.len();
+    *rows = kept;
+    removed
 }
 
 fn rerank(out: &mut Value, query: &str, params: &Value) {
@@ -212,16 +266,8 @@ fn rerank(out: &mut Value, query: &str, params: &Value) {
             Reverse((prominence * 1000.) as i64),
         )
     });
-    let mut kept = Vec::new();
-    let n = rows.len();
-    for row in rows.drain(..) {
-        if !kept.iter().any(|prior| duplicate(&row, prior)) {
-            kept.push(row);
-        }
-    }
-    *rows = kept;
-    let removed = n - rows.len();
-    if removed == 0 && rows.iter().zip(&before).all(|(r, id)| &r["id"] == id) {
+    let removed = dedup_normalized_contacts(out);
+    if removed == 0 && out["results"].as_array().is_some_and(|rows| rows.iter().zip(&before).all(|(r, id)| &r["id"] == id)) {
         return;
     }
     if removed > 0 {

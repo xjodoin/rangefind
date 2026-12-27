@@ -232,15 +232,22 @@ impl AuthorityShard {
     }
 }
 
-fn read_rows(reader: &mut Reader<'_>) -> Vec<[u64; 2]> {
+fn read_rows(reader: &mut Reader<'_>) -> Result<Vec<[u64; 2]>> {
     let count = reader.varint_usize();
-    let mut rows = Vec::with_capacity(count.min(reader.bytes.len()));
+    let remaining = reader.bytes.len().saturating_sub(reader.pos);
+    if count > remaining / 2 {
+        return Err(Error::new("Rangefind authority shard rows exceed buffer bounds."));
+    }
+    let mut rows = Vec::with_capacity(count);
     for _ in 0..count {
         let doc = reader.varint();
         let score = reader.varint();
+        if reader.pos > reader.bytes.len() {
+            return Err(Error::new("Rangefind authority shard rows truncated."));
+        }
         rows.push([doc, score]);
     }
-    rows
+    Ok(rows)
 }
 
 /// `parseAuthorityShard(buffer)` (versions 1–5).
@@ -255,6 +262,10 @@ pub fn parse_authority_shard(bytes: &[u8]) -> Result<AuthorityShard> {
     let doc_provenance = version == AUTHORITY_ORDINAL_DOC_ROWS_VERSION;
     let doc_rows = version == AUTHORITY_DOC_ROWS_VERSION;
     let count = reader.varint();
+    let remaining = reader.bytes.len().saturating_sub(reader.pos);
+    if count > (remaining / 3) as u64 {
+        return Err(Error::new("Rangefind authority shard entry count exceeds buffer bounds."));
+    }
     let mut shard = AuthorityShard {
         format: if version == AUTHORITY_LEGACY_VERSION { AUTHORITY_LEGACY_FORMAT } else { AUTHORITY_FORMAT },
         entries: Vec::new(),
@@ -262,20 +273,30 @@ pub fn parse_authority_shard(bytes: &[u8]) -> Result<AuthorityShard> {
     };
     let mut previous = String::new();
     for _ in 0..count {
+        if reader.pos >= reader.bytes.len() {
+            return Err(Error::new("Rangefind authority shard truncated."));
+        }
         let prefix = reader.varint_usize();
-        let suffix = reader.utf8();
+        let suffix_len = reader.varint_usize();
+        if suffix_len > reader.bytes.len().saturating_sub(reader.pos) {
+            return Err(Error::new("Rangefind authority shard key truncated."));
+        }
+        let suffix = String::from_utf8_lossy(reader.take(suffix_len));
         let mut key = prefix16(&previous, prefix);
         key.push_str(&suffix);
         let total = reader.varint();
         if version >= AUTHORITY_VERSION && is_autocomplete_key(&key) {
             let autocomplete_weight = reader.varint();
-            let rows = if ordinal_rows || doc_rows { read_rows(&mut reader) } else { Vec::new() };
+            let rows = if ordinal_rows || doc_rows { read_rows(&mut reader)? } else { Vec::new() };
             let mut provenance = None;
             if doc_provenance {
                 let ordinal_plus_one = reader.varint();
                 if ordinal_plus_one > 0 {
                     provenance = Some((ordinal_plus_one - 1, reader.varint()));
                 }
+            }
+            if reader.pos > reader.bytes.len() {
+                return Err(Error::new("Rangefind authority shard entry truncated."));
             }
             shard.set(AuthorityEntry {
                 key: key.clone(),
@@ -291,7 +312,10 @@ pub fn parse_authority_shard(bytes: &[u8]) -> Result<AuthorityShard> {
             previous = key;
             continue;
         }
-        let rows = read_rows(&mut reader);
+        let rows = read_rows(&mut reader)?;
+        if reader.pos > reader.bytes.len() {
+            return Err(Error::new("Rangefind authority shard entry truncated."));
+        }
         shard.set(AuthorityEntry {
             key: key.clone(),
             total,

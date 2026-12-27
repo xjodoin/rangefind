@@ -9,13 +9,14 @@
 
 pub(crate) mod js;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
 use crate::error::Result;
 use crate::osm::opening_hours::{evaluate_opening_hours, OpeningHoursEvaluation, OpeningHoursOptions, ZoneResolver};
-use js::{is_js_space, is_word_iu, js_string_or_empty, js_trim, match_iu, prop};
+use js::{is_js_space, js_string_or_empty, js_trim, match_iu, prop};
 
 /// One entry of `OSM_CONSTRAINT_DEFINITIONS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,9 @@ impl ConstraintDefinition {
 }
 
 /// `OSM_CONSTRAINT_DEFINITIONS` in object order.
+/// Ambiguous single words (`free`, `tap`, `patio`, `internet`, `takeaway`)
+/// require prepositional/modifier context so POI names like `"Free Range"`,
+/// `"Duty Free"`, `"Tap Room"`, and `"Internet Cafe"` are preserved intact.
 pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
     ConstraintDefinition {
         key: "toiletsWheelchair",
@@ -71,6 +75,7 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
             &["wheelchair-accessible", "wheelchair accessible"],
             &["accessible to wheelchairs"],
             &["accessible en fauteuil roulant"],
+            &["rollstuhlgerecht", "accesible en silla de ruedas", "accessibile in sedia a rotelle", "rolstoeltoegankelijk"],
         ],
     },
     ConstraintDefinition {
@@ -80,8 +85,35 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
         values: &["yes"],
         phrases: &[
             &["with contactless payment", "with contactless", "contactless payment", "contactless"],
-            &["tap payment", "tap"],
-            &["paiement sans contact"],
+            &["tap payment", "tap to pay", "pay by tap", "with tap"],
+            &["paiement sans contact", "sans contact", "kontaktlos", "sin contacto"],
+        ],
+    },
+    ConstraintDefinition {
+        key: "paymentCash",
+        facet: "payment_cash",
+        detail: Some("payment_cash"),
+        values: &["yes"],
+        phrases: &[
+            &["cash only", "with cash", "accepts cash", "paiement comptant", "bargeld", "efectivo"],
+        ],
+    },
+    ConstraintDefinition {
+        key: "paymentCards",
+        facet: "payment_cards",
+        detail: Some("payment_cards"),
+        values: &["yes"],
+        phrases: &[
+            &["accepts cards", "accepts credit cards", "credit card", "credit cards", "debit card", "card payment", "with card", "carte bancaire", "kartenzahlung", "tarjeta"],
+        ],
+    },
+    ConstraintDefinition {
+        key: "access",
+        facet: "access",
+        detail: Some("access"),
+        values: &["yes", "public", "permissive"],
+        phrases: &[
+            &["public access", "open to public", "open to the public", "acces public", "accès public", "öffentlich"],
         ],
     },
     ConstraintDefinition {
@@ -89,35 +121,35 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
         facet: "delivery",
         detail: Some("delivery"),
         values: &["yes", "only"],
-        phrases: &[&["with delivery"], &["delivery available"], &["avec livraison"]],
+        phrases: &[&["with delivery", "delivery available", "home delivery", "avec livraison", "livraison", "lieferung", "a domicilio", "consegna", "bezorging"]],
     },
     ConstraintDefinition {
         key: "takeaway",
         facet: "takeaway",
         detail: Some("takeaway"),
         values: &["yes", "only"],
-        phrases: &[&["with takeaway", "takeaway"], &["takeout"], &["pour emporter"]],
+        phrases: &[&["with takeaway", "for takeaway", "takeaway available", "takeout", "take-out", "to go", "pour emporter", "à emporter", "zum mitnehmen", "para llevar"]],
     },
     ConstraintDefinition {
         key: "driveThrough",
         facet: "drive_through",
         detail: Some("drive_through"),
         values: &["yes"],
-        phrases: &[&["drive-through", "drive through"], &["service au volant"]],
+        phrases: &[&["drive-through", "drive through", "drive-thru", "drive thru"], &["service au volant"]],
     },
     ConstraintDefinition {
         key: "outdoorSeating",
         facet: "outdoor_seating",
         detail: Some("outdoor_seating"),
         values: &["yes"],
-        phrases: &[&["outdoor seating"], &["patio"], &["avec terrasse"]],
+        phrases: &[&["with outdoor seating", "outdoor seating", "with patio", "on the patio", "with terrace", "avec terrasse", "en terrasse", "mit terrasse", "con terraza"]],
     },
     ConstraintDefinition {
         key: "internet",
         facet: "internet_access",
         detail: Some("internet_access"),
         values: &["yes", "wlan", "terminal", "wired"],
-        phrases: &[&["with wi-fi", "with wifi", "with internet", "wi-fi", "wifi", "internet"]],
+        phrases: &[&["with wi-fi", "with wifi", "with internet", "free wi-fi", "free wifi", "wi-fi", "wifi", "wlan"]],
     },
     ConstraintDefinition {
         key: "reservation",
@@ -139,6 +171,8 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
             "avec reservation",
             "sur réservation",
             "sur reservation",
+            "mit reservierung",
+            "con reserva",
         ]],
     },
     ConstraintDefinition {
@@ -146,7 +180,42 @@ pub const OSM_CONSTRAINT_DEFINITIONS: &[ConstraintDefinition] = &[
         facet: "fee",
         detail: Some("fee"),
         values: &["no"],
-        phrases: &[&["free admission", "free entry", "free"], &["no fee"]],
+        phrases: &[&["free admission", "free entry", "free of charge", "no fee", "no charge", "entree gratuite", "entrée gratuite", "kostenlos", "entrada gratis"]],
+    },
+    ConstraintDefinition {
+        key: "vegetarian",
+        facet: "diet_vegetarian",
+        detail: Some("diet_vegetarian"),
+        values: &["yes", "only"],
+        phrases: &[&["vegetarian", "végétarien", "vegetarien", "vegetarisch", "vegetariano"]],
+    },
+    ConstraintDefinition {
+        key: "vegan",
+        facet: "diet_vegan",
+        detail: Some("diet_vegan"),
+        values: &["yes", "only"],
+        phrases: &[&["vegan", "végan", "végane", "vegane", "vegano"]],
+    },
+    ConstraintDefinition {
+        key: "halal",
+        facet: "diet_halal",
+        detail: Some("diet_halal"),
+        values: &["yes", "only"],
+        phrases: &[&["halal"]],
+    },
+    ConstraintDefinition {
+        key: "kosher",
+        facet: "diet_kosher",
+        detail: Some("diet_kosher"),
+        values: &["yes", "only"],
+        phrases: &[&["kosher", "casher", "kasher"]],
+    },
+    ConstraintDefinition {
+        key: "glutenFree",
+        facet: "diet_gluten_free",
+        detail: Some("diet_gluten_free"),
+        values: &["yes", "only"],
+        phrases: &[&["gluten-free", "gluten free", "sans gluten", "glutenfrei", "sin gluten"]],
     },
 ];
 
@@ -154,6 +223,7 @@ const OPEN_PHRASES: &[&[&str]] = &[
     &["open now"],
     &["currently open"],
     &["ouverte maintenant", "ouverts maintenant", "ouvertes maintenant", "ouvert maintenant"],
+    &["jetzt geöffnet", "jetzt geoffnet", "abierto ahora", "aperto ora", "aberto agora", "nu open", "営業中", "营业中", "مفتوح الآن"],
 ];
 
 /// `OSM_CONSTRAINT_DEFINITIONS[key]`.
@@ -265,47 +335,61 @@ fn normalize_explicit(value: &Value) -> OsmConstraints {
     out
 }
 
-/// All non-overlapping matches of one phrase regex, left to right.
-fn phrase_matches(text: &str, alternatives: &[&str]) -> Vec<(usize, usize)> {
-    let mut found = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let boundary = !text[..at].chars().next_back().is_some_and(is_word_iu);
-        let hit = boundary
-            .then(|| {
-                alternatives.iter().find_map(|alternative| {
-                    let end = match_iu(text, at, alternative)?;
-                    (!text[end..].chars().next().is_some_and(is_word_iu)).then_some(end)
-                })
-            })
-            .flatten();
-        match hit {
-            Some(end) => {
-                found.push((at, end));
-                at = end;
-            }
-            None => at += text[at..].chars().next().map(char::len_utf8).unwrap_or(1),
-        }
-    }
-    found
+// Single-pass token-trie matcher built once over all constraint phrases.
+#[derive(Default)]
+struct PhraseTrie {
+    children: HashMap<String, PhraseTrie>,
+    key: Option<&'static str>,
 }
 
-/// Apply one phrase: `phrase.test(text)` and `text.replace(phrase, " ")`.
-fn strip_phrase(text: &mut String, alternatives: &[&str]) -> bool {
-    let found = phrase_matches(text, alternatives);
-    if found.is_empty() {
-        return false;
+fn tokenize_with_spans(text: &str) -> Vec<(usize, usize, String)> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, c) in text.char_indices() {
+        let is_tok = c.is_alphanumeric() || c == '\'' || c == '\u{3099}' || c == '\u{309a}';
+        if is_tok {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            tokens.push((s, idx, text[s..idx].to_lowercase()));
+        }
     }
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for (start, end) in found {
-        out.push_str(&text[last..start]);
-        out.push(' ');
-        last = end;
+    if let Some(s) = start {
+        tokens.push((s, text.len(), text[s..].to_lowercase()));
     }
-    out.push_str(&text[last..]);
-    *text = out;
-    true
+    tokens
+}
+
+fn phrase_trie() -> &'static PhraseTrie {
+    static TRIE: OnceLock<PhraseTrie> = OnceLock::new();
+    TRIE.get_or_init(|| {
+        let mut root = PhraseTrie::default();
+        let mut insert = |phrase: &str, key: &'static str| {
+            let toks = tokenize_with_spans(phrase);
+            if toks.is_empty() {
+                return;
+            }
+            let mut node = &mut root;
+            for (_, _, tok) in toks {
+                node = node.children.entry(tok).or_default();
+            }
+            node.key.get_or_insert(key);
+        };
+        for definition in OSM_CONSTRAINT_DEFINITIONS {
+            for group in definition.phrases {
+                for phrase in *group {
+                    insert(phrase, definition.key);
+                }
+            }
+        }
+        for group in OPEN_PHRASES {
+            for phrase in *group {
+                insert(phrase, OPEN_NOW);
+            }
+        }
+        root
+    })
 }
 
 /// `text.replace(/\s+/gu, " ")`.
@@ -385,23 +469,52 @@ fn strip_edge_connectors(text: &str) -> String {
     out
 }
 
-/// `parseOsmConstraints(query, explicit)`: strip constraint phrases from the
-/// query text and merge them over the explicit `{key: boolean}` object.
+/// Single-pass longest-match token trie parser: strips matched constraint
+/// phrases from `query` and merges them over explicit flags.
 pub fn parse_osm_constraints(query: &str, explicit: &Value) -> ParsedConstraints {
-    let mut text = query.to_string();
     let mut constraints = normalize_explicit(explicit);
-    for definition in OSM_CONSTRAINT_DEFINITIONS {
-        for phrase in definition.phrases {
-            if strip_phrase(&mut text, phrase) {
-                constraints.set(definition.key, true);
+    let tokens = tokenize_with_spans(query);
+    if tokens.is_empty() {
+        return ParsedConstraints { query: js_trim(query).to_string(), constraints };
+    }
+    let trie = phrase_trie();
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let mut node = trie;
+        let mut best: Option<(usize, &'static str)> = None;
+        let mut j = i;
+        while j < tokens.len() {
+            let Some(next) = node.children.get(&tokens[j].2) else {
+                break;
+            };
+            node = next;
+            j += 1;
+            if let Some(key) = node.key {
+                best = Some((j, key));
             }
         }
-    }
-    for phrase in OPEN_PHRASES {
-        if strip_phrase(&mut text, phrase) {
-            constraints.set(OPEN_NOW, true);
+        if let Some((end_tok, key)) = best {
+            constraints.set(key, true);
+            removals.push((tokens[i].0, tokens[end_tok - 1].1));
+            i = end_tok;
+        } else {
+            i += 1;
         }
     }
+    if removals.is_empty() {
+        let collapsed = collapse_spaces(query);
+        let stripped = strip_edge_connectors(&collapsed);
+        return ParsedConstraints { query: js_trim(&stripped).to_string(), constraints };
+    }
+    let mut text = String::with_capacity(query.len());
+    let mut cursor = 0usize;
+    for (s, e) in removals {
+        text.push_str(&query[cursor..s]);
+        text.push(' ');
+        cursor = e;
+    }
+    text.push_str(&query[cursor..]);
     let collapsed = collapse_spaces(&text);
     let stripped = strip_edge_connectors(&collapsed);
     ParsedConstraints { query: js_trim(&stripped).to_string(), constraints }
@@ -517,6 +630,7 @@ pub fn evaluate_osm_constraints(
     }
     let mut opening_hours = None;
     if constraints.open_now() {
+        let lon = prop(Some(result), "lon").and_then(Value::as_f64).filter(|v| v.is_finite());
         let hours = evaluate_opening_hours(
             prop(details, "opening_hours").unwrap_or(&Value::Null),
             &OpeningHoursOptions {
@@ -526,6 +640,7 @@ pub fn evaluate_osm_constraints(
                 now_ms: options.now_ms,
                 default_time_zone: options.default_time_zone.clone(),
                 zone_resolver: options.zone_resolver.clone(),
+                lon,
             },
         )?;
         let open = hours.is_open == Some(true)
@@ -577,5 +692,14 @@ mod tests {
         );
         assert_eq!(strip_edge_connectors("with and"), "and");
         assert_eq!(strip_edge_connectors("coffee with"), "coffee");
+    }
+
+    #[test]
+    fn ambiguous_words_do_not_mangle_place_names() {
+        for name in ["Free Range", "Duty Free", "Tap Room", "Internet Cafe"] {
+            let parsed = parse_osm_constraints(name, &Value::Null);
+            assert_eq!(parsed.query, name, "query mangled for {name}");
+            assert!(parsed.constraints.is_empty(), "unexpected constraints for {name}: {}", parsed.constraints.to_json());
+        }
     }
 }

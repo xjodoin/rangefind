@@ -27,7 +27,8 @@ pub const GEO_POLY_LEAF_FORMAT: &str = "rfpolytreeleaf-v1";
 pub const GEO_POLY_DEFAULT_SCALE: u64 = 100_000;
 pub const GEO_POLY_SCALE_E7: u64 = 10_000_000;
 pub const GEO_POLY_MAX_LAYERS: usize = 64;
-pub const METERS_PER_DEGREE: f64 = 111_320.0;
+pub use super::tree::EARTH_RADIUS_METERS;
+pub const METERS_PER_DEGREE: f64 = EARTH_RADIUS_METERS * std::f64::consts::PI / 180.0;
 pub const GEO_POLY_DEFAULT_MARGIN_METERS: f64 = 50.0;
 pub const GEO_POLY_DEFAULT_LOD_VERTEX_THRESHOLD: usize = 64;
 pub const GEO_POLY_DEFAULT_LOD_TOLERANCE_DEGREES: f64 = 0.002;
@@ -407,11 +408,39 @@ fn read_child_entry(reader: &mut Reader<'_>, pack_table: &[Rc<str>], index: usiz
     Ok(PolygonChildEntry { index, bbox, layer_mask_lo, layer_mask_hi, feature_count, pointer })
 }
 
-fn read_flat_delta_coords(reader: &mut Reader<'_>) -> Vec<i32> {
+#[inline]
+fn cap_alloc(count: usize, min_bytes_per_item: usize, remaining: usize, label: &str) -> Result<usize> {
+    if min_bytes_per_item > 0 && count > remaining / min_bytes_per_item {
+        return Err(Error::new(format!(
+            "Rangefind geo polygon {label} count {count} exceeds remaining buffer ({remaining} bytes)."
+        )));
+    }
+    Ok(count)
+}
+
+fn read_utf8_checked(reader: &mut Reader<'_>, label: &str) -> Result<String> {
+    let len = reader.varint_usize();
+    let remaining = reader.bytes.len().saturating_sub(reader.pos);
+    if len > remaining {
+        return Err(Error::new(format!(
+            "Rangefind geo polygon {label} length {len} exceeds remaining buffer ({remaining} bytes)."
+        )));
+    }
+    Ok(read_utf8_slice(reader.take(len)))
+}
+
+#[inline]
+fn read_utf8_slice(bytes: &[u8]) -> String {
+    super::decode_utf8(bytes)
+}
+
+fn read_flat_delta_coords(reader: &mut Reader<'_>) -> Result<Vec<i32>> {
     let count = reader.varint_usize();
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let remaining = reader.bytes.len().saturating_sub(reader.pos);
+    cap_alloc(count, 2, remaining, "coordinate")?;
     let mut out = Vec::with_capacity(count * 2);
     let mut lon = read_zigzag(reader);
     let mut lat = read_zigzag(reader);
@@ -423,7 +452,44 @@ fn read_flat_delta_coords(reader: &mut Reader<'_>) -> Vec<i32> {
         out.push(lon as i32);
         out.push(lat as i32);
     }
-    out
+    if reader.pos > reader.bytes.len() {
+        return Err(Error::new("Rangefind geo polygon coordinates truncated."));
+    }
+    Ok(out)
+}
+
+fn skip_flat_delta_coords(reader: &mut Reader<'_>) -> Result<()> {
+    let count = reader.varint_usize();
+    if count == 0 {
+        return Ok(());
+    }
+    let remaining = reader.bytes.len().saturating_sub(reader.pos);
+    cap_alloc(count, 2, remaining, "LOD coordinate")?;
+    let needed = count.saturating_mul(2);
+    let mut skipped = 0usize;
+    while skipped < needed {
+        let start = reader.pos;
+        if start >= reader.bytes.len() {
+            return Err(Error::new("Rangefind geo polygon LOD coordinates truncated."));
+        }
+        let mut shift = 0u32;
+        loop {
+            if reader.pos >= reader.bytes.len() {
+                return Err(Error::new("Rangefind geo polygon LOD coordinates truncated."));
+            }
+            let b = reader.bytes[reader.pos];
+            reader.pos += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(Error::new("Rangefind geo polygon LOD varint overflow."));
+            }
+        }
+        skipped += 1;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -448,27 +514,30 @@ pub fn decode_polygon_root(bytes: &[u8]) -> Result<PolygonTreeRoot> {
     if layer_count > GEO_POLY_MAX_LAYERS {
         return Err(Error::new(format!("Rangefind geo polygon root has too many layers: {layer_count}")));
     }
+    cap_alloc(layer_count, 1, bytes.len().saturating_sub(reader.pos), "layer")?;
     let mut layers = Vec::with_capacity(layer_count);
     let mut layer_index = HashMap::with_capacity(layer_count);
     for i in 0..layer_count {
-        let name = read_utf8(&mut reader);
+        let name = read_utf8_checked(&mut reader, "layer name")?;
         layer_index.insert(name.clone(), i);
         layers.push(name);
     }
 
     let kind_count = reader.varint_usize();
+    cap_alloc(kind_count, 1, bytes.len().saturating_sub(reader.pos), "kind")?;
     let mut kinds = Vec::with_capacity(kind_count);
     let mut kind_index = HashMap::with_capacity(kind_count);
     for i in 0..kind_count {
-        let name = read_utf8(&mut reader);
+        let name = read_utf8_checked(&mut reader, "kind name")?;
         kind_index.insert(name.clone(), i);
         kinds.push(name);
     }
 
     let pack_count = reader.varint_usize();
+    cap_alloc(pack_count, 1, bytes.len().saturating_sub(reader.pos), "pack")?;
     let mut pack_table = Vec::with_capacity(pack_count);
     for _ in 0..pack_count {
-        pack_table.push(Rc::from(read_utf8(&mut reader)));
+        pack_table.push(Rc::from(read_utf8_checked(&mut reader, "pack name")?));
     }
 
     let child_kind = match reader.u8() {
@@ -477,6 +546,7 @@ pub fn decode_polygon_root(bytes: &[u8]) -> Result<PolygonTreeRoot> {
         other => return Err(Error::new(format!("Unsupported Rangefind geo polygon root child kind {other}"))),
     };
     let child_count = reader.varint_usize();
+    cap_alloc(child_count, 32, bytes.len().saturating_sub(reader.pos), "child")?;
     let mut children = Vec::with_capacity(child_count);
     for i in 0..child_count {
         children.push(read_child_entry(&mut reader, &pack_table, i)?);
@@ -513,6 +583,7 @@ pub fn decode_polygon_branch(bytes: &[u8], pack_table: &[Rc<str>]) -> Result<Pol
         other => return Err(Error::new(format!("Unsupported Rangefind geo polygon branch child kind {other}"))),
     };
     let child_count = reader.varint_usize();
+    cap_alloc(child_count, 32, bytes.len().saturating_sub(reader.pos), "branch child")?;
     let mut children = Vec::with_capacity(child_count);
     for i in 0..child_count {
         children.push(read_child_entry(&mut reader, pack_table, i)?);
@@ -524,6 +595,10 @@ pub fn decode_polygon_branch(bytes: &[u8], pack_table: &[Rc<str>]) -> Result<Pol
 }
 
 pub fn decode_polygon_leaf(bytes: &[u8]) -> Result<PolygonLeafPage> {
+    decode_polygon_leaf_with_lod(bytes, true)
+}
+
+pub fn decode_polygon_leaf_with_lod(bytes: &[u8], decode_lod: bool) -> Result<PolygonLeafPage> {
     assert_magic(bytes, GEO_POLY_LEAF_MAGIC, "Unsupported Rangefind geo polygon leaf page")?;
     let mut reader = Reader::at(bytes, GEO_POLY_LEAF_MAGIC.len());
     let version = reader.varint();
@@ -531,30 +606,48 @@ pub fn decode_polygon_leaf(bytes: &[u8]) -> Result<PolygonLeafPage> {
         return Err(Error::new(format!("Unsupported Rangefind geo polygon leaf page version {version}")));
     }
     let feature_count = reader.varint_usize();
+    cap_alloc(feature_count, 22, bytes.len().saturating_sub(reader.pos), "feature")?;
     let mut features = Vec::with_capacity(feature_count);
     for _ in 0..feature_count {
-        let id = read_utf8(&mut reader);
+        let id = read_utf8_checked(&mut reader, "feature id")?;
         let layer_id = reader.varint_usize();
         let kind_id = reader.varint_usize();
-        let name = read_utf8(&mut reader);
-        let meta_json = read_utf8(&mut reader);
+        let name = read_utf8_checked(&mut reader, "feature name")?;
+        let meta_json = read_utf8_checked(&mut reader, "feature meta")?;
         let meta = if meta_json.is_empty() {
             json!({})
         } else {
             serde_json::from_str(&meta_json).map_err(|err| Error::new(format!("Invalid geo polygon feature meta JSON: {err}")))?
         };
+        if bytes.len().saturating_sub(reader.pos) < 17 {
+            return Err(Error::new("Rangefind geo polygon feature truncated."));
+        }
         let bbox = read_bbox(&mut reader);
         let flags = reader.u8();
         let polygons = if flags & FEATURE_FLAG_POLYGONS != 0 {
             let poly_count = reader.varint_usize();
+            cap_alloc(poly_count, 2, bytes.len().saturating_sub(reader.pos), "polygon")?;
             let mut polys = Vec::with_capacity(poly_count);
             for _ in 0..poly_count {
                 let ring_count = reader.varint_usize();
+                cap_alloc(ring_count, 2, bytes.len().saturating_sub(reader.pos), "ring")?;
                 let mut rings = Vec::with_capacity(ring_count);
                 for _ in 0..ring_count {
+                    if reader.pos >= bytes.len() {
+                        return Err(Error::new("Rangefind geo polygon ring flags truncated."));
+                    }
                     let ring_flags = reader.u8();
-                    let coords = read_flat_delta_coords(&mut reader);
-                    let lod = if ring_flags & GEOM_FLAG_HAS_LOD != 0 { Some(read_flat_delta_coords(&mut reader)) } else { None };
+                    let coords = read_flat_delta_coords(&mut reader)?;
+                    let lod = if ring_flags & GEOM_FLAG_HAS_LOD != 0 {
+                        if decode_lod {
+                            Some(read_flat_delta_coords(&mut reader)?)
+                        } else {
+                            skip_flat_delta_coords(&mut reader)?;
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     rings.push(PolygonGeomCoords { coords, lod });
                 }
                 polys.push(rings);
@@ -565,11 +658,24 @@ pub fn decode_polygon_leaf(bytes: &[u8]) -> Result<PolygonLeafPage> {
         };
         let lines = if flags & FEATURE_FLAG_LINES != 0 {
             let line_count = reader.varint_usize();
+            cap_alloc(line_count, 2, bytes.len().saturating_sub(reader.pos), "line")?;
             let mut out_lines = Vec::with_capacity(line_count);
             for _ in 0..line_count {
+                if reader.pos >= bytes.len() {
+                    return Err(Error::new("Rangefind geo polygon line flags truncated."));
+                }
                 let line_flags = reader.u8();
-                let coords = read_flat_delta_coords(&mut reader);
-                let lod = if line_flags & GEOM_FLAG_HAS_LOD != 0 { Some(read_flat_delta_coords(&mut reader)) } else { None };
+                let coords = read_flat_delta_coords(&mut reader)?;
+                let lod = if line_flags & GEOM_FLAG_HAS_LOD != 0 {
+                    if decode_lod {
+                        Some(read_flat_delta_coords(&mut reader)?)
+                    } else {
+                        skip_flat_delta_coords(&mut reader)?;
+                        None
+                    }
+                } else {
+                    None
+                };
                 out_lines.push(PolygonGeomCoords { coords, lod });
             }
             Some(out_lines)
@@ -592,9 +698,41 @@ pub fn bbox_intersects_i32(a: [i32; 4], b: [i32; 4]) -> bool {
     a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3]
 }
 
+/// Split a bbox `[west, south, east, north]` into 1 or 2 non-wrapping boxes
+/// across the antimeridian.
+#[inline]
+pub fn split_antimeridian_bbox_f64(bbox: [f64; 4]) -> ([f64; 4], Option<[f64; 4]>) {
+    if bbox[0] <= bbox[2] {
+        (bbox, None)
+    } else {
+        ([bbox[0], bbox[1], 180.0, bbox[3]], Some([-180.0, bbox[1], bbox[2], bbox[3]]))
+    }
+}
+
+/// Split a quantized bbox `[west, south, east, north]` across the antimeridian.
+#[inline]
+pub fn split_antimeridian_bbox_i32(bbox: [i32; 4], scale: u64) -> ([i32; 4], Option<[i32; 4]>) {
+    if bbox[0] <= bbox[2] {
+        (bbox, None)
+    } else {
+        let max_lon = (180.0 * scale as f64).round() as i32;
+        ([bbox[0], bbox[1], max_lon, bbox[3]], Some([-max_lon, bbox[1], bbox[2], bbox[3]]))
+    }
+}
+
+#[inline]
+fn bbox_intersects_f64_simple(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3]
+}
+
 #[inline]
 pub fn bbox_intersects_f64(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3]
+    let (a1, a2) = split_antimeridian_bbox_f64(a);
+    let (b1, b2) = split_antimeridian_bbox_f64(b);
+    bbox_intersects_f64_simple(a1, b1)
+        || a2.is_some_and(|x| bbox_intersects_f64_simple(x, b1))
+        || b2.is_some_and(|y| bbox_intersects_f64_simple(a1, y))
+        || a2.zip(b2).is_some_and(|(x, y)| bbox_intersects_f64_simple(x, y))
 }
 
 #[inline]
@@ -605,11 +743,149 @@ pub fn bbox_union_i32(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 #[inline]
 pub fn bbox_contains_point_with_margin(bbox_deg: [f64; 4], lon: f64, lat: f64, margin_meters: f64) -> bool {
     let margin_lat = margin_meters / METERS_PER_DEGREE;
+    if lat < bbox_deg[1] - margin_lat || lat > bbox_deg[3] + margin_lat {
+        return false;
+    }
     let margin_lon = margin_lat / (lat * std::f64::consts::PI / 180.0).cos().max(0.1);
-    lon >= bbox_deg[0] - margin_lon
-        && lon <= bbox_deg[2] + margin_lon
-        && lat >= bbox_deg[1] - margin_lat
-        && lat <= bbox_deg[3] + margin_lat
+    let (b1, b2) = split_antimeridian_bbox_f64(bbox_deg);
+    let check = |b: [f64; 4], test_lon: f64| test_lon >= b[0] - margin_lon && test_lon <= b[2] + margin_lon;
+    check(b1, lon)
+        || check(b1, lon - 360.0)
+        || check(b1, lon + 360.0)
+        || b2.is_some_and(|b| check(b, lon) || check(b, lon - 360.0) || check(b, lon + 360.0))
+}
+
+/// Liang-Barsky segment-vs-axis-aligned-bbox intersection test.
+#[inline]
+pub fn segment_intersects_bbox(ax: f64, ay: f64, bx: f64, by: f64, bbox: [f64; 4]) -> bool {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    for (p, q) in [
+        (-dx, ax - bbox[0]),
+        (dx, bbox[2] - ax),
+        (-dy, ay - bbox[1]),
+        (dy, bbox[3] - ay),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn ring_edges_intersect_bbox(flat: &[i32], inv_scale: f64, bbox: [f64; 4]) -> bool {
+    let n = flat.len() / 2;
+    if n == 0 {
+        return false;
+    }
+    if n == 1 {
+        let x = flat[0] as f64 * inv_scale;
+        let y = flat[1] as f64 * inv_scale;
+        return x >= bbox[0] && x <= bbox[2] && y >= bbox[1] && y <= bbox[3];
+    }
+    for i in 0..n {
+        let j = if i + 1 == n { 0 } else { i + 1 };
+        let ax = flat[i * 2] as f64 * inv_scale;
+        let ay = flat[i * 2 + 1] as f64 * inv_scale;
+        let bx = flat[j * 2] as f64 * inv_scale;
+        let by = flat[j * 2 + 1] as f64 * inv_scale;
+        if segment_intersects_bbox(ax, ay, bx, by, bbox) {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_intersects_bbox(flat: &[i32], inv_scale: f64, bbox: [f64; 4]) -> bool {
+    let n = flat.len() / 2;
+    if n == 0 {
+        return false;
+    }
+    if n == 1 {
+        let x = flat[0] as f64 * inv_scale;
+        let y = flat[1] as f64 * inv_scale;
+        return x >= bbox[0] && x <= bbox[2] && y >= bbox[1] && y <= bbox[3];
+    }
+    for i in 0..(n - 1) {
+        let ax = flat[i * 2] as f64 * inv_scale;
+        let ay = flat[i * 2 + 1] as f64 * inv_scale;
+        let bx = flat[(i + 1) * 2] as f64 * inv_scale;
+        let by = flat[(i + 1) * 2 + 1] as f64 * inv_scale;
+        if segment_intersects_bbox(ax, ay, bx, by, bbox) {
+            return true;
+        }
+    }
+    false
+}
+
+fn polygon_intersects_simple_bbox(rings: &[PolygonGeomCoords], scale: u64, inv_scale: f64, bbox: [f64; 4]) -> bool {
+    if rings.is_empty() {
+        return false;
+    }
+    // Check if any ring edge (outer or hole) intersects the query bbox.
+    for ring in rings {
+        if ring_edges_intersect_bbox(&ring.coords, inv_scale, bbox) {
+            return true;
+        }
+    }
+    // Otherwise either the bbox lies completely inside the polygon (minus holes)
+    // or completely outside. Testing any single bbox corner decides it.
+    let cx = bbox[0];
+    let cy = bbox[1];
+    if point_in_ring_quantized(cx, cy, &rings[0].coords, scale) {
+        return !rings[1..].iter().any(|hole| point_in_ring_quantized(cx, cy, &hole.coords, scale));
+    }
+    false
+}
+
+/// Exact feature-vs-bbox intersection using Liang-Barsky segment clipping and
+/// bbox-corner-in-polygon containment (handles holes and antimeridian wrap).
+pub fn feature_intersects_bbox(feature: &PolygonFeature, scale: u64, query_bbox_deg: [f64; 4]) -> bool {
+    let bbox_deg = bbox_to_deg(feature.bbox, scale);
+    if !bbox_intersects_f64(bbox_deg, query_bbox_deg) {
+        return false;
+    }
+    let inv_scale = 1.0 / (scale as f64);
+    let (b1, b2) = split_antimeridian_bbox_f64(query_bbox_deg);
+    let check_box = |bbox: [f64; 4]| -> bool {
+        if let Some(polys) = &feature.polygons {
+            for rings in polys {
+                if polygon_intersects_simple_bbox(rings, scale, inv_scale, bbox) {
+                    return true;
+                }
+            }
+        }
+        if let Some(lines) = &feature.lines {
+            for line in lines {
+                if line_intersects_bbox(&line.coords, inv_scale, bbox) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    check_box(b1) || b2.is_some_and(check_box)
 }
 
 #[inline]
@@ -660,6 +936,44 @@ pub fn point_to_segment_meters(lon: f64, lat: f64, a_lon: f64, a_lat: f64, b_lon
 pub struct PolygonMatch {
     pub state: &'static str, // "inside" | "near"
     pub distance_meters: f64,
+    pub edge_distance_meters: f64,
+}
+
+#[inline]
+fn ring_bbox_deg(flat: &[i32], inv_scale: f64) -> [f64; 4] {
+    let mut min_x = flat[0];
+    let mut min_y = flat[1];
+    let mut max_x = flat[0];
+    let mut max_y = flat[1];
+    let n = flat.len() / 2;
+    for i in 1..n {
+        let x = flat[i * 2];
+        let y = flat[i * 2 + 1];
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    [min_x as f64 * inv_scale, min_y as f64 * inv_scale, max_x as f64 * inv_scale, max_y as f64 * inv_scale]
+}
+
+#[inline]
+fn point_to_bbox_dist_meters_approx(lon: f64, lat: f64, bbox: [f64; 4], kx: f64) -> f64 {
+    let dx = if lon < bbox[0] {
+        (bbox[0] - lon) * kx
+    } else if lon > bbox[2] {
+        (lon - bbox[2]) * kx
+    } else {
+        0.0
+    };
+    let dy = if lat < bbox[1] {
+        (bbox[1] - lat) * METERS_PER_DEGREE
+    } else if lat > bbox[3] {
+        (lat - bbox[3]) * METERS_PER_DEGREE
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
 }
 
 pub fn classify_polygon_feature(feature: &PolygonFeature, lon: f64, lat: f64, scale: u64, margin_meters: f64) -> Option<PolygonMatch> {
@@ -668,29 +982,47 @@ pub fn classify_polygon_feature(feature: &PolygonFeature, lon: f64, lat: f64, sc
         return None;
     }
     let inv_scale = 1.0 / (scale as f64);
-    let kx = METERS_PER_DEGREE * (lat * std::f64::consts::PI / 180.0).cos();
+    let kx = METERS_PER_DEGREE * (lat * std::f64::consts::PI / 180.0).cos().abs().max(0.05);
     let mut contained = false;
     let mut min_distance = f64::INFINITY;
     for rings in polygons {
-        if rings.is_empty() {
+        if rings.is_empty() || rings[0].coords.len() < 4 {
             continue;
         }
-        if !contained && point_in_ring_quantized(lon, lat, &rings[0].coords, scale) {
+        let outer_bbox = ring_bbox_deg(&rings[0].coords, inv_scale);
+        if !contained
+            && lon >= outer_bbox[0]
+            && lon <= outer_bbox[2]
+            && lat >= outer_bbox[1]
+            && lat <= outer_bbox[3]
+            && point_in_ring_quantized(lon, lat, &rings[0].coords, scale)
+        {
             let mut in_hole = false;
             for hole in &rings[1..] {
-                if point_in_ring_quantized(lon, lat, &hole.coords, scale) {
-                    in_hole = true;
-                    break;
+                if hole.coords.len() >= 6 {
+                    let hb = ring_bbox_deg(&hole.coords, inv_scale);
+                    if lon >= hb[0] && lon <= hb[2] && lat >= hb[1] && lat <= hb[3]
+                        && point_in_ring_quantized(lon, lat, &hole.coords, scale)
+                    {
+                        in_hole = true;
+                        break;
+                    }
                 }
             }
             if !in_hole {
                 contained = true;
             }
         }
-        for ring in rings {
+        let bound = if contained { min_distance } else { margin_meters.min(min_distance) };
+        for (idx, ring) in rings.iter().enumerate() {
             let flat = &ring.coords;
             let n = flat.len() / 2;
             if n < 2 {
+                continue;
+            }
+            let rbox = if idx == 0 { outer_bbox } else { ring_bbox_deg(flat, inv_scale) };
+            // Prune edge scan when this ring's bbox cannot beat the active bound.
+            if point_to_bbox_dist_meters_approx(lon, lat, rbox, kx) > bound {
                 continue;
             }
             for i in 0..n {
@@ -710,10 +1042,10 @@ pub fn classify_polygon_feature(feature: &PolygonFeature, lon: f64, lat: f64, sc
             }
         }
     }
-    if min_distance <= margin_meters {
-        Some(PolygonMatch { state: "near", distance_meters: min_distance })
-    } else if contained {
-        Some(PolygonMatch { state: "inside", distance_meters: min_distance })
+    if contained {
+        Some(PolygonMatch { state: "inside", distance_meters: 0.0, edge_distance_meters: min_distance })
+    } else if min_distance <= margin_meters {
+        Some(PolygonMatch { state: "near", distance_meters: min_distance, edge_distance_meters: min_distance })
     } else {
         None
     }
@@ -969,5 +1301,70 @@ mod tests {
         let ring = vec![0, 0, 100, 0, 100, 1, 100, 100, 0, 100];
         let simp_ring = simplify_ring_flat(&ring, 5.0);
         assert_eq!(simp_ring, vec![0, 0, 100, 0, 100, 100, 0, 100]);
+    }
+
+    #[test]
+    fn l_shape_bbox_does_not_false_positive_and_inside_reports_edge_distance() {
+        let scale = 1000u64;
+        // L-shape covering [0,0]-[2,0]-[2,1]-[1,1]-[1,2]-[0,2] in degrees (scaled x1000).
+        let outer = PolygonGeomCoords {
+            coords: vec![0, 0, 2000, 0, 2000, 1000, 1000, 1000, 1000, 2000, 0, 2000],
+            lod: None,
+        };
+        let feat = PolygonFeature {
+            id: "l-shape".into(),
+            layer_id: 0,
+            kind_id: 0,
+            bbox: [0, 0, 2000, 2000],
+            name: "L".into(),
+            meta: json!({}),
+            polygons: Some(vec![vec![outer]]),
+            lines: None,
+        };
+        // Query box in the empty upper-right quadrant [1.2, 1.2]..[1.8, 1.8].
+        assert!(!feature_intersects_bbox(&feat, scale, [1.2, 1.2, 1.8, 1.8]));
+        // Query box inside the lower leg [0.2, 0.2]..[0.5, 0.5] intersects.
+        assert!(feature_intersects_bbox(&feat, scale, [0.2, 0.2, 0.5, 0.5]));
+        // Interior point near boundary still reports state="inside" with positive edge_distance_meters.
+        let m = classify_polygon_feature(&feat, 0.001, 0.5, scale, 5000.0).unwrap();
+        assert_eq!(m.state, "inside");
+        assert_eq!(m.distance_meters, 0.0);
+        assert!(m.edge_distance_meters > 0.0 && m.edge_distance_meters < 5000.0);
+    }
+
+    #[test]
+    fn antimeridian_bbox_wrap_and_corrupt_page_oom_guard() {
+        let scale = 1000u64;
+        let poly = PolygonGeomCoords {
+            coords: vec![179_000, 0, 179_900, 0, 179_900, 1_000, 179_000, 1_000],
+            lod: None,
+        };
+        let feat = PolygonFeature {
+            id: "am".into(),
+            layer_id: 0,
+            kind_id: 0,
+            bbox: [179_000, 0, 179_900, 1_000],
+            name: "AM".into(),
+            meta: json!({}),
+            polygons: Some(vec![vec![poly]]),
+            lines: None,
+        };
+        // Query bbox wrapping antimeridian [179.5, -0.5]..[-179.5, 0.5].
+        assert!(feature_intersects_bbox(&feat, scale, [179.5, -0.5, -179.5, 0.5]));
+        assert!(!feature_intersects_bbox(&feat, scale, [170.0, -0.5, 175.0, 0.5]));
+
+        // Corrupt polygon root claiming huge layer_count must fail fast, not OOM.
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(GEO_POLY_ROOT_MAGIC);
+        corrupt.push(FORMAT_VERSION as u8);
+        corrupt.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]); // huge varint
+        assert!(decode_polygon_root(&corrupt).is_err());
+
+        // Corrupt polygon leaf claiming huge feature_count must fail fast.
+        let mut bad_leaf = Vec::new();
+        bad_leaf.extend_from_slice(GEO_POLY_LEAF_MAGIC);
+        bad_leaf.push(FORMAT_VERSION as u8);
+        bad_leaf.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0x0f]);
+        assert!(decode_polygon_leaf(&bad_leaf).is_err());
     }
 }

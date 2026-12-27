@@ -1,11 +1,20 @@
 //! Compare local shard layouts using fresh engines and cached repeats.
-//! cargo run --release --features zstd-pages --example compare_formats -- cases.json base candidate...
+//! cargo run --release --features zstd-pages --example compare_formats -- [--allow-ranking-diff] cases.json base candidate...
 use rangefind::{engine::Engine, transport::FileTransport};
 use serde_json::{json, Value};
 use std::{env, rc::Rc, time::Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut allow_ranking_diff = false;
+    let mut positional = Vec::new();
+    for arg in env::args().skip(1) {
+        if arg == "--allow-ranking-diff" {
+            allow_ranking_diff = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    let mut args = positional.into_iter();
     let cases: Vec<Value> =
         serde_json::from_slice(&std::fs::read(args.next().ok_or("expected cases")?)?)?;
     let paths: Vec<_> = args.collect();
@@ -39,20 +48,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .or_else(|| value["results"].as_array())
                         .or_else(|| value["suggestions"].as_array())
                         .map(Vec::len);
+                    let mut diff = false;
                     if let Some(ref baseline) = expected {
                         if baseline != &value {
-                            return Err(format!(
-                                "changed result on {} arm {arm} pass {pass}",
-                                case["id"]
-                            )
-                            .into());
+                            if allow_ranking_diff {
+                                diff = true;
+                            } else {
+                                return Err(format!(
+                                    "changed result on {} arm {arm} pass {pass}",
+                                    case["id"]
+                                )
+                                .into());
+                            }
                         }
                     } else {
                         expected = Some(value);
                     }
                     println!(
                         "{}",
-                        json!({"case":case["id"],"arm":arm,"pass":pass,"round":round,"us":us,"requests":stats.requests,"bytes":stats.bytes,"hits":hits})
+                        json!({"case":case["id"],"arm":arm,"pass":pass,"round":round,"us":us,"requests":stats.requests,"bytes":stats.bytes,"hits":hits,"rankingDiff":diff})
                     );
                 }
             }

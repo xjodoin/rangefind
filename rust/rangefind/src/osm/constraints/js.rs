@@ -55,6 +55,7 @@ pub(crate) fn is_word_iu(c: char) -> bool {
 }
 
 /// `\w` under the `u` flag alone.
+#[allow(dead_code)]
 pub(crate) fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }

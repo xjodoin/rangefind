@@ -26,7 +26,7 @@ fn set_opt(target: &mut Obj, key: &str, value: Option<Value>) {
             target.insert(key.to_string(), value);
         }
         None => {
-            target.shift_remove(key);
+            target.remove(key);
         }
     }
 }
@@ -104,16 +104,29 @@ fn first_truthy<'a>(result: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 
 fn reverse_address_result(result: &Value) -> Value {
     let address = trim(&js_string_or_empty(first_truthy(result, &["address", "name", "title"]))).to_string();
-    let ranged = field(result, "type") == Some(&json!("interpolated_address_range"));
-    let precise = is_truthy(field(result, "house_number"));
+    let ranged = field(result, "type") == Some(&json!("interpolated_address_range"))
+        || field(result, "interpolated") == Some(&Value::Bool(true));
+    let centroid = field(result, "address_accuracy") == Some(&json!("centroid"))
+        || field(result, "reverseGeocodeAccuracy") == Some(&json!("centroid"))
+        || field(result, "locationType") == Some(&json!("GEOMETRIC_CENTER"));
+    let precise = is_truthy(field(result, "house_number")) && !ranged && !centroid;
     let mut out = spread(result);
     if !address.is_empty() {
         out.insert("address".into(), Value::String(address.clone()));
         out.insert("formattedAddress".into(), Value::String(address));
     }
     out.insert("addressComponents".into(), reverse_address_components(result));
-    out.insert("reverseGeocodeAccuracy".into(), json!(if ranged { "range" } else if precise { "address-point" } else { "address" }));
-    out.insert("locationType".into(), json!(if ranged { "RANGE_INTERPOLATED" } else if precise { "ROOFTOP" } else { "GEOMETRIC_CENTER" }));
+    let (accuracy, loc_type) = if ranged {
+        ("range", "RANGE_INTERPOLATED")
+    } else if centroid {
+        ("centroid", "GEOMETRIC_CENTER")
+    } else if precise {
+        ("address-point", "ROOFTOP")
+    } else {
+        ("address", "GEOMETRIC_CENTER")
+    };
+    out.insert("reverseGeocodeAccuracy".into(), json!(accuracy));
+    out.insert("locationType".into(), json!(loc_type));
     out.insert("types".into(), json!([if ranged || precise { "street_address" } else { "route" }]));
     Value::Object(out)
 }
@@ -233,7 +246,7 @@ pub async fn reverse_geocode(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         "coordinate", "lat", "lon", "radiusMeters", "reverseGeocode", "resultTypes", "resultType", "locationTypes", "locationType",
         "localityRadiusMeters", "q", "near", "geo", "filters", "shards", "page", "size",
     ] {
-        engine_options.shift_remove(key);
+        engine_options.remove(key);
     }
     let engine_options = Value::Object(engine_options);
     let filters = field(raw, "filters").filter(|v| truthy_value(v)).cloned().unwrap_or(json!({}));
@@ -252,9 +265,59 @@ pub async fn reverse_geocode(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         ],
     );
     let response = ctx.search(request).await?;
-    let results = unique_reverse_address_results(
+    let containing_polygons = if ctx.has("geoContains") {
+        ctx.engine
+            .call("geoContains", json!({ "lat": lat, "lon": lon, "limit": 5 }))
+            .await
+            .ok()
+            .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
+            .filter(|items| !items.is_empty())
+    } else {
+        None
+    };
+    let mut results = unique_reverse_address_results(
         results_of(&response).iter().map(reverse_address_result).filter(|result| matches_reverse_filters(result, &result_types, &location_types)).collect(),
     );
+    // Fuse with exact building/POI hit when no close address point (< 30m) matched.
+    let closest_dist = results.first().and_then(|r| finite_number(field(r, "distanceMeters"))).unwrap_or(f64::INFINITY);
+    if closest_dist > 30.0 {
+        let mut poi_req = set(engine_options.clone(), vec![("q", json!(""))]);
+        if !coverage.is_empty() {
+            poi_req = set(poi_req, vec![("shards", strings(&coverage))]);
+        }
+        let poi_radius = requested_radius.min(50.0);
+        poi_req = with(
+            &poi_req,
+            vec![
+                ("filters", json!({ "facets": { "category": ["amenity", "shop", "tourism", "building"] } })),
+                ("geo", json!({ "near": coordinate.near(Some(poi_radius)), "sort": "distance" })),
+                ("page", json!(1)),
+                ("size", num(size.min(5.0))),
+            ],
+        );
+        if let Ok(poi_resp) = ctx.search(poi_req).await {
+            let mut fused: Vec<Value> = results;
+            for item in results_of(&poi_resp) {
+                let d = finite_number(field(&item, "distanceMeters")).unwrap_or(f64::INFINITY);
+                if d >= closest_dist {
+                    continue;
+                }
+                let mut enriched = reverse_address_result(&item);
+                if !is_truthy(field(&item, "house_number")) {
+                    enriched["reverseGeocodeAccuracy"] = json!(if field(&item, "category") == Some(&json!("building")) { "building" } else { "poi" });
+                    enriched["locationType"] = json!("GEOMETRIC_CENTER");
+                }
+                if matches_reverse_filters(&enriched, &result_types, &location_types) {
+                    fused.push(enriched);
+                }
+            }
+            fused.sort_by(by_distance);
+            results = slice_to(unique_reverse_address_results(fused), size);
+        }
+    }
+    if let Some(ref polygons) = containing_polygons {
+        base_stats.insert("osmReverseContaining".into(), Value::Array(polygons.clone()));
+    }
     let locality_requested = (result_types.is_empty() || result_types.iter().any(|t| LOCALITY_TYPES.contains(&t.as_str()) || t == "locality"))
         && (location_types.is_empty() || location_types.iter().any(|t| t == "APPROXIMATE"));
     if results.is_empty() && locality_requested {
@@ -365,7 +428,7 @@ async fn search_nearest_with_budget_fallback(ctx: &Ctx<'_>, params: Value) -> Re
                 return Err(error);
             }
             let mut geo = spread(geo.unwrap());
-            geo.shift_remove("sort");
+            geo.remove("sort");
             geo.insert("boost".into(), near_text_boost());
             let response = ctx.search(set(params, vec![("geo", Value::Object(geo))])).await?;
             let meters = |item: &Value| finite_number(field(item, "distanceMeters")).unwrap_or(f64::INFINITY);
@@ -1217,7 +1280,7 @@ pub(super) async fn resolve_site_details(ctx: &Ctx<'_>, response: &mut Value, al
                     row[field] = doc[field].clone();
                 }
             }
-            row.as_object_mut().unwrap().shift_remove("detailsPending");
+            row.as_object_mut().unwrap().remove("detailsPending");
         }
     }
     Ok(())
@@ -1301,7 +1364,7 @@ pub async fn search_along_route(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         "route", "query", "q", "corridorMeters", "limit", "constraints", "at", "now", "timeZone", "includeUnknownOpenNow",
         "requireCompleteOpeningHours", "routePositionMeters", "routeDirection", "viewport", "polylinePrecision", "size", "geo",
     ] {
-        engine_options.shift_remove(key);
+        engine_options.remove(key);
     }
     let engine_options = Value::Object(engine_options);
     let mut params = with(
@@ -1562,16 +1625,47 @@ pub async fn search_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let parsed = parse_osm_constraints(&query_param(raw), field(raw, "constraints"));
     let active = !parsed.constraints.is_empty();
     let requested_size = requested_limit(raw, 10.0);
-    let candidate_size = if active { js_min(100.0, js_max(32.0, requested_size * 4.0)) } else { requested_size };
-    let params = with(raw, vec![("q", Value::String(parsed.query.clone())), ("size", num(candidate_size))]);
-    let params = with_constraint_filters(params, &parsed.constraints, ctx);
-    let mut response = search_osm_query_base(ctx, &params).await?;
-    resolve_site_details(ctx, &mut response, active).await?;
+    let place_ranking = raw["placeRanking"] == true;
     if !active {
-        let response = collapse_site_duplicates(response);
+        let params = with(raw, vec![("q", Value::String(parsed.query.clone())), ("size", num(requested_size))]);
+        let mut response = search_osm_query_base(ctx, &params).await?;
+        resolve_site_details(ctx, &mut response, place_ranking).await?;
+        let mut response = collapse_site_duplicates(response);
+        let dedup_removed = super::quality::dedup_normalized_contacts(&mut response);
+        if dedup_removed > 0 {
+            if let Some(total) = response["total"].as_u64() {
+                response["total"] = json!(total.saturating_sub(dedup_removed as u64));
+            }
+            response["approximate"] = json!(true);
+            response = set_stats(response, vec![("crossSourceDuplicates", num(dedup_removed as f64))]);
+        }
         return Ok(recover_exact_name(ctx, &params, &response).await.unwrap_or(response));
     }
-    constrained_response(&response, &parsed.constraints, raw, requested_size)
+    // Iterative deepening for openNow / constrained pagination instead of a hard 100-row cap.
+    let tiers: &[f64] = &[64.0, 128.0, 256.0, 512.0, 1000.0];
+    let min_first = js_max(32.0, requested_size * 4.0);
+    let start_idx = tiers.iter().position(|&t| t >= min_first).unwrap_or(tiers.len() - 1);
+    let mut last_out = Value::Null;
+    let mut steps = 0usize;
+    for &candidate_size in &tiers[start_idx..] {
+        steps += 1;
+        let params = with(raw, vec![("q", Value::String(parsed.query.clone())), ("size", num(candidate_size))]);
+        let params = with_constraint_filters(params, &parsed.constraints, ctx);
+        let mut response = search_osm_query_base(ctx, &params).await?;
+        resolve_site_details(ctx, &mut response, true).await?;
+        let raw_len = results_len(&response) as f64;
+        let total = total_of(&response);
+        let out = constrained_response(&response, &parsed.constraints, raw, requested_size)?;
+        let matched = results_len(&out) as f64;
+        last_out = out;
+        if matched >= requested_size || raw_len < candidate_size || (total > 0.0 && total <= raw_len) {
+            break;
+        }
+    }
+    if steps > 1 {
+        last_out = set_stats(last_out, vec![("osmConstraintDeepeningSteps", num(steps as f64))]);
+    }
+    Ok(last_out)
 }
 
 // ------------------------------------------------------------ suggestions
@@ -1721,11 +1815,11 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
     let input_offset = if parsed_offset.is_finite() { js_max(0.0, js_min(original_len, parsed_offset.floor())) } else { original_len };
     let input = crate::util::jsstr::prefix16(&original_q, input_offset as usize);
     let mut params = spread(raw);
-    params.shift_remove("inputOffset");
-    params.shift_remove("near");
+    params.remove("inputOffset");
+    params.remove("near");
     params.insert("q".into(), Value::String(input.clone()));
     let hydrate_requested = params.get("hydrate") == Some(&Value::Bool(true));
-    params.shift_remove("hydrate");
+    params.remove("hydrate");
     let params = Value::Object(params);
     let requested_size = js_max(1.0, js_min(50.0, number_or(field(&params, "size"), 8.0).floor()));
     let anchor = near_anchor(raw).or_else(|| viewport_anchor(field(raw, "geo").and_then(|geo| field(geo, "box"))));
@@ -1746,6 +1840,35 @@ pub async fn suggest_osm_query(ctx: &Ctx<'_>, raw: &Value) -> Result<Value> {
         let suggestions: Vec<Value> = match field(&locality_response, "suggestions") {
             Some(Value::Array(items)) => items
                 .iter()
+                .filter(|item| {
+                    let text = js_string(field(item, "text"));
+                    if has_house_number(&text) || is_truthy(field(item, "house_number")) {
+                        return false;
+                    }
+                    if let Some(cat) = field(item, "category").and_then(Value::as_str) {
+                        if !cat.is_empty() && cat != "place" {
+                            return false;
+                        }
+                    }
+                    if let Some(kind) = field(item, "type").and_then(Value::as_str) {
+                        if !kind.is_empty() && kind != "place" && kind != "locality" && !is_locality_type(Some(&Value::String(kind.to_string()))) {
+                            return false;
+                        }
+                    }
+                    if let Some(res) = field(item, "result") {
+                        if let Some(cat) = field(res, "category").and_then(Value::as_str) {
+                            if !cat.is_empty() && cat != "place" {
+                                return false;
+                            }
+                        }
+                        if let Some(kind) = field(res, "type").and_then(Value::as_str) {
+                            if !kind.is_empty() && !is_locality_type(Some(&Value::String(kind.to_string()))) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
                 .map(|item| {
                     let base = without(item, &["doc", "docs", "docShard", "generation", "result", "results"]);
                     let text = js_string(field(item, "text"));
@@ -1940,5 +2063,24 @@ mod named_tests {
             assert_eq!(response["results"][0]["index"], 8);
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn reverse_address_preserves_components_and_downgrades_centroid_and_interpolated() {
+        let rooftop = reverse_address_result(&json!({
+            "house_number": "100", "street": "Main St", "city": "Montreal", "country": "CA"
+        }));
+        assert_eq!(rooftop["locationType"], "ROOFTOP");
+        assert!(rooftop["addressComponents"].as_array().unwrap().iter().any(|c| c["types"][0] == "street_number"));
+        let centroid = reverse_address_result(&json!({
+            "house_number": "100", "street": "Main St", "address_accuracy": "centroid"
+        }));
+        assert_eq!(centroid["locationType"], "GEOMETRIC_CENTER");
+        assert_eq!(centroid["reverseGeocodeAccuracy"], "centroid");
+        let ranged = reverse_address_result(&json!({
+            "house_number": "100", "street": "Main St", "interpolated": true
+        }));
+        assert_eq!(ranged["locationType"], "RANGE_INTERPOLATED");
+        assert_eq!(ranged["reverseGeocodeAccuracy"], "range");
     }
 }

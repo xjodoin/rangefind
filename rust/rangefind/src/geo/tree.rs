@@ -246,17 +246,36 @@ pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_RADIUS_METERS * js_min(1.0, a.sqrt()).asin()
 }
 
-/// Great-circle distance in meters between two E7 coordinates. Takes
-/// doubles because the box-distance helpers pass fractional latitudes.
-pub fn haversine_meters_e7(lat_e7_a: f64, lon_e7_a: f64, lat_e7_b: f64, lon_e7_b: f64) -> f64 {
+/// Monotone unit-sphere haversine `a` (`sin²(dφ/2) + cos(φ1)cos(φ2)sin²(dλ/2)`)
+/// — proportional to chordal distance² — for fast pruning/ranking without
+/// `sqrt`/`asin` per point.
+#[inline]
+pub fn haversine_a_e7(lat_e7_a: f64, lon_e7_a: f64, lat_e7_b: f64, lon_e7_b: f64) -> f64 {
     let phi1 = lat_e7_a * RADIANS_PER_E7;
     let phi2 = lat_e7_b * RADIANS_PER_E7;
     let d_phi = (lat_e7_b - lat_e7_a) * RADIANS_PER_E7;
     let d_lambda = (lon_e7_b - lon_e7_a) * RADIANS_PER_E7;
-    let sin_phi = (d_phi / 2.0).sin();
-    let sin_lambda = (d_lambda / 2.0).sin();
-    let a = sin_phi * sin_phi + phi1.cos() * phi2.cos() * sin_lambda * sin_lambda;
-    2.0 * EARTH_RADIUS_METERS * js_min(1.0, a.sqrt()).asin()
+    let sin_phi = (d_phi * 0.5).sin();
+    let sin_lambda = (d_lambda * 0.5).sin();
+    sin_phi * sin_phi + phi1.cos() * phi2.cos() * sin_lambda * sin_lambda
+}
+
+#[inline]
+pub fn radius_to_haversine_a(radius_meters: f64) -> f64 {
+    let half = js_min(std::f64::consts::PI / 2.0, radius_meters.max(0.0) / (2.0 * EARTH_RADIUS_METERS));
+    let s = half.sin();
+    s * s
+}
+
+#[inline]
+pub fn haversine_a_to_meters(a: f64) -> f64 {
+    2.0 * EARTH_RADIUS_METERS * js_min(1.0, a.max(0.0).sqrt()).asin()
+}
+
+/// Great-circle distance in meters between two E7 coordinates. Takes
+/// doubles because the box-distance helpers pass fractional latitudes.
+pub fn haversine_meters_e7(lat_e7_a: f64, lon_e7_a: f64, lat_e7_b: f64, lon_e7_b: f64) -> f64 {
+    haversine_a_to_meters(haversine_a_e7(lat_e7_a, lon_e7_a, lat_e7_b, lon_e7_b))
 }
 
 fn lon_delta_e7(a: f64, b: f64) -> f64 {
@@ -361,29 +380,33 @@ pub fn box_contains_point_e7(b: &GeoBox, lat_e7: i64, lon_e7: i64) -> bool {
     lat_e7 >= b.min_lat_e7 && lat_e7 <= b.max_lat_e7 && lon_e7 >= b.min_lon_e7 && lon_e7 <= b.max_lon_e7
 }
 
-/// Farthest distance from a point to anywhere inside a box.
+/// Farthest distance from a point to anywhere inside a box (stack arrays only).
 pub fn point_to_box_max_distance_meters_e7(lat_e7: i64, lon_e7: i64, b: &GeoBox) -> f64 {
     let (lat, lon) = (lat_e7 as f64, lon_e7 as f64);
     let (min_lat, max_lat) = (b.min_lat_e7 as f64, b.max_lat_e7 as f64);
-    let mut lon_candidates = vec![b.min_lon_e7 as f64, b.max_lon_e7 as f64];
+    let mut lon_candidates = [b.min_lon_e7 as f64, b.max_lon_e7 as f64, 0.0];
+    let mut lon_count = 2usize;
     let mut antipode_lon = lon + 1_800_000_000.0;
     if antipode_lon >= LON_MAX_F {
         antipode_lon -= 2.0 * LON_MAX_F;
     }
     if lon_in_range(b, antipode_lon) {
-        lon_candidates.push(antipode_lon);
+        lon_candidates[lon_count] = antipode_lon;
+        lon_count += 1;
     }
     let mut max = 0.0;
-    for candidate_lon in lon_candidates {
+    for &candidate_lon in &lon_candidates[..lon_count] {
         let d_lambda = lon_delta_e7(lon, candidate_lon) * RADIANS_PER_E7;
-        let mut lat_candidates = vec![min_lat, max_lat];
+        let mut lat_candidates = [min_lat, max_lat, 0.0];
+        let mut lat_count = 2usize;
         if d_lambda.cos() < 0.0 {
             let critical = ((lat * RADIANS_PER_E7).tan() / d_lambda.cos()).atan() / RADIANS_PER_E7;
             if critical >= min_lat && critical <= max_lat {
-                lat_candidates.push(critical);
+                lat_candidates[lat_count] = critical;
+                lat_count += 1;
             }
         }
-        for candidate_lat in lat_candidates {
+        for &candidate_lat in &lat_candidates[..lat_count] {
             let distance = haversine_meters_e7(lat, lon, candidate_lat, candidate_lon);
             if distance > max {
                 max = distance;
@@ -694,7 +717,7 @@ impl CachedLeaf {
             let at = columns.offsets[col * self.count + index] as usize;
             let value = doc_decode_value(&mut Reader::at(&columns.data, at), true)?;
             if !value.is_null() && field != "index" {
-                js_object_set(&mut row, field.clone(), value);
+                row.insert(field.clone(), value);
             }
         }
         Ok(row)
@@ -702,7 +725,12 @@ impl CachedLeaf {
 }
 
 pub(crate) fn decode_cached_leaf(bytes: &[u8], expected_name: Option<&str>) -> Result<CachedLeaf> {
+    decode_cached_leaf_bytes(crate::util::bytes::Bytes::new(bytes.to_vec()), expected_name)
+}
+
+pub(crate) fn decode_cached_leaf_bytes(bytes_buf: crate::util::bytes::Bytes, expected_name: Option<&str>) -> Result<CachedLeaf> {
     const TRAILING: &str = "Rangefind geo leaf page has trailing bytes.";
+    let bytes: &[u8] = &bytes_buf;
     assert_magic(bytes, &GEO_LEAF_PAGE_MAGIC, "Unsupported Rangefind geo leaf page")?;
     let mut reader = Reader::at(bytes, GEO_LEAF_PAGE_MAGIC.len());
     let version = reader.varint();
@@ -735,16 +763,13 @@ pub(crate) fn decode_cached_leaf(bytes: &[u8], expected_name: Option<&str>) -> R
             capsule_fields.push(read_utf8(&mut reader));
         }
     }
-    // Typed-array allocation limit, then the body walk. A missing width byte
-    // makes every later JS position NaN: the v1 trailing check fails and a
-    // v2 page hands the whole buffer to the capsule decoder.
     if count_raw > (u32::MAX as u64) {
         return Err(Error::new(format!("Invalid typed array length: {count_raw}")));
     }
     let count = count_raw as usize;
     let (Some(lat_width), Some(lon_width), Some(doc_width)) = (lat_width, lon_width, doc_width) else {
         if version >= GEO_LEAF_CAPSULE_VERSION {
-            decode_doc_page_columns(bytes, &capsule_fields)?;
+            decode_doc_page_columns(bytes_buf, 0, &capsule_fields)?;
         }
         return Err(Error::new(TRAILING));
     };
@@ -752,7 +777,7 @@ pub(crate) fn decode_cached_leaf(bytes: &[u8], expected_name: Option<&str>) -> R
     let body_end = reader.pos as u128 + count as u128 * (lat_width + lon_width + doc_width) as u128;
     if body_end > bytes.len() as u128 {
         if version >= GEO_LEAF_CAPSULE_VERSION {
-            decode_doc_page_columns(&[], &capsule_fields)?;
+            decode_doc_page_columns(crate::util::bytes::Bytes::empty(), 0, &capsule_fields)?;
         }
         return Err(Error::new(TRAILING));
     }
@@ -773,7 +798,8 @@ pub(crate) fn decode_cached_leaf(bytes: &[u8], expected_name: Option<&str>) -> R
         pos += doc_width;
     }
     let columns = if version >= GEO_LEAF_CAPSULE_VERSION {
-        let (rows, columns) = decode_doc_page_columns(&bytes[pos..], &capsule_fields)?;
+        let len = bytes_buf.len();
+        let (rows, columns) = decode_doc_page_columns(bytes_buf.slice(pos, len), 0, &capsule_fields)?;
         if rows != count {
             return Err(Error::new(format!(
                 "Rangefind geo leaf capsule row count {rows} does not match point count {count}."
@@ -840,19 +866,24 @@ fn doc_decode_value(reader: &mut Reader<'_>, materialize: bool) -> Result<Value>
             Ok(Value::Array(items))
         }
         Some(VALUE_JSON) => {
-            let text = decode_utf8(doc_read_bytes(reader)?);
+            let raw = doc_read_bytes(reader)?;
+            if !materialize {
+                return Ok(Value::Null);
+            }
+            let text = decode_utf8(raw);
             let parsed: Value = serde_json::from_str(&text)
                 .map_err(|error| Error::new(format!("Rangefind doc page JSON value is invalid: {error}")))?;
-            Ok(if materialize { js_json_value(parsed) } else { Value::Null })
+            Ok(normalize_json_numbers(parsed))
         }
         Some(other) => Err(Error::new(format!("Unsupported Rangefind doc page value type {other}."))),
         None => Err(Error::new("Unsupported Rangefind doc page value type undefined.")),
     }
 }
 
-// Validate even projected-out cells, including embedded JSON, before
-// admitting a leaf to the cache. Each value consumes at least one byte.
-fn decode_doc_page_columns(bytes: &[u8], fields: &[String]) -> Result<(usize, CapsuleColumns)> {
+// Validate structural bounds eagerly while skipping JSON parsing for
+// unprojected/discarded rows until `CachedLeaf::row` materializes winners.
+fn decode_doc_page_columns(bytes_buf: crate::util::bytes::Bytes, start: usize, fields: &[String]) -> Result<(usize, CapsuleColumns)> {
+    let bytes = &bytes_buf[start..];
     assert_magic(bytes, &DOC_PAGE_PAYLOAD_MAGIC, "Unsupported Rangefind doc page payload")?;
     let mut reader = Reader::at(bytes, DOC_PAGE_PAYLOAD_MAGIC.len());
     let version = reader.varint();
@@ -875,51 +906,16 @@ fn decode_doc_page_columns(bytes: &[u8], fields: &[String]) -> Result<(usize, Ca
     if !fields.is_empty() && reader.pos != bytes.len() {
         return Err(Error::new("Rangefind doc page payload has trailing bytes."));
     }
-    Ok((count, CapsuleColumns { data: bytes.to_vec(), offsets }))
+    let len = bytes_buf.len();
+    Ok((count, CapsuleColumns { data: bytes_buf.slice(start, len).to_vec(), offsets }))
 }
 
-/// True for canonical array-index property names, which JS objects order
-/// ascending before every other key.
-fn is_array_index(key: &str) -> bool {
-    if key.is_empty() || key.len() > 10 || !key.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if key.len() > 1 && key.starts_with('0') {
-        return false;
-    }
-    key.parse::<u64>().map(|n| n < u32::MAX as u64).unwrap_or(false)
-}
-
-/// `object[key] = value` with JS property order.
-fn js_object_set(map: &mut Map<String, Value>, key: String, value: Value) {
-    if let Some(slot) = map.get_mut(&key) {
-        *slot = value;
-        return;
-    }
-    if is_array_index(&key) {
-        let n: u64 = key.parse().unwrap_or(0);
-        let position = map
-            .keys()
-            .take_while(|existing| is_array_index(existing) && existing.parse::<u64>().unwrap_or(0) < n)
-            .count();
-        map.shift_insert(position, key, value);
-    } else {
-        map.insert(key, value);
-    }
-}
-
-/// Re-shapes a parsed JSON value the way `JSON.parse` would hold it: object
-/// keys in JS property order and numbers as doubles.
-fn js_json_value(value: Value) -> Value {
+fn normalize_json_numbers(value: Value) -> Value {
     match value {
         Value::Number(number) => num(number.as_f64().unwrap_or(f64::NAN)),
-        Value::Array(items) => Value::Array(items.into_iter().map(js_json_value).collect()),
+        Value::Array(items) => Value::Array(items.into_iter().map(normalize_json_numbers).collect()),
         Value::Object(entries) => {
-            let mut out = Map::new();
-            for (key, item) in entries {
-                js_object_set(&mut out, key, js_json_value(item));
-            }
-            Value::Object(out)
+            Value::Object(entries.into_iter().map(|(k, v)| (k, normalize_json_numbers(v))).collect())
         }
         other => other,
     }
@@ -943,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_leaf_validates_even_the_rows_we_do_not_project() {
+    fn compact_leaf_skips_eager_json_parse_until_materialized() {
         let mut bytes = b"RFGL\x02\x01p\x02".to_vec();
         bytes.extend([0, 0, 0, 0, 1, 1, 1]); // bbox and coordinate/doc widths
         bytes.extend(b"\x02\x04name\x03tag");
@@ -953,19 +949,10 @@ mod tests {
         assert!(leaf.capsules.is_none());
         assert_eq!(Value::Object(leaf.row(0).unwrap()), json!({"name":"A"}));
         assert_eq!(Value::Object(leaf.row(1).unwrap()), json!({"name":"B","tag":{}}));
+        // Corrupt JSON is deferred until the row is materialized.
         *bytes.last_mut().unwrap() = b'!';
-        assert!(decode_cached_leaf(&bytes, Some("p")).is_err());
-    }
-
-    #[test]
-    fn js_key_order() {
-        let mut map = Map::new();
-        js_object_set(&mut map, "index".into(), json!(0));
-        js_object_set(&mut map, "b".into(), json!(1));
-        js_object_set(&mut map, "10".into(), json!(2));
-        js_object_set(&mut map, "2".into(), json!(3));
-        js_object_set(&mut map, "02".into(), json!(4));
-        let keys: Vec<_> = map.keys().cloned().collect();
-        assert_eq!(keys, ["2", "10", "index", "b", "02"]);
+        let corrupt = decode_cached_leaf(&bytes, Some("p")).unwrap();
+        assert_eq!(Value::Object(corrupt.row(0).unwrap()), json!({"name":"A"}));
+        assert!(corrupt.row(1).is_err());
     }
 }

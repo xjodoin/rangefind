@@ -15,7 +15,6 @@
 pub mod abbreviations;
 pub mod address;
 pub mod codec;
-mod fdlibm;
 pub mod lexicon;
 pub mod suggest_routing;
 mod text;
