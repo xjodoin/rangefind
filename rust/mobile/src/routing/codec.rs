@@ -1,11 +1,14 @@
 //! Defensive readers for the public rfroutegraph-v1 range format.
 use super::{Point, Result};
 use flate2::read::GzDecoder;
-use std::io::Read;
+use std::{io::Read, sync::OnceLock};
 
 pub(super) fn inflate(data: &[u8], expected: Option<u32>) -> Result<Vec<u8>> {
     let limit = expected.unwrap_or(64 << 20).min(64 << 20);
     let mut bytes = Vec::new();
+    if let Some(n) = expected {
+        bytes.reserve_exact((n as usize).min(64 << 20));
+    }
     GzDecoder::new(data)
         .take(u64::from(limit) + 1)
         .read_to_end(&mut bytes)
@@ -293,7 +296,8 @@ impl Root {
             .ok_or_else(|| "Missing route pack".into())
     }
 }
-#[derive(Clone)]
+
+#[derive(Clone, Copy)]
 pub(super) struct Edge {
     pub from: u32,
     pub to: u32,
@@ -311,15 +315,19 @@ pub(super) struct Edge {
     pub lane_sign: u32,
     pub reach: u32,
     pub flags: u32,
-    pub lanes: Vec<u32>,
-    pub access: Vec<u32>,
     pub geom: u32,
 }
+
 pub(super) struct Cell {
     pub first: u32,
     pub offsets: Vec<usize>,
     pub edges: Vec<Edge>,
+    /// Flat CSR lane arrays matching `route_graph.js` (zero per-edge Vec allocs).
+    pub lane_offsets: Vec<u32>,
+    pub lane_masks: Vec<u8>,
+    pub lane_access: Vec<u8>,
 }
+
 impl Cell {
     pub fn read(data: &[u8], id: usize, root: &Root) -> Result<(Self, Option<Geometry>)> {
         let (mut r, version) = Reader::open(data, b"RFRC", &[14, 15])?;
@@ -334,7 +342,7 @@ impl Cell {
         }
         let (lat, lon) = (r.delta()?, r.delta()?);
         let widths = r.take(2)?;
-        let mut column = |width: u8, base: i64| -> Result<Vec<i64>> {
+        let mut column = |width: u8, base: i64| -> Result<Vec<i32>> {
             if !matches!(width, 1 | 2 | 4) {
                 return Err("Invalid coordinate width".into());
             }
@@ -343,28 +351,33 @@ impl Cell {
             if !compact {
                 return Ok(vec![]);
             }
-            Ok(raw
-                .chunks_exact(w)
+            raw.chunks_exact(w)
                 .map(|bytes| {
                     let mut v = [0; 4];
                     v[..w].copy_from_slice(bytes);
-                    base + i64::from(u32::from_le_bytes(v))
+                    i32::try_from(base + i64::from(u32::from_le_bytes(v)))
+                        .map_err(|_| "Invalid shape coordinate".into())
                 })
-                .collect())
+                .collect()
         };
         let lats = column(widths[0], lat)?;
         let lons = column(widths[1], lon)?;
         let coord = |id: u32| {
             let slot = (id - first) as usize;
-            Point(lats[slot] as f64, lons[slot] as f64)
+            Point([lats[slot], lons[slot]])
         };
         let mut endpoints = Vec::new();
         let n = r.count()?;
         if count as usize > r.0.len() || n > 500_000 {
             return Err("Invalid route cell counts".into());
         }
-        let mut offsets = vec![0];
-        let mut edges = Vec::new();
+        let mut offsets = Vec::with_capacity(count as usize + 1);
+        offsets.push(0);
+        let mut edges = Vec::with_capacity(n);
+        let mut lane_offsets = Vec::with_capacity(n + 1);
+        lane_offsets.push(0);
+        let mut lane_masks = Vec::new();
+        let mut lane_access = Vec::new();
         for from in first..first + count {
             for _ in 0..r.count()? {
                 let to = r.add(from)?;
@@ -388,13 +401,16 @@ impl Cell {
                     lane_sign: r.num()?,
                     reach: r.num()?,
                     flags: r.num()?,
-                    lanes: r.list(Reader::num)?,
-                    access: vec![],
                     geom: 0,
                 };
-                for _ in 0..e.lanes.len() {
-                    e.access.push(r.num()?)
+                let lane_count = r.count()?;
+                for _ in 0..lane_count {
+                    lane_masks.push((r.num()? & 0xff) as u8);
                 }
+                for _ in 0..lane_count {
+                    lane_access.push((r.num()? & 0xff) as u8);
+                }
+                lane_offsets.push(lane_masks.len() as u32);
                 let external = if to < first || to >= first + count {
                     Some((r.delta()?, r.delta()?))
                 } else {
@@ -409,7 +425,10 @@ impl Cell {
                     if code < 2 {
                         let a = coord(from);
                         let b = match external {
-                            Some((dy, dx)) => Point(a.0 + dy as f64, a.1 + dx as f64),
+                            Some((dy, dx)) => Point::from_i64(
+                                i64::from(a.0[0]) + dy,
+                                i64::from(a.0[1]) + dx,
+                            )?,
                             None => coord(to),
                         };
                         endpoints.push(if code == 0 { (a, b) } else { (b, a) });
@@ -435,14 +454,12 @@ impl Cell {
                 let mut line = Vec::with_capacity(n + 2);
                 line.push(last);
                 for _ in 0..n {
-                    last.0 += r.delta()? as f64;
-                    last.1 += r.delta()? as f64;
+                    let lat = i64::from(last.0[0]) + r.delta()?;
+                    let lon = i64::from(last.0[1]) + r.delta()?;
+                    last = Point::from_i64(lat, lon)?;
                     line.push(last);
                 }
                 line.push(end);
-                if line.iter().any(|p| p.0.abs() > 9e8 || p.1.abs() > 18e8) {
-                    return Err("Invalid shape coordinate".into());
-                }
                 lines.push(line);
             }
             Some(Geometry(lines))
@@ -455,10 +472,14 @@ impl Cell {
                 first,
                 offsets,
                 edges,
+                lane_offsets,
+                lane_masks,
+                lane_access,
             },
             geometry,
         ))
     }
+
     pub fn row(&self, node: u32) -> std::ops::Range<usize> {
         let i = node.wrapping_sub(self.first) as usize;
         if i >= self.offsets.len() - 1 {
@@ -466,6 +487,86 @@ impl Cell {
         } else {
             self.offsets[i]..self.offsets[i + 1]
         }
+    }
+
+    pub fn lanes(&self, edge_idx: usize) -> &[u8] {
+        let Some(&start) = self.lane_offsets.get(edge_idx) else {
+            return &[];
+        };
+        let Some(&end) = self.lane_offsets.get(edge_idx + 1) else {
+            return &[];
+        };
+        self.lane_masks
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+
+    pub fn lane_access(&self, edge_idx: usize) -> &[u8] {
+        let Some(&start) = self.lane_offsets.get(edge_idx) else {
+            return &[];
+        };
+        let Some(&end) = self.lane_offsets.get(edge_idx + 1) else {
+            return &[];
+        };
+        self.lane_access
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+}
+
+/// Zero-copy oriented view over a polyline slice.
+#[derive(Clone, Copy)]
+pub(super) struct Oriented<'a> {
+    pts: &'a [Point],
+    rev: bool,
+}
+
+impl<'a> Oriented<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pts.len()
+    }
+    #[inline]
+    pub fn last(&self) -> Option<Point> {
+        if self.rev {
+            self.pts.first().copied()
+        } else {
+            self.pts.last().copied()
+        }
+    }
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = Point> + '_ {
+        let len = self.pts.len();
+        (0..len).map(move |i| {
+            if self.rev {
+                self.pts[len - 1 - i]
+            } else {
+                self.pts[i]
+            }
+        })
+    }
+    #[inline]
+    pub fn slice_iter(&self, range: std::ops::Range<usize>) -> Option<impl Iterator<Item = Point> + '_> {
+        if range.start > range.end || range.end > self.pts.len() {
+            return None;
+        }
+        let pts = self.pts;
+        let rev = self.rev;
+        let len = pts.len();
+        Some(range.map(move |i| if rev { pts[len - 1 - i] } else { pts[i] }))
+    }
+}
+
+impl std::ops::Index<usize> for Oriented<'_> {
+    type Output = Point;
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        let idx = if self.rev {
+            self.pts.len() - 1 - index
+        } else {
+            index
+        };
+        &self.pts[idx]
     }
 }
 
@@ -497,18 +598,16 @@ impl Geometry {
         Ok(Self(lines))
     }
     fn lines(mut r: Reader<'_>) -> Result<Vec<Vec<Point>>> {
-        let mut origin = Point(0., 0.);
+        let mut origin = (0i64, 0i64);
         let lines = r.list(|r| {
-            let mut last = origin;
+            let (mut lat, mut lon) = origin;
             let points = r.list(|r| {
-                last.0 += r.delta()? as f64;
-                last.1 += r.delta()? as f64;
-                if last.0.abs() > 9e8 || last.1.abs() > 18e8 {
-                    return Err("Invalid route coordinate".into());
-                }
-                Ok(last)
+                lat += r.delta()?;
+                lon += r.delta()?;
+                Point::from_i64(lat, lon)
             })?;
-            origin = *points.first().ok_or("Empty geometry")?;
+            let first = *points.first().ok_or("Empty geometry")?;
+            origin = (i64::from(first.0[0]), i64::from(first.0[1]));
             Ok(points)
         })?;
         r.end()?;
@@ -520,14 +619,15 @@ impl Geometry {
             .map(Vec::as_slice)
             .ok_or_else(|| "Missing geometry".into())
     }
-    pub fn oriented(&self, reference: u32) -> Result<Vec<Point>> {
-        let mut points = self.points(reference)?.to_vec();
-        if reference & 1 != 0 {
-            points.reverse();
-        }
-        Ok(points)
+    pub fn oriented(&self, reference: u32) -> Result<Oriented<'_>> {
+        let pts = self.points(reference)?;
+        Ok(Oriented {
+            pts,
+            rev: reference & 1 != 0,
+        })
     }
 }
+
 #[derive(Clone, Copy)]
 pub(super) struct ArcEdge {
     pub to: u32,
@@ -536,13 +636,75 @@ pub(super) struct ArcEdge {
     pub limit: u32,
     pub flags: u32,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct RevArcEdge {
+    pub from: u32,
+    pub cost: u32,
+    pub clique: bool,
+    pub limit: u32,
+    pub flags: u32,
+}
+
+pub(super) struct RevOverlay {
+    nodes: Vec<u32>,
+    offsets: Vec<usize>,
+    edges: Vec<RevArcEdge>,
+}
+
+impl RevOverlay {
+    fn build(overlay: &Overlay) -> Self {
+        let mut pairs: Vec<(u32, RevArcEdge)> = Vec::with_capacity(overlay.edges.len());
+        for (i, &from) in overlay.nodes.iter().enumerate() {
+            for e in &overlay.edges[overlay.offsets[i]..overlay.offsets[i + 1]] {
+                pairs.push((
+                    e.to,
+                    RevArcEdge {
+                        from,
+                        cost: e.cost,
+                        clique: e.clique,
+                        limit: e.limit,
+                        flags: e.flags,
+                    },
+                ));
+            }
+        }
+        pairs.sort_unstable_by_key(|(to, _)| *to);
+        let mut nodes = Vec::new();
+        let mut offsets = Vec::new();
+        let mut edges = Vec::with_capacity(pairs.len());
+        for (to, rev_edge) in pairs {
+            if nodes.last() != Some(&to) {
+                nodes.push(to);
+                offsets.push(edges.len());
+            }
+            edges.push(rev_edge);
+        }
+        offsets.push(edges.len());
+        Self {
+            nodes,
+            offsets,
+            edges,
+        }
+    }
+
+    pub fn row(&self, node: u32) -> &[RevArcEdge] {
+        match self.nodes.binary_search(&node) {
+            Ok(i) => &self.edges[self.offsets[i]..self.offsets[i + 1]],
+            Err(_) => &[],
+        }
+    }
+}
+
 pub(super) struct Overlay {
     nodes: Vec<u32>,
     offsets: Vec<usize>,
     edges: Vec<ArcEdge>,
+    rev: OnceLock<RevOverlay>,
 }
+
 impl Overlay {
-    pub fn read(data: &[u8], sliced: bool, max: u32) -> Result<Self> {
+    pub fn read(data: &[u8], sliced: bool, max: u32, predictor: &mut Vec<u32>) -> Result<Self> {
         let (mut r, version) = if sliced {
             Reader::open(data, b"RFTS", &[1, 2])?
         } else {
@@ -550,7 +712,7 @@ impl Overlay {
         };
         let _ = (r.num()?, r.num()?);
         let n = r.count()?;
-        let mut nodes = Vec::new();
+        let mut nodes = Vec::with_capacity(n);
         let mut last = 0u32;
         let mut next = |r: &mut Reader<'_>, nodes: &mut Vec<u32>| -> Result<()> {
             last = last.checked_add(r.num()?).ok_or("Invalid node delta")?;
@@ -567,7 +729,13 @@ impl Overlay {
         }
         let count = r.count()?;
         let compact = version == if sliced { 2 } else { 4 };
-        let mut predictor = if compact { vec![0u32; 4096] } else { vec![] };
+        if compact {
+            if predictor.len() != 4096 {
+                predictor.resize(4096, 0);
+            } else {
+                predictor.fill(0);
+            }
+        }
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
         let mut edges = Vec::with_capacity(count);
@@ -628,12 +796,18 @@ impl Overlay {
             nodes,
             offsets,
             edges,
+            rev: OnceLock::new(),
         })
     }
+
     pub fn row(&self, node: u32) -> &[ArcEdge] {
         match self.nodes.binary_search(&node) {
             Ok(i) => &self.edges[self.offsets[i]..self.offsets[i + 1]],
             Err(_) => &[],
         }
+    }
+
+    pub fn rev_row(&self, node: u32) -> &[RevArcEdge] {
+        self.rev.get_or_init(|| RevOverlay::build(self)).row(node)
     }
 }

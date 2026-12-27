@@ -1,9 +1,12 @@
-//! One poll can contain both many requests for a pack and many ranges
-//! within one request. Share six workers across both forms.
+//! Async HTTP/2 range coalescing. One poll can contain both many requests
+//! for a pack and many ranges within one request. Multiplex up to six
+//! concurrent flights on the shared Tokio runtime with zero OS thread spawns.
+use crate::io::{self, CancelToken, CANCELLED_ERR};
+use futures::stream::{self, StreamExt};
 pub(super) use rangefind::host::http::window;
 use rangefind::host::http::{pack_range, plan};
 use serde_json::Value;
-use std::{sync::Mutex, thread};
+use std::future::Future;
 
 const WORKERS: usize = 6;
 
@@ -11,46 +14,15 @@ type Span = (u64, u64);
 type Reply = Result<Vec<u8>, String>;
 type Response = Result<Vec<Vec<u8>>, String>;
 
-struct Job<'a> {
+struct Job {
     url: String,
     range: Option<Span>,
-    parts: Vec<(Span, &'a mut Reply)>,
+    // (req_idx, part_idx, offset, length)
+    parts: Vec<(usize, usize, u64, u64)>,
 }
 
-impl Job<'_> {
-    fn run(&mut self, read: &impl Fn(&str, Option<Span>) -> Reply) {
-        let bytes = read(&self.url, self.range);
-        if self.parts.len() == 1 {
-            *self.parts[0].1 = bytes;
-            return;
-        }
-        let (base, len) = self.range.expect("only ranges can merge");
-        for &mut ((offset, length), ref mut reply) in &mut self.parts {
-            **reply = match &bytes {
-                Ok(data) if data.len() as u64 == len => {
-                    let start = (offset - base) as usize;
-                    Ok(data[start..start + length as usize].to_vec())
-                }
-                // Only retry range-specific failures. A timeout, rate limit
-                // or missing pack must not trigger a new request per part.
-                Err(e)
-                    if !e.starts_with("Invalid Range response (416")
-                        && !e.starts_with("Invalid Range response (413")
-                        && e != "Unexpected read size" =>
-                {
-                    Err(e.clone())
-                }
-                _ => read(&self.url, Some((offset, length))),
-            };
-        }
-    }
-}
-
-pub(super) fn batch(
-    requests: &[Value],
-    read: impl Fn(&str, Option<Span>) -> Reply + Sync,
-) -> Vec<Response> {
-    let mut replies: Vec<_> = requests
+fn prepare(requests: &[Value]) -> (Vec<Vec<Reply>>, Vec<Job>) {
+    let mut replies: Vec<Vec<Reply>> = requests
         .iter()
         .map(|r| {
             let n = r["ranges"].as_array().map_or(1, |v| v.len().max(1));
@@ -59,7 +31,7 @@ pub(super) fn batch(
         .collect();
     let mut jobs = Vec::new();
     let mut remote = Vec::new();
-    for (request, slots) in requests.iter().zip(&mut replies) {
+    for (req_idx, (request, slots)) in requests.iter().zip(&mut replies).enumerate() {
         let url = request["url"].as_str().unwrap_or_default();
         let Some(ranges) = request["ranges"].as_array() else {
             slots[0] = Err("Missing ranges".into());
@@ -69,11 +41,11 @@ pub(super) fn batch(
             jobs.push(Job {
                 url: url.into(),
                 range: None,
-                parts: vec![((0, 0), &mut slots[0])],
+                parts: vec![(req_idx, 0, 0, 0)],
             });
             continue;
         }
-        for (r, slot) in ranges.iter().zip(slots) {
+        for (part_idx, (r, slot)) in ranges.iter().zip(slots).enumerate() {
             let Some(offset) = r[0].as_u64() else {
                 *slot = Err("Invalid offset".into());
                 continue;
@@ -83,12 +55,12 @@ pub(super) fn batch(
                 continue;
             };
             if let Some(pointer) = pack_range(url, offset, len) {
-                remote.push((pointer, slot));
+                remote.push((pointer, (req_idx, part_idx)));
             } else {
                 jobs.push(Job {
                     url: url.into(),
                     range: Some((offset, len)),
-                    parts: vec![((offset, len), slot)],
+                    parts: vec![(req_idx, part_idx, offset, len)],
                 });
             }
         }
@@ -100,32 +72,104 @@ pub(super) fn batch(
             parts: group
                 .items
                 .into_iter()
-                .map(|(p, slot)| ((p.offset, p.length), slot))
+                .map(|(p, (req_idx, part_idx))| (req_idx, part_idx, p.offset, p.length))
                 .collect(),
         });
     }
-    let workers = jobs.len().min(WORKERS);
-    let queue = Mutex::new(jobs.into_iter());
-    let drain = || loop {
-        let Some(mut job) = queue.lock().unwrap().next() else {
-            break;
-        };
-        // Preserve the host's read error on a failed worker, even when
-        // this is the calling thread. Unfilled slots start as errors.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(&read)));
-    };
-    thread::scope(|scope| {
-        for _ in 1..workers {
-            // A worker allocation failure just reduces parallelism.
-            let _ = thread::Builder::new().spawn_scoped(scope, drain);
+    (replies, jobs)
+}
+
+fn should_retry_part(err: &str) -> bool {
+    err.starts_with("Invalid Range response (416")
+        || err.starts_with("Invalid Range response (413")
+        || err == "Unexpected read size"
+}
+
+pub(super) async fn batch_async<F, Fut>(
+    requests: &[Value],
+    read: F,
+    cancel: Option<&CancelToken>,
+) -> Vec<Response>
+where
+    F: Fn(String, Option<Span>) -> Fut + Sync,
+    Fut: Future<Output = Reply>,
+{
+    let (mut replies, jobs) = prepare(requests);
+    let results: Vec<(Vec<(usize, usize)>, Vec<Reply>)> = stream::iter(jobs)
+        .map(|job| {
+            let read = &read;
+            async move {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    let slots = job.parts.iter().map(|&(r, p, _, _)| (r, p)).collect();
+                    let vals = vec![Err(CANCELLED_ERR.to_owned()); job.parts.len()];
+                    return (slots, vals);
+                }
+                if job.parts.len() == 1 {
+                    let (r, p, _, _) = job.parts[0];
+                    let bytes = read(job.url, job.range).await;
+                    return (vec![(r, p)], vec![bytes]);
+                }
+                let bytes = read(job.url.clone(), job.range).await;
+                let (base, len) = job.range.expect("only ranges can merge");
+                let mut slots = Vec::with_capacity(job.parts.len());
+                let mut vals = Vec::with_capacity(job.parts.len());
+                for (r, p, offset, length) in job.parts {
+                    slots.push((r, p));
+                    let part = match &bytes {
+                        Ok(data) if data.len() as u64 == len => {
+                            let start = (offset - base) as usize;
+                            Ok(data[start..start + length as usize].to_vec())
+                        }
+                        Err(e) if !should_retry_part(e) => Err(e.clone()),
+                        _ => read(job.url.clone(), Some((offset, length))).await,
+                    };
+                    vals.push(part);
+                }
+                (slots, vals)
+            }
+        })
+        .buffer_unordered(WORKERS)
+        .collect()
+        .await;
+    for (slots, vals) in results {
+        for ((r, p), v) in slots.into_iter().zip(vals) {
+            replies[r][p] = v;
         }
-        drain();
-    });
-    drop(queue);
+    }
     replies
         .into_iter()
         .map(|parts| parts.into_iter().collect())
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn batch(
+    requests: &[Value],
+    read: impl Fn(&str, Option<Span>) -> Reply + Sync,
+) -> Vec<Response> {
+    io::block_on(batch_async(
+        requests,
+        |url, span| {
+            let res = read(&url, span);
+            async move { res }
+        },
+        None,
+    ))
+}
+
+#[allow(dead_code)]
+pub(super) fn batch_blocking(
+    requests: &[Value],
+    read: impl Fn(&str, Option<Span>) -> Reply + Sync,
+) -> Vec<Response> {
+    io::block_on(batch_async(
+        requests,
+        |url, span| {
+            let res = read(&url, span);
+            async move { res }
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]

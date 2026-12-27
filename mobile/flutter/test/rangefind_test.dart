@@ -28,6 +28,41 @@ void main() {
         throwsA(isA<RangefindException>()));
   });
 
+  test('live ABI v2 session, device, pulseMesh, and cancel smoke test',
+      () async {
+    final client = await Rangefind.session(libraryPath: native.path);
+    addTearDown(client.close);
+    final info = await client.init({'routeBase': ''});
+    expect(info['routing'], false);
+    final identity = await client.device('load', {'name': 'Québec 🚆'})
+        as RangefindJson;
+    expect(identity['minted'], true);
+    expect(identity['name'], 'Québec 🚆');
+    final card = await client.device('card') as RangefindJson;
+    expect(card['publicKey'], identity['publicKey']);
+    expect(card.containsKey('privateKey'), isFalse);
+    final status = await client.pulseMesh('status');
+    expect(status['contributing'], false);
+    final token = RangefindCancelToken()..cancel();
+    await expectLater(
+        client.pulseMesh('status', const {}, token),
+        throwsA(isA<RangefindException>()
+            .having((e) => e.isCancelled, 'isCancelled', true)));
+    // Verify incompatible index check over ABI v2 byte buffers.
+    final dir = await Directory.systemTemp.createTemp('rf-abi2-upgrade');
+    addTearDown(() => dir.delete(recursive: true));
+    await File('${dir.path}/manifest.min.json')
+        .writeAsString('{"min_rangefind_version":"99.0.0"}');
+    await expectLater(
+        Rangefind.open(
+            baseUrl: dir.path,
+            libraryPath: native.path,
+            manifest: {'min_rangefind_version': '99.0.0'}),
+        throwsA(isA<RangefindException>()
+            .having((e) => e.code, 'code', 'RANGEFIND_INDEX_INCOMPATIBLE')
+            .having((e) => e.minimumVersion, 'minimumVersion', '99.0.0')));
+  }, skip: native.existsSync() ? false : 'Build mobile/build.sh host first');
+
   group('host ABI and native index', () {
     test('index upgrade survives the worker boundary', () async {
       final dir = await Directory.systemTemp.createTemp('rangefind-upgrade');
@@ -106,9 +141,13 @@ void main() {
       expect(card['publicKey'], identity['publicKey']);
       expect(card.containsKey('privateKey'), isFalse);
       expect(card['rows'], isNotEmpty);
-      final status = await client.request('pulseMesh', {'action': 'status'})
-          as RangefindJson;
+      final status = await client.pulseMesh('status');
       expect(status['contributing'], false);
+      final token = RangefindCancelToken()..cancel();
+      await expectLater(
+          client.pulseMesh('status', const {}, token),
+          throwsA(isA<RangefindException>()
+              .having((e) => e.isCancelled, 'isCancelled', true)));
     });
 
     test('failed opens release their worker', () async {

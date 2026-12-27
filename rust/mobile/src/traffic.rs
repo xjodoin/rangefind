@@ -5,10 +5,11 @@ mod sync;
 mod trust;
 mod wire;
 use crate::{
-    routing::Routing,
+    routing::{LiveState, MeshEdge, SegmentView},
     varint::{put, var},
 };
 use model::*;
+use rustc_hash::FxHashMap;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,11 +20,20 @@ use wire::*;
 
 type Key = (u64, u64);
 type Cell = (u64, u64);
+const MAX_ROADS: usize = 1024;
+const MAX_SEEN: usize = 32768;
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64
 }
 fn zone(c: Cell) -> Cell {
     (c.0 >> 6, c.1 >> 6)
@@ -63,6 +73,17 @@ struct Pending {
     cell: Cell,
     bytes: Vec<u8>,
 }
+
+#[derive(Default)]
+struct TopicCache {
+    epoch: Option<[u8; 8]>,
+    windows: [u64; 3],
+    window_len: usize,
+    zones: BTreeSet<Cell>,
+    list: Vec<String>,
+    version: u64,
+}
+
 #[derive(Default)]
 pub struct Traffic {
     sync: sync::SyncState,
@@ -73,8 +94,9 @@ pub struct Traffic {
     demo: bool,
     route: Vec<Road>,
     roads: BTreeMap<Key, Road>,
-    rows: BTreeMap<Key, Vec<Row>>,
-    seen: HashMap<[u8; 16], u64>,
+    rows: BTreeMap<Key, VecDeque<Row>>,
+    seen: FxHashMap<[u8; 16], u64>,
+    seen_order: VecDeque<[u8; 16]>,
     rates: HashMap<String, Rate>,
     outgoing: Vec<Pending>,
     forwards: Vec<Vec<u8>>,
@@ -94,6 +116,7 @@ pub struct Traffic {
     accepted: u64,
     dropped: u64,
     simulated_at: u64,
+    topic_cache: TopicCache,
 }
 impl Traffic {
     pub fn call(&mut self, a: &Value, epoch: &str, demo: bool) -> Result<Value, String> {
@@ -166,7 +189,7 @@ impl Traffic {
                     .rows
                     .iter()
                     .filter_map(|(k, rows)| {
-                        Some(display(self.roads.get(k)?, &aggregate(rows, now)?))
+                        Some(display(self.roads.get(k)?, &aggregate(rows.iter(), now)?))
                     })
                     .take(limit)
                     .collect();
@@ -202,6 +225,24 @@ impl Traffic {
         }
         Ok(status)
     }
+
+    pub fn follow_edges(&mut self, edges: Vec<MeshEdge>) {
+        self.route = edges
+            .into_iter()
+            .take(384)
+            .map(Road::from_mesh_edge)
+            .collect();
+        self.on_route();
+        if self.simulated {
+            for rows in self.rows.values_mut() {
+                rows.retain(|r| !r.peer.starts_with("demo:"))
+            }
+            self.simulated_at = 0;
+            self.simulate(now())
+        }
+    }
+
+    #[cfg(test)]
     pub fn follow(&mut self, route: &Value) {
         self.route = route["_meshEdges"]
             .as_array()
@@ -220,6 +261,7 @@ impl Traffic {
             self.simulate(now())
         }
     }
+
     fn simulate(&mut self, now: u64) {
         if self.route.is_empty() || self.simulated_at + 5 > now {
             return;
@@ -243,6 +285,7 @@ impl Traffic {
             }
         }
     }
+
     fn events(&self, key: Key, now: u64) -> BTreeMap<usize, Incident> {
         let rows = self.rows.get(&key).into_iter().flatten();
         let sibling = self
@@ -250,18 +293,61 @@ impl Traffic {
             .get(&(key.0, key.1 ^ 1))
             .into_iter()
             .flatten()
-            .filter(|r| matches!(r.sample.detail,Detail::Incident{kind,..} if both(kind)));
+            .filter(|r| matches!(r.sample.detail, Detail::Incident { kind, .. } if both(kind)));
         incidents(rows.chain(sibling), now)
     }
+
+    /// Typed `live_blend.js` observations passed directly to `Routing::route_with_live`
+    /// without JSON round-trips.
+    pub fn live_states(&self) -> FxHashMap<Key, LiveState> {
+        let now_s = now();
+        let now_ms_val = now_ms();
+        let mut out = FxHashMap::default();
+        for (key, rows) in &self.rows {
+            let (Some(road), Some(agg)) = (self.roads.get(key), aggregate(rows.iter(), now_s))
+            else {
+                continue;
+            };
+            if agg.count < 3 {
+                continue;
+            }
+            let speed_kmh = kmh(agg.speed);
+            let penalty_ds = if road.meters > 0. && speed_kmh <= road.free * 0.65 {
+                self.events(*key, now_s)
+                    .iter()
+                    .filter(|(_, i)| i.score >= 3000)
+                    .map(|(k, _)| TYPES[k - 1].2)
+                    .sum::<u64>()
+                    .min(300)
+                    .saturating_mul(10)
+            } else {
+                0
+            };
+            out.insert(
+                *key,
+                LiveState {
+                    closed: false,
+                    factor: None,
+                    speed_mps: Some(speed_kmh / 3.6),
+                    meters: (road.meters > 0.).then_some(road.meters),
+                    confidence: agg.confidence.clamp(0.0, 1.0),
+                    observed_at_ms: Some(now_ms_val - (agg.age as f64) * 1000.0),
+                    penalty_ds,
+                },
+            );
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub fn live(&self) -> Value {
         let now = now();
         let mut states = json!({});
         for (key, rows) in &self.rows {
-            let (Some(road), Some(agg)) = (self.roads.get(key), aggregate(rows, now)) else {
+            let (Some(road), Some(agg)) = (self.roads.get(key), aggregate(rows.iter(), now))
+            else {
                 continue;
             };
-            // Two reports are a hint on the map. Changing route cost needs
-            // three independent sources. An incident alone never closes a road.
             if agg.count < 3 {
                 continue;
             }
@@ -280,6 +366,7 @@ impl Traffic {
         }
         states
     }
+
     fn zones(&self) -> BTreeSet<Cell> {
         let mut zones = BTreeSet::new();
         if let Some((road, _, _)) = &self.position {
@@ -293,10 +380,44 @@ impl Traffic {
         }
         zones
     }
+
+    /// Computes and caches the current topic list, only regenerating when
+    /// epoch, time window set, or active zones actually change.
+    pub fn topics_cached(&mut self) -> (u64, &[String]) {
+        let Some(epoch) = self.epoch else {
+            if !self.topic_cache.list.is_empty() || self.topic_cache.epoch.is_some() {
+                self.topic_cache.epoch = None;
+                self.topic_cache.list.clear();
+                self.topic_cache.zones.clear();
+                self.topic_cache.window_len = 0;
+                self.topic_cache.version = self.topic_cache.version.wrapping_add(1);
+            }
+            return (self.topic_cache.version, &self.topic_cache.list);
+        };
+        let t = now();
+        let (windows, window_len) = wire::topic_windows(t);
+        let zones = self.zones();
+        let unchanged = self.topic_cache.epoch == Some(epoch)
+            && self.topic_cache.window_len == window_len
+            && self.topic_cache.windows[..window_len] == windows[..window_len]
+            && self.topic_cache.zones == zones;
+        if !unchanged {
+            self.topic_cache.list = wire::topics_for(&epoch, &zones, &windows[..window_len]);
+            self.topic_cache.epoch = Some(epoch);
+            self.topic_cache.windows = windows;
+            self.topic_cache.window_len = window_len;
+            self.topic_cache.zones = zones;
+            self.topic_cache.version = self.topic_cache.version.wrapping_add(1);
+        }
+        (self.topic_cache.version, &self.topic_cache.list)
+    }
+
+    #[cfg(test)]
     pub fn topics(&self) -> Vec<String> {
         self.epoch
             .map_or_else(Vec::new, |e| wire::topics(&e, &self.zones(), now()))
     }
+
     pub fn status(&self) -> Value {
         let mut records = 0;
         let mut reports = 0;
@@ -313,16 +434,20 @@ impl Traffic {
             "fixes":self.fixes,"emitted":self.emitted,"suppressed":self.suppressed,"lastReason":self.last_reason,
             "gossip":{"accepted":self.accepted,"dropped":self.dropped,"antiEntropyRounds":self.sync.rounds,"snapshotsMerged":self.sync.snapshots,"cellsRequested":self.sync.cells}})
     }
+
     fn expire(&mut self, now: u64) {
         self.rates.retain(|_, rate| rate.last + 600 >= now);
         self.seen.retain(|_, until| *until > now);
+        if self.seen_order.len() > self.seen.len() * 2 + 128 {
+            self.seen_order.retain(|id| self.seen.contains_key(id));
+        }
         self.answered.retain(|_, until| *until > now);
         if self.position.as_ref().is_some_and(|p| p.2 + 30 < now) {
             self.position = None;
         }
         self.rows.retain(|k, rows| {
             rows.retain(|r| r.sample.until > now);
-            if let Some(agg) = aggregate(rows, now).filter(|a| a.count >= 3) {
+            if let Some(agg) = aggregate(rows.iter(), now).filter(|a| a.count >= 3) {
                 if self
                     .roads
                     .get(k)
@@ -343,19 +468,47 @@ impl Traffic {
         });
         self.roads.retain(|k, _| self.rows.contains_key(k));
     }
-    fn store(&mut self, sample: Sample, road: Road, peer: String, forwarded: bool) {
-        if (self.roads.len() >= 1024 && !self.roads.contains_key(&sample.key))
-            || self.seen.len() >= 32768
-        {
-            return;
+
+    fn evict_lowest_road(&mut self) {
+        let victim = self
+            .rows
+            .iter()
+            .map(|(&k, rows)| {
+                let weight = rows
+                    .iter()
+                    .map(|r| r.sample.until.saturating_add(u64::from(r.trust.max(0) as u32 / 100)))
+                    .max()
+                    .unwrap_or(0);
+                let count = rows.len();
+                ((weight, count), k)
+            })
+            .min_by_key(|&(score, _)| score)
+            .map(|(_, k)| k);
+        if let Some(k) = victim {
+            self.rows.remove(&k);
+            self.roads.remove(&k);
         }
-        self.seen.insert(sample.id, sample.until);
+    }
+
+    fn store(&mut self, sample: Sample, road: Road, peer: String, forwarded: bool) {
+        if self.roads.len() >= MAX_ROADS && !self.roads.contains_key(&sample.key) {
+            self.evict_lowest_road();
+        }
+        while self.seen.len() >= MAX_SEEN && !self.seen.contains_key(&sample.id) {
+            let Some(old) = self.seen_order.pop_front() else {
+                break;
+            };
+            self.seen.remove(&old);
+        }
+        if self.seen.insert(sample.id, sample.until).is_none() {
+            self.seen_order.push_back(sample.id);
+        }
         self.roads.entry(sample.key).or_insert(road);
         let rows = self.rows.entry(sample.key).or_default();
         if rows.len() >= 64 {
-            rows.remove(0);
+            rows.pop_front();
         }
-        rows.push(Row {
+        rows.push_back(Row {
             trust: self.trust.get(&peer),
             reviewed: false,
             peer,
@@ -432,22 +585,23 @@ impl Traffic {
         if now < self.suppress_until || now < self.last_emit + 15 {
             return Err("reticent:gap");
         }
-        let rows = self
+        let unexpected = self
             .rows
             .get(&road.key)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let unexpected = aggregate(rows, now)
+            .and_then(|rows| aggregate(rows.iter(), now))
             .is_some_and(|agg| agg.confidence >= 0.4 && agg.speed.abs_diff(speed) >= 3);
         if !unexpected {
             if self.last_emit + 120 > now {
                 return Err("reticent:company:gap");
             }
-            if !rows.iter().any(|r| {
-                r.peer != "self"
-                    && r.sample.time + 60 >= now
-                    && matches!(r.sample.detail, Detail::Speed { .. })
-            }) {
+            let has_peer = self.rows.get(&road.key).is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r.peer != "self"
+                        && r.sample.time + 60 >= now
+                        && matches!(r.sample.detail, Detail::Speed { .. })
+                })
+            });
+            if !has_peer {
                 return Err("reticent:company:alone");
             }
             if rand::random::<f64>() >= 0.05 {
@@ -478,6 +632,7 @@ impl Traffic {
         self.store(sample, road.clone(), "self".into(), true);
         Ok(())
     }
+
     fn report(&mut self, a: &Value, now: u64) -> Result<(), &'static str> {
         if a["acknowledgedPublic"] != true {
             return Err("disclosure-not-acknowledged");
@@ -547,6 +702,7 @@ impl Traffic {
         self.store(sample, road.clone(), "self".into(), false);
         Ok(())
     }
+
     pub fn drain(&mut self) -> Vec<(String, Vec<u8>)> {
         let Some(epoch) = self.epoch else {
             return vec![];
@@ -563,32 +719,37 @@ impl Traffic {
         }
         out
     }
+
     pub fn forwards(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.forwards)
     }
-    fn cached_road(&self, key: Key, routing: &Routing) -> Option<Road> {
+
+    fn cached_road(&self, key: Key, view: &SegmentView) -> Option<Road> {
         self.roads
             .get(&key)
             .or_else(|| self.route.iter().find(|road| road.key == key))
             .cloned()
-            .or_else(|| routing.segment(key.0, key.1).and_then(|v| Road::from(&v)))
+            .or_else(|| view.segment(key.0, key.1).map(Road::from_mesh_edge))
     }
-    pub fn receive(&mut self, topic: &str, peer: &str, data: &[u8], routing: &Routing) {
-        if self.ingest(Some(topic), peer, data, routing).is_none() {
+
+    pub fn receive(&mut self, topic: &str, peer: &str, data: &[u8], view: &SegmentView) {
+        if self.ingest(Some(topic), peer, data, view).is_none() {
             self.dropped += 1;
         }
     }
-    pub fn forward(&mut self, peer: &str, data: &[u8], routing: &Routing) {
-        if self.ingest(None, peer, data, routing).is_none() {
+
+    pub fn forward(&mut self, peer: &str, data: &[u8], view: &SegmentView) {
+        if self.ingest(None, peer, data, view).is_none() {
             self.dropped += 1;
         }
     }
+
     fn ingest(
         &mut self,
         address: Option<&str>,
         peer: &str,
         data: &[u8],
-        routing: &Routing,
+        view: &SegmentView,
     ) -> Option<()> {
         if self.demo
             || peer.is_empty()
@@ -607,15 +768,20 @@ impl Traffic {
             (0, data)
         };
         let samples = wire::read(data, &epoch, now)?;
-        if self.rates.len() >= 256 && !self.rates.contains_key(peer) {
-            return None;
-        }
-        if !self.rates.entry(peer.to_owned()).or_default().charge(
-            now,
-            samples.len() as u64,
-            data.starts_with(b"PMI1"),
-            relay,
-        ) {
+        let incident = data.starts_with(b"PMI1");
+        // Avoid allocating `peer.to_owned()` on rate-table hits.
+        let allowed = if let Some(rate) = self.rates.get_mut(peer) {
+            rate.charge(now, samples.len() as u64, incident, relay)
+        } else {
+            if self.rates.len() >= 256 {
+                return None;
+            }
+            let mut rate = Rate::default();
+            let ok = rate.charge(now, samples.len() as u64, incident, relay);
+            self.rates.insert(peer.to_owned(), rate);
+            ok
+        };
+        if !allowed {
             return None;
         }
         let mut entries = Vec::new();
@@ -625,7 +791,7 @@ impl Traffic {
             if self.seen.contains_key(&sample.id) || !ids.insert(sample.id) {
                 return None;
             }
-            let road = self.cached_road(sample.key, routing)?;
+            let road = self.cached_road(sample.key, view)?;
             if !road.accepts(&sample) {
                 self.penalize(peer, now);
                 return None;

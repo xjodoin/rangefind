@@ -23,10 +23,12 @@ impl Ledger {
             if elapsed > 1440 {
                 return false;
             }
-            for _ in 0..elapsed {
-                *v += (f64::from(1000 - *v) * 0.01).round() as i32
+            if elapsed > 0 {
+                // Closed-form exponential decay matching 1% per minute toward 1000.
+                let decayed = 1000.0 + f64::from(*v - 1000) * 0.99_f64.powi(elapsed as i32);
+                *v = decayed.round() as i32;
+                *since += elapsed * 60;
             }
-            *since += elapsed * 60;
             *v != 1000
         });
     }
@@ -38,7 +40,7 @@ impl Traffic {
     pub(super) fn feedback(&mut self, now: u64) {
         self.trust.age(now);
         for rows in self.rows.values_mut() {
-            let Some(agg) = aggregate(rows, now).filter(|v| v.count >= 3) else {
+            let Some(agg) = aggregate(rows.iter(), now).filter(|v| v.count >= 3) else {
                 continue;
             };
             let mut peers = BTreeSet::new();
