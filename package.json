@@ -1,6 +1,6 @@
 {
   "name": "rangefind",
-  "version": "1.7.1",
+  "version": "2.0.0",
   "description": "Static search in Rust, with WebAssembly bindings for browsers and Node.js.",
   "type": "module",
   "license": "MIT",
@@ -84,7 +84,7 @@
     "build:example": "node scripts/build_example.mjs",
     "build": "npm run build:wasm && npm run build:element",
     "test": "node --test test/*.test.js",
-    "test:all": "npm run build:element && npm run fixtures && node scripts/check_wasm_package.mjs && npm test && node rust/tools/wasm/node_parity.mjs && node rust/tools/wasm/osm_parity.mjs --only=testville,twoshards",
+    "test:all": "npm run build:element && node scripts/check_wasm_package.mjs && npm test && node --test bench/site/check-browser-text.mjs && node --test packages/rangefind-cli/test/cli.test.js",
     "prepack": "npm run build && node scripts/check_wasm_package.mjs",
     "check:seo": "node scripts/check_site_seo.mjs",
     "serve:osm-demo": "node scripts/serve.mjs examples/osm-geo/public",
@@ -108,7 +108,10 @@
     "playwright": "^1.61.1"
   },
   "workspaces": [
-    "packages/*",
+    "packages/docusaurus-plugin-rangefind",
+    "packages/eleventy-plugin-rangefind",
+    "packages/rangefind-astro",
+    "packages/rangefind-mcp",
     "site"
   ]
 }

@@ -31,4 +31,5 @@ jobs:
       - run: node scripts/smoke.mjs
       - run: node --test bench/site/check-browser-text.mjs
       - run: npm test --workspaces --if-present
+      - run: node --test packages/rangefind-cli/test/cli.test.js
       - run: npm pack --dry-run

@@ -4,7 +4,7 @@
 authors = ["Xavier Jodoin <xavier@jodoin.me>"]
 homepage = "https://xavierjodoin.com/projects/rangefind/"
 name = "rangefind-build"
-version = "1.7.1"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 description = "Standalone JSONL and HTML builder for Rangefind 2.0 static search indexes"

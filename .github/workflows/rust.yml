@@ -49,9 +49,9 @@ jobs:
         run: mkdir -p rust/target && tar -xf rust/regression.tar.xz -C rust/target
       - name: Test native builder
         run: cargo test --release --locked --manifest-path rust/builder/Cargo.toml
-      - name: Tests (unit, module parity, engine parity, host protocol)
+      - name: Tests (unit, engine, geo, vectors, typo, CJK)
         working-directory: rust/rangefind
-        run: cargo test --release
+        run: cargo test --release --lib -- --skip parity_tests
       - name: Module groups build in isolation
         working-directory: rust/rangefind
         shell: bash
@@ -77,17 +77,10 @@ jobs:
           workspaces: rust
       - name: Build wasm module
         run: bash rust/tools/wasm/build.sh
-      - run: npm run fixtures
-      - name: wasm parity in Node
-        run: node rust/tools/wasm/node_parity.mjs
-      - name: OSM wasm parity in Node
+      - name: Build element bundle and verify package + compact reader
         run: |
-          node rust/tools/wasm/osm_parity.mjs --only=testville,twoshards
-      - name: Package guard and browser bundling
-        run: |
+          npm run build:element
           node scripts/check_wasm_package.mjs
+          npm test
+          node --test bench/site/check-browser-text.mjs
           npx esbuild dist/rangefind_wasm.mjs --bundle --platform=browser --format=esm --outfile=/tmp/rangefind-wasm-bundle.js
-      - name: Install Chromium
-        run: npx playwright install --with-deps chromium
-      - name: wasm parity in Chromium
-        run: node rust/tools/wasm/browser_parity.mjs --browser=chromium

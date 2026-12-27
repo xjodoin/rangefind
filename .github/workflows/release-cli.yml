@@ -108,7 +108,7 @@ jobs:
             echo "Release tag ($TAG) does not match rangefind-cli version ($PKG)"
             exit 1
           fi
-      - run: npm test --workspace rangefind-cli
+      - run: node --test packages/rangefind-cli/test/cli.test.js
       - name: Publish @xjodoin/rangefind-cli-* and rangefind-cli
         if: github.event_name == 'release' || inputs.dry_run == false
         run: |

@@ -144,14 +144,14 @@ test("prepare_platform_packages generates valid platform package manifests", () 
       PREP_SCRIPT,
       "--artifacts-dir", artifacts,
       "--out-dir", out,
-      "--version", "1.7.1"
+      "--version", "2.0.0"
     ], { encoding: "utf8" });
     const summary = JSON.parse(raw);
     assert.equal(summary.packages.length, 5);
 
     const linuxManifest = JSON.parse(readFileSync(join(out, "linux-x64-gnu", "package.json"), "utf8"));
     assert.equal(linuxManifest.name, "@xjodoin/rangefind-cli-linux-x64-gnu");
-    assert.equal(linuxManifest.version, "1.7.1");
+    assert.equal(linuxManifest.version, "2.0.0");
     assert.deepEqual(linuxManifest.os, ["linux"]);
     assert.deepEqual(linuxManifest.cpu, ["x64"]);
     assert.deepEqual(linuxManifest.libc, ["glibc"]);

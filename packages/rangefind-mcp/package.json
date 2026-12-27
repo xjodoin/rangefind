@@ -1,6 +1,6 @@
 {
   "name": "rangefind-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "MCP server exposing rangefind static search indexes (local or remote; single, generational, or sharded) through search, autocomplete, count, and metadata tools.",
   "type": "module",
   "license": "MIT",
@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "rangefind": "^1.7.1",
+    "rangefind": "^1.7.1 || ^2.0.0",
     "zod": "^3.24.0"
   },
   "mcpName": "io.github.xjodoin/rangefind"

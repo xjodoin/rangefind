@@ -1,6 +1,6 @@
 {
   "name": "rangefind",
-  "version": "1.7.1",
+  "version": "2.0.0",
   "description": "Rangefind 2.0 static HTTP-Range search, IVF sq6/sq4 vector RAG, geo/OSM, and MCP server bundle for AI coding agents.",
   "author": {
     "name": "Xavier Jodoin",

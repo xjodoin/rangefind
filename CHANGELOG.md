@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 — 2026-12-27
+
+- **Zero-WASM compact reader v3 (`RFBT\x03`):** deduplicated postings, gzip-compressed `RFPC` v4 columnar document pages, and gzip+SHA-256 `rfdocvalues-v2` chunks for `browserText` indexes (0 `.wasm` requests, 1 `manifest.min.json` request on standard queries).
+- **Verified 5-engine Chromium benchmark (10k `frwiki`, Apple M4 Pro):** `1.03 s` build (`34.6×` faster than Pagefind), `22.54 MiB` raw index, `108.1 KiB` cold gzip wire (`2.86×` smaller than Pagefind, `95.8×` smaller than MiniSearch), `21.1 ms` cold p50 / `0.1 ms` warm p50, `1.0000` Recall@10 / `0.9928` MRR@10 / `0.9946` NDCG@10. At 100k docs: `5.21 s` build, `39.57 MB` total disk (`2.32 MB` `docs/`), `125.07 KB` cold wire p50, `19.82 ms` cold p50.
+- **Residual `sq6` & `sq4` IVF vectors + unit-normalized centroid ranking:** `100k × 256d` (`NOISE=0.05`) `sq6` achieves `0.875 / 0.950 / 0.960` recall at `nprobe=1/2/4` (`21.74 MB`); `sq4` achieves `0.775 / 0.825 / 0.830` (`14.52 MB`); `int8` achieves `0.910 / 0.980 / 0.990` (`26.39 MB`).
+- **Engine, postings, typo, and CJK improvements:** `rfsegpost-v7` BP128 postings with Block-Max WAND (`bmwV7`), `coord_bonus` restricted to partial soft-OR queries for exact conjunctive parity, NFC normalization for `exactSpelling`, `rftypo-v2` (`0.9500` Recall@10 on 60q hard typos), and fixed CJK bigram/unigram parity (**12/12 Hit@1, 0 dakuten/Hangul leaks**).
+- **Lean WebAssembly & native CLI:** `wasm-opt -O1` + strip produces `rangefind_core.wasm` at `668.2 KiB` brotli-11 (`876.0 KiB` gzip-9). Added zero-Rust `rangefind-cli` npm wrapper with prebuilt `@xjodoin/rangefind-cli-*` binaries across 5 targets (`darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`, `win32-x64-msvc`).
+- **AI-agent discoverability:** added `skills/` (`npx skills add xjodoin/rangefind`), `context7.json`, `plugins/rangefind/`, and Rangefind 2.0 comparison & static RAG docs.
+
+## rangefind-mcp 0.5.0 — 2026-12-27
+
+- Added `.well-known/rangefind.json` auto-discovery via repeatable `--discover <url>` (same-origin enforced, redirect-rejected, supports object, array, and OSM discovery shapes).
+- Updated engine support to `rangefind` `^1.7.1 || ^2.0.0` with zero-WASM fast path compatibility.
+
 ## rangefind-mcp 0.4.0 — 2026-12-26
 
 - **Security fix and breaking change.** Tools now accept only named indexes by default. Register trusted indexes with `--index name=path-or-url`. Only enable `--open` or `open: true` for trusted callers. Thanks to Tongzhao Liu for reporting the unrestricted index access.

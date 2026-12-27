@@ -6,7 +6,7 @@ description: Run the native Rangefind CLI and check compatibility with the separ
 order: 10
 ---
 
-For current indexes, use the prebuilt zero-Rust [`rangefind-cli`](https://github.com/xjodoin/rangefind/tree/main/packages/rangefind-cli) wrapper (`npx rangefind-cli html --input ./dist --output ./dist/_rangefind`) or [the Rust CLI](/docs/) (`rangefind-rs search ./index '{"q":"static search"}'`). The historical query CLI examples below target older 0.x clients. The [MCP server](#the-mcp-server) uses Rangefind 1.x starting with `rangefind-mcp@0.4.0`.
+For current indexes, use the prebuilt zero-Rust [`rangefind-cli`](https://github.com/xjodoin/rangefind/tree/main/packages/rangefind-cli) wrapper (`npx rangefind-cli html --input ./dist --output ./dist/_rangefind`) or [the Rust CLI](/docs/) (`rangefind-rs search ./index '{"q":"static search"}'`). The historical query CLI examples below target older 0.x clients. The [MCP server](#the-mcp-server) supports Rangefind 1.x and 2.0 starting with `rangefind-mcp@0.5.0`.
 
 The historical clients support several index layouts — a local directory or an http(s) URL;
 single, [generational](../incremental-updates/), or
@@ -43,10 +43,10 @@ ranges, and `key=true|false` for booleans.
 
 ## The MCP server
 
-The separate `rangefind-mcp` package exposes search tools to [Model Context Protocol](https://modelcontextprotocol.io) clients. Version 0.4.0 uses Rangefind 1.7.1 or a compatible 1.x release.
+The separate `rangefind-mcp` package exposes search tools to [Model Context Protocol](https://modelcontextprotocol.io) clients. Version 0.5.0 supports Rangefind 2.0 (and 1.7.1+) with `.well-known/rangefind.json` auto-discovery (`--discover`).
 
 ```bash
-npx rangefind-mcp@0.4.0 --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
+npx rangefind-mcp@0.5.0 --index docs=./public/rangefind --index osm=https://cdn.example.com/rangefind/
 ```
 
 Or auto-discover any site publishing `/.well-known/rangefind.json` (same-origin enforced):
@@ -62,7 +62,7 @@ The optional `--open` flag lets callers supply arbitrary local paths and HTTP(S)
 Claude Code:
 
 ```bash
-claude mcp add rangefind -- npx rangefind-mcp@0.4.0 --index docs=./public/rangefind
+claude mcp add rangefind -- npx rangefind-mcp@0.5.0 --index docs=./public/rangefind
 ```
 
 The tools — all read-only, all returning structured content:
