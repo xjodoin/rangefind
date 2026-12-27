@@ -208,6 +208,18 @@ test("a late joiner pulls the gap from another follower, not from a server", asy
   // that the *audience* is the availability, so recovering from the
   // publisher would prove nothing.
   driverThreads.close();
+  // Drain any in-flight async AEAD/signature verifications on the early follower
+  // before the late joiner snapshots its cache.
+  {
+    let prev = -1;
+    let stable = 0;
+    await until(() => {
+      const cur = earlyFollow.stats.accepted;
+      if (cur === prev) stable++;
+      else { prev = cur; stable = 0; }
+      return stable >= 3;
+    }, { attempts: 100 });
+  }
 
   const lateFollow = await lateThreads.follow(run.link);
   assert.ok(

@@ -494,3 +494,15 @@ test("pathOf carries the distances the comparison wants; segmentsOf does not", (
   assert.ok(Number.isNaN(pathOverlap(["1/0/0"], segmentsOf(route)).unsharedMeters));
   assert.deepEqual(pathOf(null), []);
 });
+
+test("when both current and candidate live times are Infinity, keep instead of static switch", () => {
+  const decision = repriceDecision({
+    remainingSeconds: 900,
+    candidateSeconds: 600,
+    currentLiveSeconds: Infinity,
+    candidateLiveSeconds: Infinity,
+    currentSegments: ["1/0/0", "1/1/0"],
+    candidateSegments: [{ segment: "2/0/0", meters: 1000 }]
+  });
+  assert.equal(decision.action, "keep");
+});

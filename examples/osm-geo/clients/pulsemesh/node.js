@@ -124,7 +124,9 @@ export class MeshNode {
     // appliedTo }); it can lower a peer's trust weight, never revoke.
     this.locallyBanned = new Map();
     this.banLedger = new Map();
-    this.banReportIds = new Map();   // reportIdHex -> millis, replay window
+    this.banReportIds = new Set();   // bounded replay window
+    this.banReportRing = [];         // FIFO ring of { idHex, seen }
+    this.banReportHead = 0;
     this.peerHashIndex = new Map();  // banPeerHash16 hex -> peerId
     this.previousEpoch32 = previousEpochHex ? fromHex(previousEpochHex) : null;
     this.validator = createValidator({
@@ -583,13 +585,28 @@ export class MeshNode {
    */
   #acceptBan(record, fromPeer, nowMillis) {
     const idHex = toHex(record.reportId);
-    for (const [id, seen] of this.banReportIds) {
-      if (nowMillis - seen > this.constants.BAN_TTL * 1000) this.banReportIds.delete(id);
+    const banTtlMs = this.constants.BAN_TTL * 1000;
+    const MAX_BAN_REPORT_IDS = 16384;
+    while (this.banReportHead < this.banReportRing.length) {
+      const oldest = this.banReportRing[this.banReportHead];
+      if (nowMillis - oldest.seen <= banTtlMs) break;
+      this.banReportIds.delete(oldest.idHex);
+      this.banReportRing[this.banReportHead++] = undefined;
+    }
+    if (this.banReportHead > 1024 && this.banReportHead * 2 >= this.banReportRing.length) {
+      this.banReportRing = this.banReportRing.slice(this.banReportHead);
+      this.banReportHead = 0;
     }
     if (this.banReportIds.has(idHex)) { this.#drop("banReplay"); return GOSSIP_IGNORE; }
     const verdict = this.validator.validateBan(record, { fromPeer, nowMillis });
     if (!verdict.ok) { this.#drop(`banRule${verdict.rule}`); return GOSSIP_IGNORE; }
-    this.banReportIds.set(idHex, nowMillis);
+    while (this.banReportIds.size >= MAX_BAN_REPORT_IDS && this.banReportHead < this.banReportRing.length) {
+      const evicted = this.banReportRing[this.banReportHead];
+      this.banReportIds.delete(evicted.idHex);
+      this.banReportRing[this.banReportHead++] = undefined;
+    }
+    this.banReportIds.add(idHex);
+    this.banReportRing.push({ idHex, seen: nowMillis });
     const hashHex = toHex(record.targetHash16);
     // Testimony about us decides nothing here — and must not be relayed
     // by its own target, who is the last peer with a neutral view of it.
@@ -710,7 +727,16 @@ export class MeshNode {
     for (const [index, response] of responses.entries()) {
       if (response) merged += this.mergeSnapshot(response, requests[index].peer, nowMillis);
     }
-    for (const cell of wanted) this.cellRefreshedAt.set(detailCellKey(cell), nowMillis);
+    for (const cell of wanted) {
+      const key = detailCellKey(cell);
+      this.cellRefreshedAt.delete(key);
+      this.cellRefreshedAt.set(key, nowMillis);
+    }
+    while (this.cellRefreshedAt.size > 8192) {
+      const oldest = this.cellRefreshedAt.keys().next().value;
+      if (oldest === undefined) break;
+      this.cellRefreshedAt.delete(oldest);
+    }
     return merged;
   }
 
@@ -721,12 +747,18 @@ export class MeshNode {
    * removes bytes, not cover (decoys still pad whatever remains).
    */
   async refreshCells(cells, { nowMillis = this.clock() } = {}) {
-    const stale = cells.filter(cell => {
-      const last = this.cellRefreshedAt.get(detailCellKey(cell));
-      return last == null || nowMillis - last >= this.constants.BUCKET_SECONDS * 1000;
-    });
+    const stale = [];
+    for (const cell of cells) {
+      const key = detailCellKey(cell);
+      const last = this.cellRefreshedAt.get(key);
+      if (last == null || nowMillis - last >= this.constants.BUCKET_SECONDS * 1000) {
+        stale.push(cell);
+      } else {
+        this.cellRefreshedAt.delete(key);
+        this.cellRefreshedAt.set(key, last);
+      }
+    }
     if (!stale.length) return 0;
-    if (this.cellRefreshedAt.size > 8192) this.cellRefreshedAt.clear();
     return this.fetchCells(stale, { nowMillis });
   }
 

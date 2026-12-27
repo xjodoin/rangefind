@@ -285,6 +285,15 @@ export function encodePMD1(digest) {
   return Uint8Array.from(out);
 }
 
+// Hard upper bounds on untrusted collection counts to prevent tiny-packet OOM.
+export const MAX_PMD1_ENTRIES = 4096; // 64×64 z15 cells in one z9 zone
+export const MAX_PMS1_CELLS = 32;     // PMQ1 allows 8, 16, or 32 cells
+export const MAX_PMS1_RECORDS_PER_CELL = 4096;
+export const MAX_PMS1_INCIDENTS_PER_CELL = 256;
+const MIN_PMD1_ENTRY_BYTES = 12;      // localX + localY + count + ageBuckets + 8B fold
+const MIN_PMC1_BYTES = 37;            // 4+8+1+1+1+1+1+1+1+16+1+1
+const MIN_PMI1_BYTES = 37;            // 4+8+1+1+1+1+1+1+1+16+1+1
+
 export function decodePMD1(bytes) {
   const state = { pos: 0 };
   expectMagic(bytes, state, MAGIC.PMD1);
@@ -293,7 +302,11 @@ export function decodePMD1(bytes) {
   const zoneY = readBoundedVarint(bytes, state);
   const baseBucket = readBoundedVarint(bytes, state);
   const entryCount = readBoundedVarint(bytes, state);
-  const entries = [];
+  if (entryCount > MAX_PMD1_ENTRIES) throw new Error(`PMD1 entryCount exceeds cap (${MAX_PMD1_ENTRIES}).`);
+  if (entryCount * MIN_PMD1_ENTRY_BYTES > bytes.length - state.pos) {
+    throw new Error("PMD1 entryCount exceeds remaining bytes.");
+  }
+  const entries = new Array(entryCount);
   for (let i = 0; i < entryCount; i++) {
     const localX = readU8(bytes, state);
     const localY = readU8(bytes, state);
@@ -301,7 +314,7 @@ export function decodePMD1(bytes) {
     const count = readBoundedVarint(bytes, state);
     const ageBuckets = readBoundedVarint(bytes, state);
     const idFold = readBytes(bytes, state, 8);
-    entries.push({ localX, localY, count, ageBuckets, idFold });
+    entries[i] = { localX, localY, count, ageBuckets, idFold };
   }
   assertNoTrailing(bytes, state, "PMD1 digest");
   return { kind: "digest", magic: MAGIC.PMD1, epochPrefix8, zoneX, zoneY, baseBucket, entries };
@@ -414,17 +427,33 @@ export function decodePMS1(bytes) {
   expectMagic(bytes, state, MAGIC.PMS1);
   const epochPrefix8 = readBytes(bytes, state, 8);
   const cellCount = readBoundedVarint(bytes, state);
-  const cells = [];
+  if (cellCount > MAX_PMS1_CELLS) throw new Error(`PMS1 cellCount exceeds cap (${MAX_PMS1_CELLS}).`);
+  if (cellCount * 4 > bytes.length - state.pos) {
+    throw new Error("PMS1 cellCount exceeds remaining bytes.");
+  }
+  const cells = new Array(cellCount);
   for (let i = 0; i < cellCount; i++) {
     const x = readBoundedVarint(bytes, state);
     const y = readBoundedVarint(bytes, state);
     const recordCount = readBoundedVarint(bytes, state);
-    const records = [];
-    for (let r = 0; r < recordCount; r++) records.push(readPMC1(bytes, state));
+    if (recordCount > MAX_PMS1_RECORDS_PER_CELL) {
+      throw new Error(`PMS1 recordCount exceeds cap (${MAX_PMS1_RECORDS_PER_CELL}).`);
+    }
+    if (recordCount * MIN_PMC1_BYTES > bytes.length - state.pos) {
+      throw new Error("PMS1 recordCount exceeds remaining bytes.");
+    }
+    const records = new Array(recordCount);
+    for (let r = 0; r < recordCount; r++) records[r] = readPMC1(bytes, state);
     const incidentCount = readBoundedVarint(bytes, state);
-    const incidents = [];
-    for (let r = 0; r < incidentCount; r++) incidents.push(readPMI1(bytes, state));
-    cells.push({ x, y, records, incidents });
+    if (incidentCount > MAX_PMS1_INCIDENTS_PER_CELL) {
+      throw new Error(`PMS1 incidentCount exceeds cap (${MAX_PMS1_INCIDENTS_PER_CELL}).`);
+    }
+    if (incidentCount * MIN_PMI1_BYTES > bytes.length - state.pos) {
+      throw new Error("PMS1 incidentCount exceeds remaining bytes.");
+    }
+    const incidents = new Array(incidentCount);
+    for (let r = 0; r < incidentCount; r++) incidents[r] = readPMI1(bytes, state);
+    cells[i] = { x, y, records, incidents };
   }
   assertNoTrailing(bytes, state, "PMS1 snapshot");
   return { kind: "cellSnapshots", magic: MAGIC.PMS1, epochPrefix8, cells };

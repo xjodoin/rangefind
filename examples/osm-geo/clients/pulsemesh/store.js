@@ -23,12 +23,14 @@ export class PulseMeshStore {
     this.constants = constants;
     this.cellOf = cellOf;
     this.trustOf = trustOf;
-    this.byId = new Map();       // reportIdHex -> entry
-    this.byCell = new Map();     // "x/y" -> Map(reportIdHex -> entry)
-    this.bySegment = new Map();  // "leaf/geomRef" -> Map(reportIdHex -> entry)
+    this.byId = new Map();               // reportIdHex -> entry
+    this.byCell = new Map();             // "x/y" -> Map(reportIdHex -> entry)
+    this.byZone = new Map();             // "zx/zy" -> Map("x/y" -> { x, y, localX, localY, cellMap })
+    this.bySegment = new Map();          // "leaf/geomRef" -> Map(reportIdHex -> entry)
     this.incidentsById = new Map();      // reportIdHex -> incident entry
     this.incidentsByCell = new Map();    // "x/y" -> Map(reportIdHex -> entry)
     this.incidentsByKey = new Map();     // "leaf/geomRef|type" -> Map(reportIdHex -> entry)
+    this.incidentsBySegment = new Map(); // "leaf/geomRef" -> Map(reportIdHex -> entry)
     this.stats = { added: 0, duplicates: 0, evicted: 0, expired: 0 };
   }
 
@@ -68,18 +70,27 @@ export class PulseMeshStore {
     const resolvedCell = cell || this.cellOf(record);
     if (!resolvedCell) return { added: false, reason: "unplaceable" };
     const cellKey = detailCellKey(resolvedCell);
+    const zone = zoneOfDetailCell(resolvedCell);
+    const zKey = zoneKey(zone);
     const ttlSeconds = Math.min(record.ttlSeconds, this.constants.CONTRIB_TTL);
     const expiresAt = Math.min(
       bucketStartMillis(record.timeBucket) + ttlSeconds * 1000,
       nowMillis + this.constants.CONTRIB_TTL * 1000
     );
-    const entry = { record, cell: resolvedCell, cellKey, idHex, deliveredBy, viaForward, receivedAt: nowMillis, expiresAt };
-
     const segKey = this.segmentKey(record);
+    const entry = { record, cellKey, zoneKey: zKey, segKey, idHex, deliveredBy, viaForward, receivedAt: nowMillis, expiresAt };
+
     let segMap = this.bySegment.get(segKey);
     if (!segMap) { segMap = new Map(); this.bySegment.set(segKey, segMap); }
     let cellMap = this.byCell.get(cellKey);
-    if (!cellMap) { cellMap = new Map(); this.byCell.set(cellKey, cellMap); }
+    if (!cellMap) {
+      cellMap = new Map();
+      this.byCell.set(cellKey, cellMap);
+      let zoneMap = this.byZone.get(zKey);
+      if (!zoneMap) { zoneMap = new Map(); this.byZone.set(zKey, zoneMap); }
+      const local = localOfDetailCell(resolvedCell);
+      zoneMap.set(cellKey, { x: resolvedCell.x, y: resolvedCell.y, localX: local.x, localY: local.y, cellMap });
+    }
 
     this.byId.set(idHex, entry);
     segMap.set(idHex, entry);
@@ -110,11 +121,17 @@ export class PulseMeshStore {
 
   #removeContribution(entry) {
     this.byId.delete(entry.idHex);
-    const segKey = this.segmentKey(entry.record);
-    const segMap = this.bySegment.get(segKey);
-    if (segMap) { segMap.delete(entry.idHex); if (!segMap.size) this.bySegment.delete(segKey); }
+    const segMap = this.bySegment.get(entry.segKey);
+    if (segMap) { segMap.delete(entry.idHex); if (!segMap.size) this.bySegment.delete(entry.segKey); }
     const cellMap = this.byCell.get(entry.cellKey);
-    if (cellMap) { cellMap.delete(entry.idHex); if (!cellMap.size) this.byCell.delete(entry.cellKey); }
+    if (cellMap) {
+      cellMap.delete(entry.idHex);
+      if (!cellMap.size) {
+        this.byCell.delete(entry.cellKey);
+        const zoneMap = this.byZone.get(entry.zoneKey);
+        if (zoneMap) { zoneMap.delete(entry.cellKey); if (!zoneMap.size) this.byZone.delete(entry.zoneKey); }
+      }
+    }
   }
 
   /**
@@ -135,30 +152,36 @@ export class PulseMeshStore {
       bucketStartMillis(record.timeBucket) + record.ttlSeconds * 1000,
       nowMillis + INCIDENT_TTL_MAX_MS
     );
-    const entry = { record, cell: resolvedCell, cellKey, idHex, deliveredBy, viaForward, receivedAt: nowMillis, expiresAt, contradictedAtBucket: -1 };
-    const key = `${record.leafCell}/${record.geomRef}|${record.type}`;
+    const segKey = this.segmentKey(record);
+    const key = `${segKey}|${record.type}`;
+    const entry = { record, cellKey, segKey, incidentKey: key, idHex, deliveredBy, viaForward, receivedAt: nowMillis, expiresAt, contradictedAtBucket: -1 };
 
     let cellMap = this.incidentsByCell.get(cellKey);
     if (!cellMap) { cellMap = new Map(); this.incidentsByCell.set(cellKey, cellMap); }
     let keyMap = this.incidentsByKey.get(key);
     if (!keyMap) { keyMap = new Map(); this.incidentsByKey.set(key, keyMap); }
+    let segMap = this.incidentsBySegment.get(segKey);
+    if (!segMap) { segMap = new Map(); this.incidentsBySegment.set(segKey, segMap); }
 
     this.incidentsById.set(idHex, entry);
     cellMap.set(idHex, entry);
     keyMap.set(idHex, entry);
+    segMap.set(idHex, entry);
 
     // §6 rule 7: distinct live incidents per z15 cell are capped; on
     // overflow evict the lowest-scoring key's records first.
-    const distinctKeys = new Set();
-    for (const other of cellMap.values()) distinctKeys.add(`${other.record.leafCell}/${other.record.geomRef}|${other.record.type}`);
-    if (distinctKeys.size > this.constants.INCIDENT_CELL_CAP && scoreOf) {
-      let worstKey = null;
-      let worstScore = Infinity;
-      for (const candidate of distinctKeys) {
-        const score = scoreOf(candidate);
-        if (score < worstScore) { worstScore = score; worstKey = candidate; }
+    if (cellMap.size > this.constants.INCIDENT_CELL_CAP && scoreOf) {
+      const distinctKeys = new Set();
+      for (const other of cellMap.values()) distinctKeys.add(other.incidentKey);
+      if (distinctKeys.size > this.constants.INCIDENT_CELL_CAP) {
+        let worstKey = null;
+        let worstScore = Infinity;
+        for (const candidate of distinctKeys) {
+          const score = scoreOf(candidate);
+          if (score < worstScore) { worstScore = score; worstKey = candidate; }
+        }
+        if (worstKey) this.#removeIncidentKey(worstKey);
       }
-      if (worstKey) this.#removeIncidentKey(worstKey);
     }
     return { added: this.incidentsById.has(idHex), reason: null };
   }
@@ -173,20 +196,21 @@ export class PulseMeshStore {
     this.incidentsById.delete(entry.idHex);
     const cellMap = this.incidentsByCell.get(entry.cellKey);
     if (cellMap) { cellMap.delete(entry.idHex); if (!cellMap.size) this.incidentsByCell.delete(entry.cellKey); }
-    const key = `${entry.record.leafCell}/${entry.record.geomRef}|${entry.record.type}`;
-    const keyMap = this.incidentsByKey.get(key);
-    if (keyMap) { keyMap.delete(entry.idHex); if (!keyMap.size) this.incidentsByKey.delete(key); }
+    const keyMap = this.incidentsByKey.get(entry.incidentKey);
+    if (keyMap) { keyMap.delete(entry.idHex); if (!keyMap.size) this.incidentsByKey.delete(entry.incidentKey); }
+    const segMap = this.incidentsBySegment.get(entry.segKey);
+    if (segMap) { segMap.delete(entry.idHex); if (!segMap.size) this.incidentsBySegment.delete(entry.segKey); }
   }
 
   /** TTL sweep (§7): call at least once per bucket. */
   sweep(nowMillis) {
-    for (const entry of [...this.byId.values()]) {
+    for (const entry of this.byId.values()) {
       if (entry.expiresAt <= nowMillis) {
         this.#removeContribution(entry);
         this.stats.expired++;
       }
     }
-    for (const entry of [...this.incidentsById.values()]) {
+    for (const entry of this.incidentsById.values()) {
       if (entry.expiresAt <= nowMillis) {
         this.#removeIncident(entry);
         this.stats.expired++;
@@ -200,13 +224,10 @@ export class PulseMeshStore {
     return segMap ? [...segMap.values()] : [];
   }
 
-  /** Live incident entries for one wire segment key, all types. */
+  /** Live incident entries for one wire segment key, all types (O(1)). */
   incidentsForSegment(segKey) {
-    const out = [];
-    for (const [key, keyMap] of this.incidentsByKey) {
-      if (key.startsWith(`${segKey}|`)) out.push(...keyMap.values());
-    }
-    return out;
+    const segMap = this.incidentsBySegment.get(segKey);
+    return segMap ? [...segMap.values()] : [];
   }
 
   incidentsForKey(key) {
@@ -229,13 +250,13 @@ export class PulseMeshStore {
   zoneFold(zone) {
     const fold = new Uint8Array(8);
     let count = 0;
-    for (const [cellKey, cellMap] of this.byCell) {
-      const [x, y] = cellKey.split("/").map(Number);
-      const cellZone = zoneOfDetailCell({ x, y });
-      if (cellZone.x !== zone.x || cellZone.y !== zone.y) continue;
-      for (const entry of cellMap.values()) {
+    const zoneMap = this.byZone.get(zoneKey(zone));
+    if (!zoneMap) return { count, fold };
+    for (const info of zoneMap.values()) {
+      for (const entry of info.cellMap.values()) {
         count++;
-        for (let i = 0; i < 8; i++) fold[i] ^= entry.record.reportId[i];
+        const id = entry.record.reportId;
+        for (let i = 0; i < 8; i++) fold[i] ^= id[i];
       }
     }
     return { count, fold };
@@ -247,26 +268,26 @@ export class PulseMeshStore {
    * the cell, so equal sets fold equally regardless of arrival order.
    */
   digestForZone(zone, nowMillis) {
-    const entries = [];
     let baseBucket = Math.floor(nowMillis / 15000);
-    const perCell = new Map();
-    for (const [cellKey, cellMap] of this.byCell) {
-      const [x, y] = cellKey.split("/").map(Number);
-      const cellZone = zoneOfDetailCell({ x, y });
-      if (cellZone.x !== zone.x || cellZone.y !== zone.y) continue;
+    const zoneMap = this.byZone.get(zoneKey(zone));
+    if (!zoneMap) return { zoneX: zone.x, zoneY: zone.y, baseBucket, entries: [] };
+    const entries = new Array(zoneMap.size);
+    let idx = 0;
+    for (const info of zoneMap.values()) {
+      const cellMap = info.cellMap;
       let newest = 0;
       const idFold = new Uint8Array(8);
       for (const entry of cellMap.values()) {
-        if (entry.record.timeBucket > newest) newest = entry.record.timeBucket;
-        for (let i = 0; i < 8; i++) idFold[i] ^= entry.record.reportId[i];
+        const record = entry.record;
+        if (record.timeBucket > newest) newest = record.timeBucket;
+        const id = record.reportId;
+        idFold[0] ^= id[0]; idFold[1] ^= id[1]; idFold[2] ^= id[2]; idFold[3] ^= id[3];
+        idFold[4] ^= id[4]; idFold[5] ^= id[5]; idFold[6] ^= id[6]; idFold[7] ^= id[7];
       }
       if (newest > baseBucket) baseBucket = newest;
-      perCell.set(cellKey, { cell: { x, y }, count: cellMap.size, newest, idFold });
+      entries[idx++] = { localX: info.localX, localY: info.localY, count: cellMap.size, ageBuckets: newest, idFold };
     }
-    for (const { cell, count, newest, idFold } of perCell.values()) {
-      const local = localOfDetailCell(cell);
-      entries.push({ localX: local.x, localY: local.y, count, ageBuckets: baseBucket - newest, idFold });
-    }
+    for (let i = 0; i < entries.length; i++) entries[i].ageBuckets = baseBucket - entries[i].ageBuckets;
     entries.sort((a, b) => (a.localX - b.localX) || (a.localY - b.localY));
     return { zoneX: zone.x, zoneY: zone.y, baseBucket, entries };
   }

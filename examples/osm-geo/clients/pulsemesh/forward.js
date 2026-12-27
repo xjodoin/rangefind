@@ -16,23 +16,42 @@ import { MAGIC, decodeAny } from "./codec.js";
  *   its own store (§8.5 hint-weighting).
  * - schedule(fn, delayMs): timer injection (virtual time in simulation).
  */
+const DEFAULT_MAX_SOURCE_PEERS = 16384;
+
 export function createForwardHandler({
   validator,
   publishAsOwn,
   store = null,
   constants = DEFAULT_CONSTANTS,
+  maxPeers = DEFAULT_MAX_SOURCE_PEERS,
   schedule = (fn, delayMs) => setTimeout(fn, delayMs),
   clock = Date.now
 } = {}) {
-  const sourceRates = new Map(); // peerId -> [acceptMillis...]
+  const sourceRates = new Map(); // peerId -> O(1) ring buffer (LRU bounded)
   const stats = { accepted: 0, dropped: 0, republished: 0 };
 
   function takeRate(peerId, nowMillis) {
-    let times = sourceRates.get(peerId);
-    if (!times) { times = []; sourceRates.set(peerId, times); }
-    while (times.length && nowMillis - times[0] > 60000) times.shift();
-    if (times.length >= constants.FORWARD_RATE) return false;
-    times.push(nowMillis);
+    const limit = constants.FORWARD_RATE;
+    if (limit <= 0) return false;
+    let ring = sourceRates.get(peerId);
+    if (!ring) {
+      if (sourceRates.size >= maxPeers) {
+        const oldest = sourceRates.keys().next().value;
+        if (oldest !== undefined) sourceRates.delete(oldest);
+      }
+      ring = { buf: new Float64Array(limit), head: 0, count: 0 };
+      sourceRates.set(peerId, ring);
+    } else {
+      sourceRates.delete(peerId);
+      sourceRates.set(peerId, ring);
+    }
+    while (ring.count > 0 && nowMillis - ring.buf[ring.head] > 60000) {
+      ring.head = (ring.head + 1) % limit;
+      ring.count--;
+    }
+    if (ring.count >= limit) return false;
+    ring.buf[(ring.head + ring.count) % limit] = nowMillis;
+    ring.count++;
     return true;
   }
 

@@ -113,3 +113,87 @@ test("compact regular and top shortcuts retain cost, target order and restrictio
   assert.deepEqual(slice.weights, graph.weights);
   assert.throws(() => decodeRouteOverlay(raw.slice(0,-1)), /shortcut/);
 });
+
+test("route HTTP io counts full body bytes on HTTP 200 and clearCaches clears all caches", async () => {
+  const { createRouteGraphHttpIo } = await import("../examples/osm-geo/clients/route_graph_query.js");
+  const fullBody = new Uint8Array(1000);
+  const httpIo = createRouteGraphHttpIo("https://example.test/graph", {
+    fetch: async () => new Response(fullBody, { status: 200 })
+  });
+  const sliced = await httpIo.readRange("objects/0000.bin.gz", 100, 50);
+  assert.equal(sliced.length, 50);
+  assert.equal(httpIo.counters.bytes, 1000, "HTTP 200 full-body response charges full body length");
+
+  const config = fixture();
+  const engine = await openRouteGraph({ ...config, profile: "bike" });
+  const first = await engine.route({ from: { lat: 0, lon: 0 }, to: { lat: 0.002, lon: 0.001 } });
+  const fetchesAfterFirst = engine.stats().objectFetches;
+  assert.ok(fetchesAfterFirst > 0);
+  engine.clearCaches();
+  const second = await engine.route({ from: { lat: 0, lon: 0 }, to: { lat: 0.002, lon: 0.001 } });
+  assert.equal(second.seconds, first.seconds);
+  assert.ok(engine.stats().objectFetches > fetchesAfterFirst, "clearCaches evicted object/cell/overlay/geometry/snap caches");
+});
+
+test("typed MinHeap, edgePolylineView, approachBearing final segment, and departureMoment date-only", async () => {
+  const { MinHeap, edgePolylineView } = await import("../examples/osm-geo/clients/route_graph.js");
+  const heap = new MinHeap();
+  for (const [w, v] of [[50, 5], [10, 1], [30, 3], [20, 2], [40, 4], [10, 6]]) heap.push(w, v);
+  const popped = [];
+  while (heap.size) popped.push(heap.pop());
+  assert.deepEqual(popped.slice(0, 2).sort((a, b) => a - b), [1, 6]);
+  assert.deepEqual(popped.slice(2), [2, 3, 4, 5]);
+
+  const geom = { polylines: [new Int32Array([10, 20, 20, 15, 40, 30])] };
+  const rev = edgePolylineView(1, geom);
+  assert.equal(rev.pointCount, 3);
+  assert.deepEqual([rev.latAt(0), rev.lonAt(0), rev.latAt(1), rev.lonAt(1), rev.latAt(2), rev.lonAt(2)], [40, 30, 20, 15, 10, 20]);
+
+  // Fixture edge 0 bends East (0,0 -> 0,10000) then North (0,10000 -> 10000,10000).
+  // Edge 1 continues straight North (10000,10000 -> 20000,10000).
+  // With final-segment approachBearing (North, 0°), continuesAhead is true -> endOfRoad is false.
+  // Old bug used segment 0 (East, 90°), wrongly reporting endOfRoad: true!
+  const engine = await openRouteGraph({ ...fixture(), profile: "bike" });
+  const routed = await engine.route({
+    from: { lat: 0, lon: 0 },
+    to: { lat: 0.002, lon: 0.001 },
+    departAt: "2026-06-15"
+  });
+  assert.equal(routed.steps.length, 2);
+  assert.equal(routed.steps[1].endOfRoad, false, "final incoming segment points straight into outgoing edge");
+});
+
+test("route_federation single-region matrix fast-paths native matrix()", async () => {
+  const { openRouteCatalogUrl } = await import("../examples/osm-geo/clients/route_federation.js");
+  let matrixCalls = 0;
+  let routeCalls = 0;
+  const catalog = {
+    format: "rangefind-route-catalog-v1",
+    indexes: [{
+      region: "test",
+      profile: "car",
+      base: "./test/",
+      bbox: [45, -74, 46, -73],
+      neighbors: []
+    }]
+  };
+  const fed = await openRouteCatalogUrl("https://example.test/routes/catalog.json", {
+    fetch: async () => new Response(JSON.stringify(catalog), { status: 200 }),
+    openGraph: async () => ({
+      route: async () => { routeCalls++; return { seconds: 99, stats: {} }; },
+      matrix: async ({ points }) => {
+        matrixCalls++;
+        return {
+          seconds: points.map((_, i) => points.map((__, j) => (i === j ? 0 : 12))),
+          stats: { objectFetches: 1, bytesFetched: 10 }
+        };
+      }
+    })
+  });
+  const result = await fed.matrix({
+    points: [{ lat: 45.5, lon: -73.5 }, { lat: 45.6, lon: -73.6 }, { lat: 45.7, lon: -73.7 }]
+  });
+  assert.equal(matrixCalls, 1, "single-region matrix delegates to native graph matrix()");
+  assert.equal(routeCalls, 0);
+  assert.equal(result.seconds[0][2], 12);
+});

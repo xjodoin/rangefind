@@ -16,8 +16,98 @@
 // query: endpoint leaves and ancestors in one wave, then country-scale top
 // slices only when the search frontier reaches their hierarchy cells.
 
-import { fixedWidth, pushVarint, readFixedInt, readVarint, writeFixedInt } from "./binary.js";
-import { assertMagic, pushUtf8, readUtf8 } from "./codec.js";
+import { fixedWidth, readFixedInt, readVarint, writeFixedInt } from "./binary.js";
+import { assertMagic, readUtf8 } from "./codec.js";
+
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const UTF8_ENCODER = new TextEncoder();
+
+function varintLength(value) {
+  let number = Math.max(0, Math.floor(value));
+  let length = 1;
+  while (number >= 0x80) {
+    number = Math.floor(number / 0x80);
+    length++;
+  }
+  return length;
+}
+
+function zigzag(value) {
+  return value < 0 ? -value * 2 - 1 : value * 2;
+}
+
+function fixedWidthOfMax(max) {
+  if (max <= 0xff) return 1;
+  if (max <= 0xffff) return 2;
+  if (max <= 0xffffffff) return 4;
+  if (max <= 0xffffffffffff) return 6;
+  return 8;
+}
+
+function writeVarintAt(out, cursor, value) {
+  let number = Math.max(0, Math.floor(value));
+  while (number >= 0x80) {
+    out[cursor++] = (number % 0x80) | 0x80;
+    number = Math.floor(number / 0x80);
+  }
+  out[cursor++] = number;
+  return cursor;
+}
+
+class ByteBuf {
+  constructor(initialCapacity = 1024) {
+    this.buf = new Uint8Array(initialCapacity);
+    this.pos = 0;
+  }
+  #ensure(extra) {
+    const needed = this.pos + extra;
+    if (needed <= this.buf.length) return;
+    let nextCap = this.buf.length;
+    while (nextCap < needed) nextCap *= 2;
+    const next = new Uint8Array(nextCap);
+    next.set(this.buf.subarray(0, this.pos));
+    this.buf = next;
+  }
+  u8(byte) {
+    this.#ensure(1);
+    this.buf[this.pos++] = byte & 0xff;
+  }
+  bytes(src) {
+    this.#ensure(src.length);
+    this.buf.set(src, this.pos);
+    this.pos += src.length;
+  }
+  varint(value) {
+    this.#ensure(10);
+    this.pos = writeVarintAt(this.buf, this.pos, value);
+  }
+  zigzag(value) {
+    this.varint(zigzag(value));
+  }
+  utf8(value) {
+    const encoded = UTF8_ENCODER.encode(String(value || ""));
+    this.varint(encoded.length);
+    this.bytes(encoded);
+  }
+  checksum(checksum) {
+    const hex = checksum?.value || "";
+    if (hex.length !== 64) throw new Error("Route graph object pointers require a sha256 checksum.");
+    this.#ensure(32);
+    for (let i = 0; i < 32; i++) {
+      this.buf[this.pos++] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+  }
+  pointer(pointer) {
+    this.varint(pointer.packIndex);
+    this.varint(pointer.offset);
+    this.varint(pointer.length);
+    this.varint(pointer.logicalLength ?? 0);
+    this.checksum(pointer.checksum);
+  }
+  finish() {
+    return this.buf.subarray(0, this.pos);
+  }
+}
 
 export const ROUTE_GRAPH_FORMAT = "rfroutegraph-v1";
 export const ROUTE_ROOT_MAGIC = [0x52, 0x46, 0x52, 0x54]; // RFRT
@@ -43,34 +133,17 @@ export function bucketWeight(weightDs, classCode, factors) {
   return Math.max(1, Math.round((weightDs * factor) / 1000));
 }
 
-function pushZigzag(out, value) {
-  pushVarint(out, value < 0 ? -value * 2 - 1 : value * 2);
-}
-
 function readZigzag(bytes, state) {
   const raw = readVarint(bytes, state);
   return raw % 2 === 1 ? -(raw + 1) / 2 : raw / 2;
 }
 
-function pushChecksum(out, checksum) {
-  const hex = checksum?.value || "";
-  if (hex.length !== 64) throw new Error("Route graph object pointers require a sha256 checksum.");
-  for (let i = 0; i < 32; i++) out.push(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
-}
-
 function readChecksum(bytes, state) {
   let hex = "";
-  for (let i = 0; i < 32; i++) hex += bytes[state.pos + i].toString(16).padStart(2, "0");
-  state.pos += 32;
+  const base = state.pos;
+  for (let i = 0; i < 32; i++) hex += HEX_TABLE[bytes[base + i]];
+  state.pos = base + 32;
   return { algorithm: "sha256", value: hex };
-}
-
-function pushPointer(out, pointer) {
-  pushVarint(out, pointer.packIndex);
-  pushVarint(out, pointer.offset);
-  pushVarint(out, pointer.length);
-  pushVarint(out, pointer.logicalLength ?? 0);
-  pushChecksum(out, pointer.checksum);
 }
 
 function readPointer(bytes, state) {
@@ -92,117 +165,129 @@ function readPointer(bytes, state) {
 // for snapping and for the final route corridor.
 
 export function encodeRouteCell(cell) {
-  const out = [...ROUTE_CELL_MAGIC];
-  pushVarint(out, CELL_VERSION);
-  pushVarint(out, cell.cellId);
-  pushVarint(out, cell.firstNode);
-  pushVarint(out, cell.nodeCount);
   let minLat = Infinity;
   let minLon = Infinity;
+  let maxLat = -Infinity;
+  let maxLon = -Infinity;
   for (let i = 0; i < cell.nodeCount; i++) {
-    if (cell.latE7[i] < minLat) minLat = cell.latE7[i];
-    if (cell.lonE7[i] < minLon) minLon = cell.lonE7[i];
+    const lat = cell.latE7[i];
+    const lon = cell.lonE7[i];
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
   }
   if (!cell.nodeCount) {
-    minLat = 0;
-    minLon = 0;
+    minLat = 0; maxLat = 0;
+    minLon = 0; maxLon = 0;
   }
-  pushZigzag(out, minLat);
-  pushZigzag(out, minLon);
-  const latDeltas = new Array(cell.nodeCount);
-  const lonDeltas = new Array(cell.nodeCount);
-  for (let i = 0; i < cell.nodeCount; i++) {
-    latDeltas[i] = cell.latE7[i] - minLat;
-    lonDeltas[i] = cell.lonE7[i] - minLon;
-  }
-  const latWidth = fixedWidth(latDeltas);
-  const lonWidth = fixedWidth(lonDeltas);
-  out.push(latWidth, lonWidth);
-  const coords = new Uint8Array(cell.nodeCount * (latWidth + lonWidth));
-  for (let i = 0; i < cell.nodeCount; i++) {
-    writeFixedInt(coords, i * latWidth, latWidth, latDeltas[i]);
-    writeFixedInt(coords, cell.nodeCount * latWidth + i * lonWidth, lonWidth, lonDeltas[i]);
-  }
-  for (const byte of coords) out.push(byte);
+  const latWidth = fixedWidthOfMax(maxLat - minLat);
+  const lonWidth = fixedWidthOfMax(maxLon - minLon);
   const edgeCount = cell.rowStart[cell.nodeCount];
-  pushVarint(out, edgeCount);
+
+  let byteLength = ROUTE_CELL_MAGIC.length
+    + varintLength(CELL_VERSION)
+    + varintLength(cell.cellId)
+    + varintLength(cell.firstNode)
+    + varintLength(cell.nodeCount)
+    + varintLength(zigzag(minLat))
+    + varintLength(zigzag(minLon))
+    + 2
+    + cell.nodeCount * (latWidth + lonWidth)
+    + varintLength(edgeCount);
+
   for (let node = 0; node < cell.nodeCount; node++) {
     const start = cell.rowStart[node];
     const end = cell.rowStart[node + 1];
-    pushVarint(out, end - start);
+    byteLength += varintLength(end - start);
     const from = cell.firstNode + node;
     for (let e = start; e < end; e++) {
-      pushZigzag(out, cell.targets[e] - from);
-      pushVarint(out, cell.weights[e]);
-      pushVarint(out, cell.distsDm[e]);
-      pushVarint(out, cell.nameIds[e]);
-      pushVarint(out, cell.classes ? cell.classes[e] : 0);
-      pushVarint(out, cell.junctions ? cell.junctions[e] : 0);
-      // Posted limit in km/h, 0 when the way carries no maxspeed tag. Kept
-      // apart from the weight, which also folds in surface and junction
-      // penalties and so cannot be read back as a legal limit.
-      pushVarint(out, cell.speeds ? cell.speeds[e] : 0);
-      // A limit that only applies at certain hours, as a 1-based index into
-      // the root's table of conditional windows. School zones are why: a road
-      // posted 50 that drops to 30 on school mornings is one road with two
-      // limits, and the sign must show whichever is in force. Zero is "always
-      // the posted one", which is nearly every edge and costs one byte.
-      pushVarint(out, cell.condRules ? cell.condRules[e] : 0);
-      // What the signs over this edge say, as a 1-based index into the
-      // root's table: the route number, the exit number, and what the slip
-      // road leads to. A motorway's *name* is the one thing never written on
-      // a sign, so guidance that has only the name has nothing to say.
-      pushVarint(out, cell.signs ? cell.signs[e] : 0);
-      // What this edge physically will not admit — height, weight, width,
-      // length — as a 1-based index into the root's table. Zero is "no posted
-      // limit", which is nearly every edge in the world and costs one byte.
-      //
-      // Kept off the weight deliberately. A limit is not a cost: a van that
-      // is 3.4 m tall does not take a 3.2 m bridge slowly, it does not take
-      // it at all, and pricing the two the same is how a router sends a
-      // courier under a bridge their vehicle will not clear.
-      pushVarint(out, cell.limits ? cell.limits[e] : 0);
-      // When this turn is shut, as a 1-based index into the root's ban table.
-      // The overlays above it are already built per bucket with the ban
-      // priced in; this is the same fact on the roads themselves, so the
-      // shortcut and the street it stands for cannot disagree.
-      pushVarint(out, cell.bans ? cell.bans[e] : 0);
-      // What passing here costs, as a 1-based index into the root's table.
-      pushVarint(out, cell.charges ? cell.charges[e] : 0);
-      // What the overhead panel says above each lane of this approach, as a
-      // 1-based index into the root's table. The arrows say which movements
-      // a lane allows; only this says where any of them goes.
-      pushVarint(out, cell.laneSigns ? cell.laneSigns[e] : 0);
-      // Which approach lanes actually reach this turning, bit 0 leftmost.
-      // Zero is "the map did not say", and guidance falls back to inferring
-      // it from the arrows — a good guess, and still a guess.
-      pushVarint(out, cell.laneReach ? cell.laneReach[e] : 0);
-      // Flag byte. Bit 0: this edge runs inside a roundabout, which is a
-      // maneuver rather than a road and cannot be inferred from geometry.
-      pushVarint(out, cell.flags ? cell.flags[e] : 0);
-      // Lane movements for this edge, left to right. Jagged because most
-      // edges have none: an untagged edge costs the single zero that says so.
+      const target = cell.targets[e];
+      byteLength += varintLength(zigzag(target - from))
+        + varintLength(cell.weights[e])
+        + varintLength(cell.distsDm[e])
+        + varintLength(cell.nameIds[e])
+        + varintLength(cell.classes ? cell.classes[e] : 0)
+        + varintLength(cell.junctions ? cell.junctions[e] : 0)
+        + varintLength(cell.speeds ? cell.speeds[e] : 0)
+        + varintLength(cell.condRules ? cell.condRules[e] : 0)
+        + varintLength(cell.signs ? cell.signs[e] : 0)
+        + varintLength(cell.limits ? cell.limits[e] : 0)
+        + varintLength(cell.bans ? cell.bans[e] : 0)
+        + varintLength(cell.charges ? cell.charges[e] : 0)
+        + varintLength(cell.laneSigns ? cell.laneSigns[e] : 0)
+        + varintLength(cell.laneReach ? cell.laneReach[e] : 0)
+        + varintLength(cell.flags ? cell.flags[e] : 0);
       const lanes = cell.lanes ? cell.lanes[e] : null;
       const laneCount = lanes ? Math.min(lanes.length, 255) : 0;
-      pushVarint(out, laneCount);
-      for (let i = 0; i < laneCount; i++) pushVarint(out, lanes[i] & 0xff);
-      // Why each of those lanes is not the driver's — bus, HOV, taxi, cycle,
-      // closed — or 0 where it is theirs. Written beside the arrows rather
-      // than in a column of its own because it is indexed by lane, and the
-      // one thing that must never drift is which lane a label describes.
+      byteLength += varintLength(laneCount);
       const laneAccess = cell.laneAccess ? cell.laneAccess[e] : null;
-      for (let i = 0; i < laneCount; i++) pushVarint(out, laneAccess?.[i] || 0);
-      const external = cell.targets[e] < cell.firstNode || cell.targets[e] >= cell.firstNode + cell.nodeCount;
-      if (external) {
-        // Cross-cell edges carry their far endpoint so snapping and
-        // geometry never need the neighboring cell for this edge alone.
-        pushZigzag(out, (cell.extLat ? cell.extLat[e] : 0) - cell.latE7[node]);
-        pushZigzag(out, (cell.extLon ? cell.extLon[e] : 0) - cell.lonE7[node]);
+      for (let i = 0; i < laneCount; i++) {
+        byteLength += varintLength(lanes[i] & 0xff) + varintLength(laneAccess?.[i] || 0);
       }
-      pushVarint(out, cell.geomRefs[e]);
+      if (target < cell.firstNode || target >= cell.firstNode + cell.nodeCount) {
+        byteLength += varintLength(zigzag((cell.extLat ? cell.extLat[e] : 0) - cell.latE7[node]))
+          + varintLength(zigzag((cell.extLon ? cell.extLon[e] : 0) - cell.lonE7[node]));
+      }
+      byteLength += varintLength(cell.geomRefs[e]);
     }
   }
-  return Uint8Array.from(out);
+
+  const out = new Uint8Array(byteLength);
+  out.set(ROUTE_CELL_MAGIC);
+  let cursor = ROUTE_CELL_MAGIC.length;
+  cursor = writeVarintAt(out, cursor, CELL_VERSION);
+  cursor = writeVarintAt(out, cursor, cell.cellId);
+  cursor = writeVarintAt(out, cursor, cell.firstNode);
+  cursor = writeVarintAt(out, cursor, cell.nodeCount);
+  cursor = writeVarintAt(out, cursor, zigzag(minLat));
+  cursor = writeVarintAt(out, cursor, zigzag(minLon));
+  out[cursor++] = latWidth;
+  out[cursor++] = lonWidth;
+  const lonBase = cursor + cell.nodeCount * latWidth;
+  for (let i = 0; i < cell.nodeCount; i++) {
+    writeFixedInt(out, cursor + i * latWidth, latWidth, cell.latE7[i] - minLat);
+    writeFixedInt(out, lonBase + i * lonWidth, lonWidth, cell.lonE7[i] - minLon);
+  }
+  cursor += cell.nodeCount * (latWidth + lonWidth);
+  cursor = writeVarintAt(out, cursor, edgeCount);
+  for (let node = 0; node < cell.nodeCount; node++) {
+    const start = cell.rowStart[node];
+    const end = cell.rowStart[node + 1];
+    cursor = writeVarintAt(out, cursor, end - start);
+    const from = cell.firstNode + node;
+    for (let e = start; e < end; e++) {
+      const target = cell.targets[e];
+      cursor = writeVarintAt(out, cursor, zigzag(target - from));
+      cursor = writeVarintAt(out, cursor, cell.weights[e]);
+      cursor = writeVarintAt(out, cursor, cell.distsDm[e]);
+      cursor = writeVarintAt(out, cursor, cell.nameIds[e]);
+      cursor = writeVarintAt(out, cursor, cell.classes ? cell.classes[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.junctions ? cell.junctions[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.speeds ? cell.speeds[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.condRules ? cell.condRules[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.signs ? cell.signs[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.limits ? cell.limits[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.bans ? cell.bans[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.charges ? cell.charges[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.laneSigns ? cell.laneSigns[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.laneReach ? cell.laneReach[e] : 0);
+      cursor = writeVarintAt(out, cursor, cell.flags ? cell.flags[e] : 0);
+      const lanes = cell.lanes ? cell.lanes[e] : null;
+      const laneCount = lanes ? Math.min(lanes.length, 255) : 0;
+      cursor = writeVarintAt(out, cursor, laneCount);
+      for (let i = 0; i < laneCount; i++) cursor = writeVarintAt(out, cursor, lanes[i] & 0xff);
+      const laneAccess = cell.laneAccess ? cell.laneAccess[e] : null;
+      for (let i = 0; i < laneCount; i++) cursor = writeVarintAt(out, cursor, laneAccess?.[i] || 0);
+      if (target < cell.firstNode || target >= cell.firstNode + cell.nodeCount) {
+        cursor = writeVarintAt(out, cursor, zigzag((cell.extLat ? cell.extLat[e] : 0) - cell.latE7[node]));
+        cursor = writeVarintAt(out, cursor, zigzag((cell.extLon ? cell.extLon[e] : 0) - cell.lonE7[node]));
+      }
+      cursor = writeVarintAt(out, cursor, cell.geomRefs[e]);
+    }
+  }
+  if (cursor !== byteLength) throw new Error(`Route cell encoder length mismatch (${cursor} != ${byteLength}).`);
+  return out;
 }
 
 export function decodeRouteCell(bytes) {
@@ -343,25 +428,46 @@ export function decodeRouteCell(bytes) {
 // delta-encoded against the previous polyline's first point.
 
 export function encodeRouteGeometry(geometry) {
-  const out = [...ROUTE_GEOMETRY_MAGIC];
-  pushVarint(out, GEOMETRY_VERSION);
-  pushVarint(out, geometry.cellId);
-  pushVarint(out, geometry.polylines.length);
+  let byteLength = ROUTE_GEOMETRY_MAGIC.length
+    + varintLength(GEOMETRY_VERSION)
+    + varintLength(geometry.cellId)
+    + varintLength(geometry.polylines.length);
   let prevLat = 0;
   let prevLon = 0;
   for (const points of geometry.polylines) {
     const count = points.length / 2;
-    pushVarint(out, count);
-    pushZigzag(out, points[0] - prevLat);
-    pushZigzag(out, points[1] - prevLon);
+    byteLength += varintLength(count)
+      + varintLength(zigzag(points[0] - prevLat))
+      + varintLength(zigzag(points[1] - prevLon));
     for (let i = 1; i < count; i++) {
-      pushZigzag(out, points[i * 2] - points[(i - 1) * 2]);
-      pushZigzag(out, points[i * 2 + 1] - points[(i - 1) * 2 + 1]);
+      byteLength += varintLength(zigzag(points[i * 2] - points[(i - 1) * 2]))
+        + varintLength(zigzag(points[i * 2 + 1] - points[(i - 1) * 2 + 1]));
     }
     prevLat = points[0];
     prevLon = points[1];
   }
-  return Uint8Array.from(out);
+  const out = new Uint8Array(byteLength);
+  out.set(ROUTE_GEOMETRY_MAGIC);
+  let cursor = ROUTE_GEOMETRY_MAGIC.length;
+  cursor = writeVarintAt(out, cursor, GEOMETRY_VERSION);
+  cursor = writeVarintAt(out, cursor, geometry.cellId);
+  cursor = writeVarintAt(out, cursor, geometry.polylines.length);
+  prevLat = 0;
+  prevLon = 0;
+  for (const points of geometry.polylines) {
+    const count = points.length / 2;
+    cursor = writeVarintAt(out, cursor, count);
+    cursor = writeVarintAt(out, cursor, zigzag(points[0] - prevLat));
+    cursor = writeVarintAt(out, cursor, zigzag(points[1] - prevLon));
+    for (let i = 1; i < count; i++) {
+      cursor = writeVarintAt(out, cursor, zigzag(points[i * 2] - points[(i - 1) * 2]));
+      cursor = writeVarintAt(out, cursor, zigzag(points[i * 2 + 1] - points[(i - 1) * 2 + 1]));
+    }
+    prevLat = points[0];
+    prevLon = points[1];
+  }
+  if (cursor !== byteLength) throw new Error(`Route geometry encoder length mismatch (${cursor} != ${byteLength}).`);
+  return out;
 }
 
 export function decodeRouteGeometry(bytes, profile) {
@@ -410,6 +516,21 @@ function decodeLines(bytes, state) {
   }
   if (state.pos !== bytes.length) throw new Error("Trailing bytes in Rangefind route geometry block.");
   return polylines;
+}
+
+// Zero-copy oriented polyline view over a leaf's geometry block.
+export function edgePolylineView(geomRef, geometryBlock) {
+  const data = geometryBlock.polylines[geomRef >>> 1];
+  const len = data.length;
+  const reversed = (geomRef & 1) !== 0;
+  return {
+    data,
+    length: len,
+    pointCount: len >> 1,
+    reversed,
+    latAt(i) { return data[reversed ? len - 2 - i * 2 : i * 2]; },
+    lonAt(i) { return data[reversed ? len - 1 - i * 2 : i * 2 + 1]; }
+  };
 }
 
 // Resolves an edge's geometry reference against its leaf's geometry block:
@@ -709,22 +830,31 @@ export function decodeRouteOverlay(bytes) {
 // whose cells the top overlay connects. Street names live in a separate
 // lazily fetched gzipped JSON object so the root stays small.
 
-// Binary min-heap over (weight, value) pairs used by both the builder's
-// clique computation and the query engine's multilevel Dijkstra.
+// Binary min-heap over (weight, value) pairs backed by typed arrays.
 export class MinHeap {
-  constructor() {
-    this.weights = [];
-    this.values = [];
+  constructor(initialCapacity = 64) {
+    const cap = Math.max(8, initialCapacity | 0);
+    this.weights = new Float64Array(cap);
+    this.values = new Uint32Array(cap);
+    this._size = 0;
   }
   get size() {
-    return this.weights.length;
+    return this._size;
+  }
+  #grow() {
+    const nextCap = this.weights.length * 2;
+    const nextWeights = new Float64Array(nextCap);
+    nextWeights.set(this.weights);
+    this.weights = nextWeights;
+    const nextValues = new Uint32Array(nextCap);
+    nextValues.set(this.values);
+    this.values = nextValues;
   }
   push(weight, value) {
+    if (this._size === this.weights.length) this.#grow();
     const weights = this.weights;
     const values = this.values;
-    let index = weights.length;
-    weights.push(weight);
-    values.push(value);
+    let index = this._size++;
     while (index > 0) {
       const parent = (index - 1) >> 1;
       if (weights[parent] <= weight) break;
@@ -739,15 +869,16 @@ export class MinHeap {
     const weights = this.weights;
     const values = this.values;
     const topValue = values[0];
-    const lastWeight = weights.pop();
-    const lastValue = values.pop();
-    if (weights.length > 0) {
+    const size = --this._size;
+    if (size > 0) {
+      const lastWeight = weights[size];
+      const lastValue = values[size];
       let index = 0;
       for (;;) {
         const left = index * 2 + 1;
-        if (left >= weights.length) break;
+        if (left >= size) break;
         const right = left + 1;
-        const child = right < weights.length && weights[right] < weights[left] ? right : left;
+        const child = right < size && weights[right] < weights[left] ? right : left;
         if (weights[child] >= lastWeight) break;
         weights[index] = weights[child];
         values[index] = values[child];
@@ -759,145 +890,125 @@ export class MinHeap {
     return topValue;
   }
   peekWeight() {
-    return this.weights.length ? this.weights[0] : Infinity;
+    return this._size ? this.weights[0] : Infinity;
   }
 }
 
 export function encodeRouteRoot(root) {
-  const out = [...ROUTE_ROOT_MAGIC];
-  pushVarint(out, ROOT_VERSION);
-  pushUtf8(out, ROUTE_GRAPH_FORMAT);
-  pushUtf8(out, root.sourceHash || "");
-  pushVarint(out, root.nodeCount);
-  pushVarint(out, root.edgeCount);
-  pushVarint(out, root.levelFanouts.length);
-  for (const fanout of root.levelFanouts) pushVarint(out, fanout);
-  pushUtf8(out, root.profile || "car");
-  pushVarint(out, (root.classes || []).length);
-  for (const name of root.classes || []) pushUtf8(out, name);
-  // Conditional speed windows, shared by every cell. A province uses a
-  // handful, so naming one from an edge costs a byte and the windows
-  // themselves are written once.
+  const out = new ByteBuf(4096);
+  out.bytes(ROUTE_ROOT_MAGIC);
+  out.varint(ROOT_VERSION);
+  out.utf8(ROUTE_GRAPH_FORMAT);
+  out.utf8(root.sourceHash || "");
+  out.varint(root.nodeCount);
+  out.varint(root.edgeCount);
+  out.varint(root.levelFanouts.length);
+  for (const fanout of root.levelFanouts) out.varint(fanout);
+  out.utf8(root.profile || "car");
+  out.varint((root.classes || []).length);
+  for (const name of root.classes || []) out.utf8(name);
   const condRules = root.condRules || [];
-  pushVarint(out, condRules.length);
+  out.varint(condRules.length);
   for (const rule of condRules) {
-    pushVarint(out, rule.speedKmh & 0xff);
-    pushVarint(out, rule.days & 0x7f);
-    pushVarint(out, rule.startMinute);
-    pushVarint(out, rule.endMinute);
-    pushVarint(out, rule.monthStart);
-    pushVarint(out, rule.monthEnd);
+    out.varint(rule.speedKmh & 0xff);
+    out.varint(rule.days & 0x7f);
+    out.varint(rule.startMinute);
+    out.varint(rule.endMinute);
+    out.varint(rule.monthStart);
+    out.varint(rule.monthEnd);
   }
-  // The distinct sign faces edges name by index. Written once for the whole
-  // graph because a province's motorways repeat a few thousand between them,
-  // and because a step has to be able to say "40 Ouest, sortie 32" without
-  // fetching anything a route did not already need.
   const signs = root.signs || [];
-  pushVarint(out, signs.length);
+  out.varint(signs.length);
   for (const sign of signs) {
-    pushUtf8(out, sign.ref || "");
-    pushUtf8(out, sign.exit || "");
-    pushUtf8(out, sign.destRef || "");
-    pushUtf8(out, sign.dest || "");
-    // Which numbering scheme posts this number — "CA:QC:A", "US:I", "e-road".
-    // A bare number is drawn on a different shield in every country, and this
-    // is the only thing in the data that says which.
-    pushUtf8(out, sign.network || "");
+    out.utf8(sign.ref || "");
+    out.utf8(sign.exit || "");
+    out.utf8(sign.destRef || "");
+    out.utf8(sign.dest || "");
+    out.utf8(sign.network || "");
   }
-  // The distinct sets of physical limits edges point at. A whole province
-  // repeats a few hundred between them — 3.5 t, 4.0 m, 2.6 m are posted over
-  // and over — so they are written once and referenced by index.
-  //
-  // Centimetres and kilograms, as integers. A limit is a number off a sign
-  // and signs are not written to the millimetre; storing it as a float would
-  // invite comparing 3.5 against 3.4999998 at the one moment it matters.
   const limits = root.limits || [];
-  pushVarint(out, limits.length);
+  out.varint(limits.length);
   for (const limit of limits) {
-    pushVarint(out, limit.heightCm || 0);
-    pushVarint(out, limit.weightKg || 0);
-    pushVarint(out, limit.widthCm || 0);
-    pushVarint(out, limit.lengthCm || 0);
+    out.varint(limit.heightCm || 0);
+    out.varint(limit.weightKg || 0);
+    out.varint(limit.widthCm || 0);
+    out.varint(limit.lengthCm || 0);
   }
-  // The windows timed turn bans are in force during. Same shape as the
-  // conditional speed windows and for the same reason: a city posts the same
-  // handful of peak hours over and over.
-  // What the tolled and ferried stretches cost, where the map says at all.
   const charges = root.charges || [];
-  pushVarint(out, charges.length);
+  out.varint(charges.length);
   for (const charge of charges) {
-    pushVarint(out, charge.cents);
-    pushUtf8(out, charge.currency || "");
+    out.varint(charge.cents);
+    out.utf8(charge.currency || "");
   }
-  // The distinct lane panels, written once: a motorway repeats the same one
-  // across every way of its run up to the interchange.
   const laneSignTable = root.laneSigns || [];
-  pushVarint(out, laneSignTable.length);
-  for (const panel of laneSignTable) pushUtf8(out, panel);
+  out.varint(laneSignTable.length);
+  for (const panel of laneSignTable) out.utf8(panel);
   const banRules = root.banRules || [];
-  pushVarint(out, banRules.length);
+  out.varint(banRules.length);
   for (const rule of banRules) {
-    pushVarint(out, rule.days);
-    pushVarint(out, rule.startMinute);
-    pushVarint(out, rule.endMinute);
-    pushVarint(out, rule.monthStart);
-    pushVarint(out, rule.monthEnd);
+    out.varint(rule.days);
+    out.varint(rule.startMinute);
+    out.varint(rule.endMinute);
+    out.varint(rule.monthStart);
+    out.varint(rule.monthEnd);
   }
   const buckets = root.buckets || [{ name: "base", rules: [], factors: [] }];
-  pushVarint(out, buckets.length);
+  out.varint(buckets.length);
   for (const bucket of buckets) {
-    pushUtf8(out, bucket.name);
-    pushVarint(out, (bucket.rules || []).length);
+    out.utf8(bucket.name);
+    out.varint((bucket.rules || []).length);
     for (const rule of bucket.rules || []) {
-      out.push(rule.dayMask & 0xff, rule.startHour & 0xff, rule.endHour & 0xff);
+      out.u8(rule.dayMask);
+      out.u8(rule.startHour);
+      out.u8(rule.endHour);
     }
-    pushVarint(out, (bucket.factors || []).length);
-    for (const factor of bucket.factors || []) pushVarint(out, factor);
+    out.varint((bucket.factors || []).length);
+    for (const factor of bucket.factors || []) out.varint(factor);
   }
-  pushVarint(out, root.shards.length);
+  out.varint(root.shards.length);
   for (const shard of root.shards) {
-    pushUtf8(out, shard.id);
-    pushUtf8(out, shard.dir);
-    pushVarint(out, shard.packs.length);
-    for (const pack of shard.packs) pushUtf8(out, pack);
+    out.utf8(shard.id);
+    out.utf8(shard.dir);
+    out.varint(shard.packs.length);
+    for (const pack of shard.packs) out.utf8(pack);
   }
-  pushVarint(out, root.leaves.length);
+  out.varint(root.leaves.length);
   for (const leaf of root.leaves) {
-    pushVarint(out, leaf.firstNode);
-    pushVarint(out, leaf.nodeCount);
-    pushZigzag(out, leaf.bbox.minLat);
-    pushVarint(out, leaf.bbox.maxLat - leaf.bbox.minLat);
-    pushZigzag(out, leaf.bbox.minLon);
-    pushVarint(out, leaf.bbox.maxLon - leaf.bbox.minLon);
-    pushVarint(out, leaf.shardIndex);
-    pushPointer(out, leaf.pointer);
-    pushPointer(out, leaf.geometryPointer);
+    out.varint(leaf.firstNode);
+    out.varint(leaf.nodeCount);
+    out.zigzag(leaf.bbox.minLat);
+    out.varint(leaf.bbox.maxLat - leaf.bbox.minLat);
+    out.zigzag(leaf.bbox.minLon);
+    out.varint(leaf.bbox.maxLon - leaf.bbox.minLon);
+    out.varint(leaf.shardIndex);
+    out.pointer(leaf.pointer);
+    out.pointer(leaf.geometryPointer);
   }
-  pushVarint(out, root.levels.length);
+  out.varint(root.levels.length);
   for (const level of root.levels) {
-    pushVarint(out, level.length);
+    out.varint(level.length);
     for (const cell of level) {
-      pushVarint(out, cell.firstLeaf);
-      pushVarint(out, cell.leafCount);
-      pushVarint(out, cell.shardIndex);
-      for (const pointer of cell.pointers) pushPointer(out, pointer);
+      out.varint(cell.firstLeaf);
+      out.varint(cell.leafCount);
+      out.varint(cell.shardIndex);
+      for (const pointer of cell.pointers) out.pointer(pointer);
     }
   }
   const topCells = root.topOverlay.cells || null;
-  pushVarint(out, topCells ? 1 : 0);
-  pushVarint(out, root.topOverlay.shardIndex);
+  out.varint(topCells ? 1 : 0);
+  out.varint(root.topOverlay.shardIndex);
   if (topCells) {
-    pushVarint(out, topCells.length);
+    out.varint(topCells.length);
     for (const cell of topCells) {
-      pushVarint(out, cell.firstLeaf);
-      pushVarint(out, cell.leafCount);
-      for (const pointer of cell.pointers) pushPointer(out, pointer);
+      out.varint(cell.firstLeaf);
+      out.varint(cell.leafCount);
+      for (const pointer of cell.pointers) out.pointer(pointer);
     }
   } else {
-    for (const pointer of root.topOverlay.pointers) pushPointer(out, pointer);
+    for (const pointer of root.topOverlay.pointers) out.pointer(pointer);
   }
-  pushUtf8(out, root.namesFile || "");
-  return Uint8Array.from(out);
+  out.utf8(root.namesFile || "");
+  return out.finish();
 }
 
 export function decodeRouteRoot(bytes) {

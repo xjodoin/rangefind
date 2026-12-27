@@ -9,14 +9,17 @@ export function pushVarint(out, value) {
 
 export function readVarint(bytes, state) {
   let value = 0;
-  let multiplier = 1;
-  while (state.pos < bytes.length) {
+  let shift = 0;
+  for (let i = 0; i < 5; i++) {
+    if (state.pos >= bytes.length) throw new Error("Truncated varint.");
     const byte = bytes[state.pos++];
-    value += (byte & 0x7f) * multiplier;
-    if ((byte & 0x80) === 0) return value;
-    multiplier *= 0x80;
+    if (i === 4 && byte > 0x0f) throw new Error("Varint overflows uint32.");
+    if (i > 0 && byte === 0) throw new Error("Non-canonical varint.");
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return value >>> 0;
+    shift += 7;
   }
-  return value;
+  throw new Error("Varint exceeds 5 bytes.");
 }
 
 export function fixedWidth(values) {

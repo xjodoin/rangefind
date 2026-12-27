@@ -175,12 +175,21 @@ test("a bought reading reaches a mesh reader as a real aggregate", async t => {
   await ingest.tick();
   assert.ok(ingest.stats.publishedSegments > 0, "the publisher drained the backfill");
 
+  const remoteKeys = reader.node.store.liveSegmentKeys();
+  assert.ok(remoteKeys.length > 0, "the reader received what was bought");
+  for (const segKey of remoteKeys) {
+    assert.equal(
+      aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() }),
+      null,
+      "a single bonded peer cannot form quorum on a remote reader"
+    );
+  }
   let aggregated = null;
-  for (const segKey of reader.node.store.liveSegmentKeys()) {
-    const aggregate = aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
+  for (const segKey of ingestSession.node.store.liveSegmentKeys()) {
+    const aggregate = aggregateSegment(ingestSession.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
     if (aggregate) aggregated = aggregate;
   }
-  assert.ok(aggregated, "the reader aggregates what was bought");
+  assert.ok(aggregated, "the local unattributed copies aggregate what was bought");
   assert.equal(aggregated.n, DEFAULT_CONSTANTS.AGG_MIN_REPORTS);
   assert.equal(aggregated.hint, false, "AGG_MIN_REPORTS records clear the hint cap");
 });

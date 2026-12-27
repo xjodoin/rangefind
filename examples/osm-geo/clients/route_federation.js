@@ -14,6 +14,29 @@ import {
 const LEGACY_PORTAL_FORMAT = "rfrouteportals-v1";
 const CATALOG_FORMAT = "rangefind-route-catalog-v1";
 const EARTH_METERS = 6371008.8;
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const MAX_GRAPH_CACHE = 16;
+const MAX_LEGACY_PORTAL_CACHE = 32;
+const MAX_PORTAL_BLOCK_CACHE = 128;
+
+function lruGet(map, key) {
+  const value = map.get(key);
+  if (value !== undefined) {
+    map.delete(key);
+    map.set(key, value);
+  }
+  return value;
+}
+
+function lruSet(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 function routeError(code, message) {
   const error = new Error(message);
@@ -121,9 +144,10 @@ async function connectedRegionPaths(start, target, indexes, maxPaths, maxHops, m
   if (start === target) return [[start]];
   const paths = [];
   const queue = [[start]];
+  let head = 0;
   let expansions = 0;
-  while (queue.length && paths.length < maxPaths && expansions++ < maxExpansions) {
-    const path = queue.shift();
+  while (head < queue.length && paths.length < maxPaths && expansions++ < maxExpansions) {
+    const path = queue[head++];
     if (path.length - 1 > maxHops) continue;
     const current = indexes.get(path[path.length - 1]);
     const neighbors = (current?.neighbors || []).filter(neighbor => indexes.has(neighbor) && !path.includes(neighbor));
@@ -157,13 +181,25 @@ async function mapLimit(items, concurrency, callback) {
 
 function mergeLegs(legs, regionPath, transitions) {
   const geometry = [];
+  const coarseGeometry = [];
   const steps = [];
   const edges = [];
   const junctions = [];
+  const speedLimits = [];
   const shards = new Set();
   let seconds = 0;
   let distanceMeters = 0;
   let settledNodes = 0;
+  let anyCharges = false;
+  let usesToll = false;
+  let usesFerry = false;
+  let tollCents = 0;
+  let tollCurrency = "";
+  let anyLive = false;
+  let liveProvider = "";
+  let liveStates = 0;
+  let liveApplied = 0;
+  let liveError = null;
   const stats = {
     objectFetches: 0,
     bytesFetched: 0,
@@ -177,6 +213,7 @@ function mergeLegs(legs, regionPath, transitions) {
   for (let index = 0; index < legs.length; index++) {
     const leg = legs[index];
     const region = regionPath[index];
+    const legStartMeters = distanceMeters;
     seconds += leg.seconds;
     distanceMeters += leg.distanceMeters || 0;
     settledNodes += leg.settledNodes || 0;
@@ -185,13 +222,40 @@ function mergeLegs(legs, regionPath, transitions) {
       if (geometry.length && point === 0) continue;
       geometry.push(leg.geometry[point]);
     }
+    const coarse = leg.coarseGeometry || leg.geometry || [];
+    for (let point = 0; point < coarse.length; point++) {
+      if (coarseGeometry.length && point === 0) continue;
+      coarseGeometry.push(coarse[point]);
+    }
     for (const step of leg.steps || []) steps.push({ ...step, at: Math.max(0, geometryOffset - (geometryOffset ? 1 : 0)) + (step.at || 0), region });
     for (const edge of leg.edges || []) edges.push({ ...edge, region, segment: `${region}:${edge.segment}` });
-    for (const junction of leg.junctions || []) junctions.push({ ...junction, atMeters: junction.atMeters + distanceMeters - (leg.distanceMeters || 0), region });
+    for (const junction of leg.junctions || []) junctions.push({ ...junction, atMeters: junction.atMeters + legStartMeters, region });
+    for (const entry of leg.speedLimits || []) {
+      const last = speedLimits[speedLimits.length - 1];
+      if (!last || last.limitKmh !== entry.limitKmh || last.condRule !== entry.condRule) {
+        speedLimits.push({ ...entry, atMeters: (entry.atMeters || 0) + legStartMeters });
+      }
+    }
+    if (leg.charges) {
+      anyCharges = true;
+      if (leg.charges.toll) usesToll = true;
+      if (leg.charges.ferry) usesFerry = true;
+      if (leg.charges.cents) {
+        tollCents += leg.charges.cents;
+        tollCurrency = tollCurrency || leg.charges.currency || "";
+      }
+    }
+    if (leg.live) {
+      anyLive = true;
+      liveProvider = liveProvider || leg.live.provider || "";
+      liveStates += Number(leg.live.states || 0);
+      liveApplied += Number(leg.live.applied || 0);
+      liveError = liveError || leg.live.error || null;
+    }
     for (const key of Object.keys(stats)) stats[key] += Number(leg.stats?.[key] || 0);
     for (const shard of leg.stats?.shardsTouched || []) shards.add(`${region}:${shard}`);
   }
-  return {
+  const merged = {
     federated: true,
     regions: regionPath,
     transitions,
@@ -202,11 +266,25 @@ function mergeLegs(legs, regionPath, transitions) {
     to: legs[legs.length - 1]?.to,
     distanceMeters,
     geometry,
+    coarseGeometry,
     steps,
+    speedLimits,
     edges,
     junctions,
     stats: { ...stats, shardsTouched: [...shards], regionsTouched: regionPath.slice() }
   };
+  if (anyCharges) {
+    merged.charges = {
+      toll: usesToll,
+      ferry: usesFerry,
+      cents: tollCents || null,
+      currency: tollCents ? tollCurrency : ""
+    };
+  }
+  if (anyLive) {
+    merged.live = { provider: liveProvider, states: liveStates, applied: liveApplied, error: liveError };
+  }
+  return merged;
 }
 
 /**
@@ -242,18 +320,18 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
   };
   const portalBase = region => resolveIndexBase(catalogUrl, indexes.get(region)?.base);
   const graphFor = region => {
-    let promise = graphCache.get(region);
+    let promise = lruGet(graphCache, region);
     if (!promise) {
       const index = indexes.get(region);
       const base = resolveIndexBase(catalogUrl, index.base);
       promise = Promise.resolve(openGraph(index, base));
-      graphCache.set(region, promise);
+      lruSet(graphCache, region, promise, MAX_GRAPH_CACHE);
       promise.catch(() => graphCache.delete(region));
     }
     return promise;
   };
   const legacyPortalsFor = region => {
-    let promise = legacyPortalCache.get(region);
+    let promise = lruGet(legacyPortalCache, region);
     if (!promise) {
       const file = portalMeta(region);
       if (!file || typeof file !== "string") return Promise.resolve({ format: LEGACY_PORTAL_FORMAT, neighbors: {} });
@@ -272,15 +350,16 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
         if (sidecar.format !== LEGACY_PORTAL_FORMAT) throw new Error(`Unsupported route portal format: ${sidecar.format}.`);
         return sidecar;
       });
-      legacyPortalCache.set(region, promise);
+      lruSet(legacyPortalCache, region, promise, MAX_LEGACY_PORTAL_CACHE);
       promise.catch(() => legacyPortalCache.delete(region));
     }
     return promise;
   };
   const verifyPortalBlock = async (bytes, checksum, label) => {
     if (!checksum || options.verifyPortalChecksums === false || !globalThis.crypto?.subtle) return;
-    const digest = await crypto.subtle.digest("SHA-256", bytes);
-    const actual = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    let actual = "";
+    for (let i = 0; i < digest.length; i++) actual += HEX_TABLE[digest[i]];
     if (actual !== checksum) throw new Error(`Route portal checksum mismatch for ${label}.`);
   };
   const loadPortalBlock = (region, neighbor, kind) => {
@@ -289,7 +368,7 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
     if (descriptor?.format !== ROUTE_PORTAL_FORMAT || !pointer) return Promise.resolve(null);
     const url = new URL(descriptor.file, portalBase(region)).href;
     const key = `${url}:${pointer.offset}:${pointer.length}`;
-    let promise = portalBlockCache.get(key);
+    let promise = lruGet(portalBlockCache, key);
     if (!promise) {
       promise = fetcher(url, {
         cache: "force-cache",
@@ -311,7 +390,7 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
         const decoded = await inflate(compressed);
         return kind === "ids" ? decodeRoutePortalIds(decoded) : decodeRoutePortalRecords(decoded);
       });
-      portalBlockCache.set(key, promise);
+      lruSet(portalBlockCache, key, promise, MAX_PORTAL_BLOCK_CACHE);
       promise.catch(() => portalBlockCache.delete(key));
     }
     return promise;
@@ -511,7 +590,9 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
     merged.stats.bytesFetched += merged.stats.portalBytesFetched;
     if (params.geometry === false) {
       delete merged.geometry;
+      delete merged.coarseGeometry;
       delete merged.steps;
+      delete merged.speedLimits;
       delete merged.edges;
       delete merged.junctions;
       delete merged.distanceMeters;
@@ -520,7 +601,34 @@ export async function openRouteCatalogUrl(catalogUrl, options = {}) {
   }
 
   async function matrix(params) {
-    const points = params.points || [];
+    const points = (params.points || []).map(coordinates);
+    // Fast-path: when every point falls inside a single regional graph that
+    // exposes native multi-target matrix(), run one shared search instead of
+    // N*(N-1) separate route() calls.
+    if (points.length >= 2) {
+      const common = [...indexes.values()]
+        .filter(index => points.every(pt => contains(index.bbox, pt)))
+        .sort((a, b) => bboxArea(a.bbox) - bboxArea(b.bbox));
+      for (const index of common.slice(0, 2)) {
+        try {
+          const graph = await graphFor(index.region);
+          if (typeof graph.matrix !== "function") continue;
+          const native = await graph.matrix({ ...params, points });
+          return {
+            seconds: native.seconds.map(row => (row instanceof Float64Array ? row : Float64Array.from(row))),
+            stats: {
+              ...(native.stats || {}),
+              portalRequests: 0,
+              portalBytesFetched: 0,
+              regionsTouched: [index.region]
+            }
+          };
+        } catch (error) {
+          if (error?.code === "RANGEFIND_ROUTE_SNAP_TOO_FAR" || error?.code === "RANGEFIND_ROUTE_NO_PATH") continue;
+          throw error;
+        }
+      }
+    }
     const seconds = Array.from({ length: points.length }, () => new Float64Array(points.length).fill(Infinity));
     for (let index = 0; index < points.length; index++) seconds[index][index] = 0;
     const pairs = [];

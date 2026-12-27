@@ -148,17 +148,30 @@ test("a jam from a feed reaches a receiver as a full aggregate; free flow is not
   assert.equal(ingest.stats.skippedFree, 1, "the free reading is gated");
   assert.equal(ingest.stats.publishedRecords, DEFAULT_CONSTANTS.AGG_MIN_REPORTS);
 
-  // The observation may snap to either approach of the physical edge;
-  // what matters is that ONE segment reached the reader with enough
-  // records to aggregate above the hint cap.
+  // One bonded peer's copies are deduplicated to a single vote on the
+  // remote reader (Sybil consensus flood defense); verify the reader
+  // received them and blocks unilateral quorum, while the publisher's
+  // own unattributed local store aggregates the priced reading.
   const expectedBin = speedBinFromKmh(jamKmh);
+  let remoteKeys = reader.node.store.liveSegmentKeys();
+  assert.equal(remoteKeys.length, 1, "the reader received the jam segment");
+  assert.equal(
+    reader.node.store.contributionsForSegment(remoteKeys[0]).length,
+    DEFAULT_CONSTANTS.AGG_MIN_REPORTS,
+    "all published copies arrived"
+  );
+  assert.equal(
+    aggregateSegment(reader.node.store.contributionsForSegment(remoteKeys[0]), { nowMillis: clock() }),
+    null,
+    "a single bonded peer cannot form a quorum on its own"
+  );
   let aggregated = null;
-  for (const segKey of reader.node.store.liveSegmentKeys()) {
-    const entries = reader.node.store.contributionsForSegment(segKey);
+  for (const segKey of ingestSession.node.store.liveSegmentKeys()) {
+    const entries = ingestSession.node.store.contributionsForSegment(segKey);
     const aggregate = aggregateSegment(entries, { nowMillis: clock() });
     if (aggregate) aggregated = aggregate;
   }
-  assert.ok(aggregated, "the reader aggregates the jam");
+  assert.ok(aggregated, "the local unattributed copies aggregate the jam");
   assert.equal(aggregated.n, DEFAULT_CONSTANTS.AGG_MIN_REPORTS);
   assert.equal(aggregated.hint, false, "AGG_MIN_REPORTS records clear the hint cap");
   assert.equal(aggregated.speedBin, expectedBin);
@@ -234,9 +247,15 @@ test("a closedRoad incident maintains a near-zero speed state the router prices"
   assert.equal(ingest.stats.publishedIncidents, 1, "the pin still publishes");
   assert.ok(ingest.stats.closureFlowEmitted >= 1, "the speed state is emitted");
 
-  // What the router actually consumes: a live state at walking pace.
-  const states = await reader.node.provider.fetch({ epoch: engine.root.sourceHash, areas: [] });
-  assert.ok(states.length >= 1, "the reader's provider hands the router a state");
+  // Sybil defense: a single bonded peer cannot unilaterally close a road
+  // on a remote reader. Verify the reader stored the records without
+  // forming quorum, while the publisher's local unattributed store prices
+  // the closure as impassable.
+  assert.equal(reader.node.store.liveSegmentKeys().length, 1, "the reader received the closure flow records");
+  const remoteStates = await reader.node.provider.fetch({ epoch: engine.root.sourceHash, areas: [] });
+  assert.equal(remoteStates.length, 0, "a single bonded peer cannot unilaterally close a road remotely");
+  const states = await ingestSession.node.provider.fetch({ epoch: engine.root.sourceHash, areas: [] });
+  assert.ok(states.length >= 1, "the publisher's local provider hands the router a state");
   const slowest = states.reduce((a, b) => (a.speedMps < b.speedMps ? a : b));
   assert.ok(slowest.speedMps < 1, `the closed segment reads as impassable (${slowest.speedMps.toFixed(2)} m/s)`);
 
@@ -301,14 +320,24 @@ test("a camera glance becomes a speed the road's own free-flow defines", async t
   assert.equal(ingest.stats.publishedSegments, 1, "only the stopped camera publishes");
 
   // The published speed is the segment's OWN free-flow scaled by the
-  // stopped ratio — not a hardcoded km/h.
+  // stopped ratio — not a hardcoded km/h. Remote reader blocks single-peer
+  // quorum; local unattributed store aggregates the priced speed.
   const expectedKmh = jammed.freeflowKmh * CONGESTION_RATIO.stopped;
+  assert.equal(reader.node.store.liveSegmentKeys().length, 1);
+  assert.equal(
+    aggregateSegment(
+      reader.node.store.contributionsForSegment(reader.node.store.liveSegmentKeys()[0]),
+      { nowMillis: clock() }
+    ),
+    null,
+    "single bonded peer cannot form quorum on remote reader"
+  );
   let aggregated = null;
-  for (const segKey of reader.node.store.liveSegmentKeys()) {
-    const aggregate = aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
+  for (const segKey of ingestSession.node.store.liveSegmentKeys()) {
+    const aggregate = aggregateSegment(ingestSession.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
     if (aggregate) aggregated = aggregate;
   }
-  assert.ok(aggregated, "the reader aggregates the camera observation");
+  assert.ok(aggregated, "the local unattributed copies aggregate the camera observation");
   assert.ok(
     Math.abs(aggregated.speedKmh - expectedKmh) <= 2.5 + 1e-9,
     `aggregate ${aggregated.speedKmh} km/h is the stopped fraction of free-flow ${jammed.freeflowKmh.toFixed(1)}`
@@ -430,12 +459,21 @@ test("a vehicle count becomes a speed via the road's own lanes and free-flow", a
 
   const density = VEHICLES / (LANES * (VISIBLE_METERS / 1000));
   const expectedKmh = Math.max(0, 1 - density / 140) * edge.freeflowKmh;
+  assert.equal(reader.node.store.liveSegmentKeys().length, 1);
+  assert.equal(
+    aggregateSegment(
+      reader.node.store.contributionsForSegment(reader.node.store.liveSegmentKeys()[0]),
+      { nowMillis: clock() }
+    ),
+    null,
+    "single bonded peer cannot form quorum on remote reader"
+  );
   let aggregated = null;
-  for (const segKey of reader.node.store.liveSegmentKeys()) {
-    const aggregate = aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
+  for (const segKey of ingestSession.node.store.liveSegmentKeys()) {
+    const aggregate = aggregateSegment(ingestSession.node.store.contributionsForSegment(segKey), { nowMillis: clock() });
     if (aggregate) aggregated = aggregate;
   }
-  assert.ok(aggregated, "the reader aggregates the counted observation");
+  assert.ok(aggregated, "the local unattributed copies aggregate the counted observation");
   assert.ok(
     Math.abs(aggregated.speedKmh - expectedKmh) <= 2.5 + 1e-9,
     `aggregate ${aggregated.speedKmh} km/h ≈ Greenshields ${expectedKmh.toFixed(1)} of free-flow ${edge.freeflowKmh.toFixed(1)}`
@@ -452,7 +490,7 @@ test("each carriageway is counted and priced separately", async t => {
   assert.ok(route);
   await reader.followRoute(route);
 
-  const edge = (await usableEdges(engine, ingestSession, route, 16)).find(candidate => candidate.twoWay);
+  const edge = (await usableEdges(engine, ingestSession, route, route.edges.length)).find(candidate => candidate.twoWay);
   assert.ok(edge, "the route has a road carrying traffic both ways");
 
   // One camera looking at both directions of the road: the near half of
@@ -505,8 +543,15 @@ test("each carriageway is counted and priced separately", async t => {
   // is not necessarily the slower one — which is exactly why the count
   // must not be shared between them.
   const speedOf = segKey => aggregateSegment(
-    reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() }
+    ingestSession.node.store.contributionsForSegment(segKey), { nowMillis: clock() }
   )?.speedKmh;
+  for (const segKey of published) {
+    assert.equal(
+      aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() }),
+      null,
+      `${segKey} blocks single-peer Sybil quorum on remote reader`
+    );
+  }
   const priced = (count, segKey) =>
     Math.max(0, 1 - (count / (2 * 0.2)) / 140) * ingestSession.freeflowKmhOf(segKey);
 
@@ -557,7 +602,7 @@ test("a count on a shared roadway is split between directions, not doubled", asy
   assert.ok(route);
   await reader.followRoute(route);
 
-  const edge = (await usableEdges(engine, ingestSession, route, 16)).find(candidate => candidate.twoWay);
+  const edge = (await usableEdges(engine, ingestSession, route, route.edges.length)).find(candidate => candidate.twoWay);
   assert.ok(edge, "the route has an undivided road");
 
   const TOTAL = 24;
@@ -584,8 +629,13 @@ test("a count on a shared roadway is split between directions, not doubled", asy
   const halfDensity = (TOTAL / 2) / (LANES * (VISIBLE_METERS / 1000));
   const wholeDensity = TOTAL / (LANES * (VISIBLE_METERS / 1000));
   for (const segKey of published) {
+    assert.equal(
+      aggregateSegment(reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() }),
+      null,
+      `${segKey} blocks single-peer Sybil quorum on remote reader`
+    );
     const aggregate = aggregateSegment(
-      reader.node.store.contributionsForSegment(segKey), { nowMillis: clock() }
+      ingestSession.node.store.contributionsForSegment(segKey), { nowMillis: clock() }
     );
     const freeflowKmh = ingestSession.freeflowKmhOf(segKey);
     const expectedKmh = Math.max(0, 1 - halfDensity / 140) * freeflowKmh;

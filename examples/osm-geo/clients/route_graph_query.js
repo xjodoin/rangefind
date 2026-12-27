@@ -19,7 +19,8 @@ import {
   decodeRouteOverlay,
   decodeRouteRoot,
   decodeRouteTopSlice,
-  edgePolyline
+  edgePolyline,
+  edgePolylineView
 } from "./route_graph.js";
 // Shared with the re-pricing decision, which has to cost the path already
 // being driven the same way the router costs the alternatives to it.
@@ -112,9 +113,38 @@ async function defaultInflate(bytes) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+
 async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  let out = "";
+  for (let i = 0; i < digest.length; i++) out += HEX_TABLE[digest[i]];
+  return out;
+}
+
+function parseLocalDate(raw) {
+  if (raw instanceof Date) return raw;
+  if (typeof raw === "string") {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
+    if (match) return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  }
+  return new Date(raw);
+}
+
+class EdgePairSet {
+  constructor(factor = 1) {
+    this.byFrom = new Map();
+    this.factor = factor;
+  }
+  add(from, to) {
+    let set = this.byFrom.get(from);
+    if (!set) { set = new Set(); this.byFrom.set(from, set); }
+    set.add(to);
+  }
+  has(from, to) {
+    const set = this.byFrom.get(from);
+    return set ? set.has(to) : false;
+  }
 }
 
 function metersPerLatE7() {
@@ -222,12 +252,12 @@ export function createRouteGraphHttpIo(baseUrl, options = {}) {
     async readRange(path, offset, length) {
       counters.requests++;
       counters.files.add(path);
-      counters.bytes += length;
       const response = await fetchImpl(`${base}${path}`, {
         headers: { Range: `bytes=${offset}-${offset + length - 1}` }
       });
       if (response.status === 206) {
         const bytes = new Uint8Array(await response.arrayBuffer());
+        counters.bytes += bytes.length;
         if (bytes.length !== length) {
           throw routeError("RANGEFIND_ROUTE_FETCH", `Range read from ${path} returned ${bytes.length} of ${length} bytes.`);
         }
@@ -235,6 +265,7 @@ export function createRouteGraphHttpIo(baseUrl, options = {}) {
       }
       if (response.status === 200) {
         const body = new Uint8Array(await response.arrayBuffer());
+        counters.bytes += body.length;
         return body.subarray(offset, offset + length);
       }
       throw routeError("RANGEFIND_ROUTE_FETCH", `Range GET ${path} failed with ${response.status}.`);
@@ -393,11 +424,65 @@ export async function openRouteGraph(options) {
     }
   }
 
+  // Unified byte-budgeted LRU across all route-graph caches.
+  const maxCacheBytes = Math.max(1024 * 1024, Number(options.maxCacheBytes ?? 64 * 1024 * 1024));
+  const lruEntries = new Map(); // lruKey -> { map, key, bytes, onEvict }
+  let totalCacheBytes = 0;
+
+  function lruEvict() {
+    while (totalCacheBytes > maxCacheBytes && lruEntries.size > 0) {
+      const oldestKey = lruEntries.keys().next().value;
+      const entry = lruEntries.get(oldestKey);
+      lruEntries.delete(oldestKey);
+      totalCacheBytes -= entry.bytes;
+      entry.map.delete(entry.key);
+      entry.onEvict?.();
+    }
+  }
+  function lruTouch(lruKey) {
+    const entry = lruEntries.get(lruKey);
+    if (!entry) return;
+    lruEntries.delete(lruKey);
+    lruEntries.set(lruKey, entry);
+  }
+  function lruSet(lruKey, map, key, bytes, onEvict = null) {
+    const prev = lruEntries.get(lruKey);
+    if (prev) {
+      totalCacheBytes -= prev.bytes;
+      lruEntries.delete(lruKey);
+    }
+    const size = Math.max(64, bytes | 0);
+    lruEntries.set(lruKey, { map, key, bytes: size, onEvict });
+    totalCacheBytes += size;
+    lruEvict();
+  }
+  function lruDelete(lruKey) {
+    const prev = lruEntries.get(lruKey);
+    if (!prev) return;
+    totalCacheBytes -= prev.bytes;
+    lruEntries.delete(lruKey);
+  }
+
+  function estimateCellBytes(cell) {
+    return (cell.nodeCount * 16) + (cell.rowStart[cell.nodeCount] * 48) + 256;
+  }
+  function estimateGeometryBytes(geometry) {
+    let bytes = 64;
+    for (let i = 0; i < geometry.polylines.length; i++) bytes += geometry.polylines[i].byteLength + 16;
+    return bytes;
+  }
+  function estimateOverlayBytes(overlay) {
+    const edges = overlay.rowStart[overlay.nodes.length];
+    return overlay.nodes.byteLength + overlay.rowStart.byteLength + (edges * 12) + 256;
+  }
+
   const objectCache = new Map();
   async function fetchObject(shardIndex, pointer, kind) {
     const key = `${shardIndex}:${pointer.packIndex}:${pointer.offset}`;
+    const lruKey = `obj:${key}`;
     let promise = objectCache.get(key);
     if (!promise) {
+      const est = Math.max(pointer.logicalLength || 0, pointer.length || 0, 256);
       promise = (async () => {
         const shard = root.shards[shardIndex];
         const path = `${shard.dir}/${shard.packs[pointer.packIndex]}`;
@@ -411,11 +496,17 @@ export async function openRouteGraph(options) {
             throw new Error(`Route graph object checksum mismatch in ${path} @${pointer.offset}.`);
           }
         }
-        return inflate(compressed);
+        const inflated = await inflate(compressed);
+        if (objectCache.get(key) === promise) lruSet(lruKey, objectCache, key, inflated.byteLength);
+        return inflated;
       })();
       objectCache.set(key, promise);
-      promise.catch(() => objectCache.delete(key));
+      lruSet(lruKey, objectCache, key, est);
+      promise.catch(() => {
+        if (objectCache.get(key) === promise) { objectCache.delete(key); lruDelete(lruKey); }
+      });
     } else {
+      lruTouch(lruKey);
       kind = null;
     }
     if (kind === "cell") stats.cellFetches++;
@@ -426,35 +517,55 @@ export async function openRouteGraph(options) {
 
   const cellCache = new Map();
   function loadCell(leaf, kind = "cell") {
+    const lruKey = `cell:${leaf}`;
     let promise = cellCache.get(leaf);
     if (!promise) {
       const entry = root.leaves[leaf];
+      const est = Math.max(entry.pointer.logicalLength || 0, entry.pointer.length * 3, 256);
       promise = fetchObject(entry.shardIndex, entry.pointer, kind).then(bytes => {
         const cell = decodeRouteCell(bytes);
         cell.reverse = null;
+        if (cellCache.get(leaf) === promise) lruSet(lruKey, cellCache, leaf, estimateCellBytes(cell));
         return cell;
       });
       cellCache.set(leaf, promise);
-      promise.catch(() => cellCache.delete(leaf));
+      lruSet(lruKey, cellCache, leaf, est);
+      promise.catch(() => {
+        if (cellCache.get(leaf) === promise) { cellCache.delete(leaf); lruDelete(lruKey); }
+      });
+    } else {
+      lruTouch(lruKey);
     }
     return promise;
   }
 
   const geometryCache = new Map();
   function loadCellGeometry(leaf) {
+    const lruKey = `geom:${leaf}`;
     let promise = geometryCache.get(leaf);
     if (!promise) {
       const entry = root.leaves[leaf];
+      const est = Math.max(entry.geometryPointer.logicalLength || 0, entry.geometryPointer.length * 2, 256);
       if (entry.pointer.checksum.value === entry.geometryPointer.checksum.value) {
         promise = loadCell(leaf, "unpack").then(cell => {
           if (!cell.geometry) throw new Error("Missing embedded geometry");
+          if (geometryCache.get(leaf) === promise) lruSet(lruKey, geometryCache, leaf, estimateGeometryBytes(cell.geometry));
           return cell.geometry;
         });
       } else {
-        promise = fetchObject(entry.shardIndex, entry.geometryPointer, "unpack").then(bytes => decodeRouteGeometry(bytes, root.profile));
+        promise = fetchObject(entry.shardIndex, entry.geometryPointer, "unpack").then(bytes => {
+          const geometry = decodeRouteGeometry(bytes, root.profile);
+          if (geometryCache.get(leaf) === promise) lruSet(lruKey, geometryCache, leaf, estimateGeometryBytes(geometry));
+          return geometry;
+        });
       }
       geometryCache.set(leaf, promise);
-      promise.catch(() => geometryCache.delete(leaf));
+      lruSet(lruKey, geometryCache, leaf, est);
+      promise.catch(() => {
+        if (geometryCache.get(leaf) === promise) { geometryCache.delete(leaf); lruDelete(lruKey); }
+      });
+    } else {
+      lruTouch(lruKey);
     }
     return promise;
   }
@@ -462,38 +573,70 @@ export async function openRouteGraph(options) {
   const overlayCache = new Map();
   function loadOverlay(bucket, level, cellId) {
     const key = `${bucket}:${level}:${cellId}`;
+    const lruKey = `ovl:${key}`;
     let promise = overlayCache.get(key);
     if (!promise) {
       const entry = level > levelCount
         ? { shardIndex: root.topOverlay.shardIndex, pointer: root.topOverlay.pointers[bucket] }
         : { shardIndex: root.levels[level - 1][cellId].shardIndex, pointer: root.levels[level - 1][cellId].pointers[bucket] };
+      const est = Math.max(entry.pointer.logicalLength || 0, entry.pointer.length * 3, 256);
       promise = fetchObject(entry.shardIndex, entry.pointer, "overlay").then(bytes => {
         const overlay = decodeRouteOverlay(bytes);
         overlay.index = new Map();
         for (let i = 0; i < overlay.nodes.length; i++) overlay.index.set(overlay.nodes[i], i);
         overlay.reverse = null;
+        if (overlayCache.get(key) === promise) lruSet(lruKey, overlayCache, key, estimateOverlayBytes(overlay));
         return overlay;
       });
       overlayCache.set(key, promise);
-      promise.catch(() => overlayCache.delete(key));
+      lruSet(lruKey, overlayCache, key, est);
+      promise.catch(() => {
+        if (overlayCache.get(key) === promise) { overlayCache.delete(key); lruDelete(lruKey); }
+      });
+    } else {
+      lruTouch(lruKey);
     }
     return promise;
   }
 
   const topSliceCache = new Map();
+  const topSliceResolved = new Map();
+  function getTopSliceSync(bucket, cellId) {
+    const key = `${bucket}:${cellId}`;
+    const resolved = topSliceResolved.get(key);
+    if (resolved) lruTouch(`top:${key}`);
+    return resolved;
+  }
   function loadTopSlice(bucket, cellId) {
     const key = `${bucket}:${cellId}`;
+    const lruKey = `top:${key}`;
     let promise = topSliceCache.get(key);
     if (!promise) {
       const cell = root.topOverlay.cells[cellId];
-      promise = fetchObject(root.topOverlay.shardIndex, cell.pointers[bucket], "overlay").then(bytes => {
+      const pointer = cell.pointers[bucket];
+      const est = Math.max(pointer.logicalLength || 0, pointer.length * 3, 256);
+      const onEvict = () => topSliceResolved.delete(key);
+      promise = fetchObject(root.topOverlay.shardIndex, pointer, "overlay").then(bytes => {
         const slice = decodeRouteTopSlice(bytes);
         slice.index = new Map();
         for (let i = 0; i < slice.nodes.length; i++) slice.index.set(slice.nodes[i], i);
+        if (topSliceCache.get(key) === promise) {
+          topSliceResolved.set(key, slice);
+          lruSet(lruKey, topSliceCache, key, estimateOverlayBytes(slice), onEvict);
+        }
         return slice;
       });
       topSliceCache.set(key, promise);
-      promise.catch(() => topSliceCache.delete(key));
+      lruSet(lruKey, topSliceCache, key, est, onEvict);
+      promise.catch(() => {
+        if (topSliceCache.get(key) === promise) {
+          topSliceCache.delete(key);
+          topSliceResolved.delete(key);
+          lruDelete(lruKey);
+        }
+      });
+    } else {
+      lruTouch(lruKey);
     }
     return promise;
   }
@@ -509,7 +652,7 @@ export async function openRouteGraph(options) {
       return index;
     }
     if (params?.departureTime != null) {
-      const date = new Date(params.departureTime);
+      const date = parseLocalDate(params.departureTime);
       if (Number.isNaN(date.getTime())) {
         throw routeError("RANGEFIND_ROUTE_BAD_POINT", `Invalid departureTime ${JSON.stringify(params.departureTime)}.`);
       }
@@ -575,7 +718,8 @@ export async function openRouteGraph(options) {
       byCell: new Map(),
       bySegment: new Map(),
       referencedLeaves: new Set(),
-      dirtyKeys: new Set(),
+      dirtyByLevel: Array.from({ length: levelCount + 1 }, () => new Set()),
+      dirtyCount: 0,
       applied: 0,
       states: 0,
       error: null
@@ -632,8 +776,9 @@ export async function openRouteGraph(options) {
       if (factorsArr) {
         live.byCell.set(cell, { factors: factorsArr, penalties });
         for (let level = 0; level <= levelCount; level++) {
-          live.dirtyKeys.add(`${level}:${cellAtLevel(cell.cellId, level)}`);
+          live.dirtyByLevel[level].add(cellAtLevel(cell.cellId, level));
         }
+        live.dirtyCount++;
       }
     }
   }
@@ -676,16 +821,21 @@ export async function openRouteGraph(options) {
 
   // --- Snapping ---------------------------------------------------------
 
-  function projectToEdge(latE7, lonE7, points, cosLat) {
+  function projectToEdgeView(latE7, lonE7, view, cosLat) {
     // Equirectangular local projection; exact enough for snapping.
     const scale = metersPerLatE7();
     let best = { distMeters: Infinity, segment: 0, ratio: 0, latE7: 0, lonE7: 0, alongMeters: 0 };
     let alongBase = 0;
-    for (let i = 0; i + 3 < points.length; i += 2) {
-      const ax = (points[i + 1] - lonE7) * cosLat * scale;
-      const ay = (points[i] - latE7) * scale;
-      const bx = (points[i + 3] - lonE7) * cosLat * scale;
-      const by = (points[i + 2] - latE7) * scale;
+    const pointCount = view.pointCount;
+    for (let seg = 0; seg + 1 < pointCount; seg++) {
+      const aLat = view.latAt(seg);
+      const aLon = view.lonAt(seg);
+      const bLat = view.latAt(seg + 1);
+      const bLon = view.lonAt(seg + 1);
+      const ax = (aLon - lonE7) * cosLat * scale;
+      const ay = (aLat - latE7) * scale;
+      const bx = (bLon - lonE7) * cosLat * scale;
+      const by = (bLat - latE7) * scale;
       const dx = bx - ax;
       const dy = by - ay;
       const lengthSq = dx * dx + dy * dy;
@@ -697,10 +847,10 @@ export async function openRouteGraph(options) {
       if (dist < best.distMeters) {
         best = {
           distMeters: dist,
-          segment: i / 2,
+          segment: seg,
           ratio: t,
-          latE7: Math.round(points[i] + t * (points[i + 2] - points[i])),
-          lonE7: Math.round(points[i + 1] + t * (points[i + 3] - points[i + 1])),
+          latE7: Math.round(aLat + t * (bLat - aLat)),
+          lonE7: Math.round(aLon + t * (bLon - aLon)),
           alongMeters: alongBase + t * segMeters
         };
       }
@@ -710,16 +860,10 @@ export async function openRouteGraph(options) {
     return best;
   }
 
-  // Bearing of the polyline segment a point projected onto, in degrees
-  // clockwise from north. Edge geometry is stored oriented along the edge's
-  // travel direction, so this is the direction a vehicle on that edge is
-  // actually moving — which is what tells the two directions of one road
-  // apart when they snap to the same spot.
-  function segmentBearing(points, segment, cosLat) {
-    const i = segment * 2;
-    if (i + 3 >= points.length) return null;
-    const dLat = points[i + 2] - points[i];
-    const dLon = (points[i + 3] - points[i + 1]) * cosLat;
+  function segmentBearingView(view, segment, cosLat) {
+    if (segment < 0 || segment + 1 >= view.pointCount) return null;
+    const dLat = view.latAt(segment + 1) - view.latAt(segment);
+    const dLon = (view.lonAt(segment + 1) - view.lonAt(segment)) * cosLat;
     if (dLat === 0 && dLon === 0) return null;
     return (Math.atan2(dLon, dLat) * 180 / Math.PI + 360) % 360;
   }
@@ -859,11 +1003,8 @@ export async function openRouteGraph(options) {
     }
     let promise = factsCache.get(leaf);
     if (!promise) {
+      const lruKey = `facts:${leaf}`;
       promise = Promise.all([loadCell(leaf), loadCellGeometry(leaf)]).then(([cell, geometry]) => {
-        // One row per geomRef, not per edge: both directions of a physical
-        // polyline are separate geomRefs and may differ in class or length
-        // (a one-way pair is two edges), so keying by geomRef is what the
-        // wire record actually names.
         const meters = new Map();
         const classes = new Map();
         const freeflow = new Map();
@@ -872,13 +1013,10 @@ export async function openRouteGraph(options) {
           const edgeMeters = cell.distsDm[edge] / 10;
           meters.set(ref, edgeMeters);
           classes.set(ref, root.classes?.[cell.classes[edge]] || "");
-          // The static weight is deciseconds over this edge, so it already
-          // carries the profile's free-flow speed for this class and its
-          // posted limit — the exact baseline a congestion ratio compares
-          // an observation against.
           const seconds = cell.weights[edge] / 10;
           if (seconds > 0 && edgeMeters > 0) freeflow.set(ref, edgeMeters / seconds * 3.6);
         }
+        if (factsCache.get(leaf) === promise) lruSet(lruKey, factsCache, leaf, Math.max(256, meters.size * 64));
         return {
           leaf,
           polylineCount: geometry.polylines.length,
@@ -888,7 +1026,12 @@ export async function openRouteGraph(options) {
         };
       });
       factsCache.set(leaf, promise);
-      promise.catch(() => factsCache.delete(leaf));
+      lruSet(lruKey, factsCache, leaf, 1024);
+      promise.catch(() => {
+        if (factsCache.get(leaf) === promise) { factsCache.delete(leaf); lruDelete(lruKey); }
+      });
+    } else {
+      lruTouch(`facts:${leaf}`);
     }
     return promise;
   }
@@ -946,12 +1089,17 @@ export async function openRouteGraph(options) {
     const cacheKey = `${Math.round(lat * 1e7)}:${Math.round(lon * 1e7)}:${maxCandidates}:${extraMeters}`;
     const cached = snapCache.get(cacheKey);
     if (cached) {
+      snapCache.delete(cacheKey);
+      snapCache.set(cacheKey, cached);
       const result = await cached;
       enforceSnapDistance(result, maxSnapMeters, point);
       return result;
     }
     const promise = snapUncached({ lat, lon }, maxCandidates, extraMeters);
-    if (snapCache.size >= 512) snapCache.clear();
+    if (snapCache.size >= 512) {
+      const oldest = snapCache.keys().next().value;
+      if (oldest !== undefined) snapCache.delete(oldest);
+    }
     snapCache.set(cacheKey, promise);
     promise.catch(() => snapCache.delete(cacheKey));
     const result = await promise;
@@ -1007,8 +1155,8 @@ export async function openRouteGraph(options) {
       for (let node = 0; node < cell.nodeCount; node++) {
         for (let e = cell.rowStart[node]; e < cell.rowStart[node + 1]; e++) {
           const target = cell.targets[e];
-          const points = edgePolyline(cell.geomRefs[e], geometryBlock);
-          const projected = projectToEdge(latE7, lonE7, points, cosLat);
+          const view = edgePolylineView(cell.geomRefs[e], geometryBlock);
+          const projected = projectToEdgeView(latE7, lonE7, view, cosLat);
           if (projected.distMeters === Infinity) continue;
           matches.push({
             leaf: cell.cellId,
@@ -1027,7 +1175,7 @@ export async function openRouteGraph(options) {
             snappedLatE7: projected.latE7,
             snappedLonE7: projected.lonE7,
             shapeSegment: projected.segment,
-            bearingDeg: segmentBearing(points, projected.segment, cosLat)
+            bearingDeg: segmentBearingView(view, projected.segment, cosLat)
           });
         }
       }
@@ -1192,11 +1340,7 @@ export async function openRouteGraph(options) {
       (vehicle?.hov3 ? 0 : EDGE_FLAG_HOV3_ONLY);
   }
 
-  async function searchLazyTopGraph(bucket, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, vehicle, avoid) {
-    const INF = Infinity;
-    const penaltyFor = penalized
-      ? (from, to, weight) => (penalized.has(`${from}:${to}`) ? Math.round(weight * penalized.factor) : weight)
-      : (from, to, weight) => weight;
+  function buildRestrictions(bucketIndex, vehicle, avoid) {
     const limitTable = root.limits || [];
     const admits = vehicle
       ? (object, edge) => {
@@ -1211,11 +1355,10 @@ export async function openRouteGraph(options) {
         return true;
       }
       : () => true;
-    const shutNow = (() => {
-      const rules = root.banRules || [];
-      const window = root.buckets[bucket]?.rules || [];
-      const shut = new Set();
-      if (!rules.length || !window.length) return shut;
+    const shutNow = new Set();
+    const rules = root.banRules || [];
+    const window = root.buckets[bucketIndex]?.rules || [];
+    if (rules.length && window.length) {
       for (let id = 1; id <= rules.length; id++) {
         const ban = rules[id - 1];
         const covered = window.every(rule =>
@@ -1223,10 +1366,9 @@ export async function openRouteGraph(options) {
           && rule.startHour * 60 >= ban.startMinute
           && rule.endHour * 60 <= ban.endMinute
         );
-        if (covered) shut.add(id);
+        if (covered) shutNow.add(id);
       }
-      return shut;
-    })();
+    }
     const openNow = shutNow.size
       ? (cell, edge) => !(cell.bans && shutNow.has(cell.bans[edge]))
       : () => true;
@@ -1237,6 +1379,43 @@ export async function openRouteGraph(options) {
     const wantedArc = avoidMask
       ? (overlay, edge) => ((overlay.pathFlags ? overlay.pathFlags[edge] : 0) & avoidMask) === 0
       : () => true;
+    const vehicleKey = vehicle
+      ? `${vehicle.heightCm}:${vehicle.widthCm}:${vehicle.lengthCm}:${vehicle.weightKg}`
+      : "";
+    const keySuffix = `${avoidMask}|${vehicleKey}|${shutNow.size ? [...shutNow].sort((a, b) => a - b).join(",") : ""}`;
+    const unrestricted = !vehicle && !avoidMask && shutNow.size === 0;
+    return { admits, admitsArc: admits, openNow, wantedEdge, wantedArc, keySuffix, unrestricted };
+  }
+
+  function restrictSnap(raw, vehicle, avoid) {
+    const mask = avoidMaskFor(vehicle, avoid);
+    if (!mask && !vehicle) return raw;
+    const limits = root.limits || [];
+    const fits = (match) => {
+      if (!vehicle || !match.limitId) return true;
+      const limit = limits[match.limitId - 1];
+      if (!limit) return true;
+      if (limit.heightCm && vehicle.heightCm > limit.heightCm) return false;
+      if (limit.widthCm && vehicle.widthCm > limit.widthCm) return false;
+      if (limit.lengthCm && vehicle.lengthCm > limit.lengthCm) return false;
+      if (limit.weightKg && vehicle.weightKg > limit.weightKg) return false;
+      return true;
+    };
+    const allowed = (match) => (((match.flags || 0) & mask) === 0) && fits(match);
+    const usable = raw.matches.filter(allowed);
+    if (usable.length) return { ...raw, matches: usable };
+    const reached = (raw.reach || []).filter(allowed);
+    return reached.length ? { ...raw, matches: reached.slice(0, raw.matches.length || 1) } : raw;
+  }
+
+  async function searchLazyTopGraph(bucket, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, restrict) {
+    const INF = Infinity;
+    const penaltyFor = penalized
+      ? (from, to, weight) => (penalized.has(from, to) ? Math.round(weight * penalized.factor) : weight)
+      : (from, to, weight) => weight;
+    const { admits, openNow, wantedEdge, wantedArc } = restrict;
+    const unrestricted = Boolean(restrict.unrestricted);
+    const hasLive = Boolean(live);
     const cellList = [...fetched.cells.values()];
     const overlayEntries = [...fetched.overlays.entries()].map(([key, overlay]) => {
       const [levelText, cellText] = key.split(":");
@@ -1287,6 +1466,8 @@ export async function openRouteGraph(options) {
       prevF.set(target, { prev: from, ...step });
       heap.push(next, target);
     };
+    const hasLiveDirty = Boolean(live?.dirtyCount);
+    const dirtyByLevel = hasLiveDirty ? live.dirtyByLevel : null;
     while (heap.size) {
       const weight = heap.peekWeight();
       if (weight >= best) break;
@@ -1299,28 +1480,31 @@ export async function openRouteGraph(options) {
         meeting = node;
       }
 
+      const nodeLeaf = leafOfNode(node);
+      const nodeLiveCell = hasLiveDirty ? fetched.cells.get(nodeLeaf) : null;
+      const nodeInLiveCell = nodeLiveCell ? live.byCell.has(nodeLiveCell) : false;
+
       const entry = membershipOf(node);
       for (const cell of entry.cells || []) {
         if (node < cell.firstNode || node >= cell.firstNode + cell.nodeCount) continue;
         const local = node - cell.firstNode;
         for (let edge = cell.rowStart[local]; edge < cell.rowStart[local + 1]; edge++) {
-          if (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge)) continue;
+          if (!unrestricted && (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge))) continue;
           const target = cell.targets[edge];
-          const next = weight + penaltyFor(node, target, liveAdjustedWeight(live, cell, edge, cellEdgeWeight(cell, edge, factors)));
+          const baseW = cellEdgeWeight(cell, edge, factors);
+          const next = weight + penaltyFor(node, target, hasLive ? liveAdjustedWeight(live, cell, edge, baseW) : baseW);
           push(node, target, next, { kind: "raw", leaf: cell.cellId, edge });
         }
       }
       for (const { overlay, level, cell } of entry.overlays || []) {
         const index = overlay.index.get(node);
-        const dirtyChildKey = live?.dirtyKeys.size
-          ? `${level - 1}:${cellAtLevel(leafOfNode(node), level - 1)}`
-          : null;
+        const childDirty = hasLiveDirty && dirtyByLevel[level - 1].has(cellAtLevel(nodeLeaf, level - 1));
         for (let edge = overlay.rowStart[index]; edge < overlay.rowStart[index + 1]; edge++) {
-          if (dirtyChildKey && live.dirtyKeys.has(dirtyChildKey)) {
+          if (childDirty) {
             if (overlay.isClique[edge]) continue;
-            if (live.byCell.has(fetched.cells.get(leafOfNode(node)))) continue;
+            if (nodeInLiveCell) continue;
           }
-          if (!admits(overlay, edge) || !wantedArc(overlay, edge)) continue;
+          if (!unrestricted && (!admits(overlay, edge) || !wantedArc(overlay, edge))) continue;
           const target = overlay.nodes[overlay.targetIndex[edge]];
           push(node, target, weight + penaltyFor(node, target, overlay.weights[edge]), {
             kind: overlay.isClique[edge] ? "clique" : "crossing",
@@ -1331,18 +1515,31 @@ export async function openRouteGraph(options) {
         }
       }
 
-      // This is the only dependent I/O in the country-scale path. Every
-      // source row belongs to one hierarchy cell, and objectCache makes a
-      // cell a one-time range read even across alternatives and unpacking.
-      const topCell = cellAtLevel(leafOfNode(node), levelCount);
-      const slice = await loadTopSlice(bucket, topCell);
+      // Synchronous lookup on resolved slices (zero per-node await stall);
+      // only await + wave-prefetch from the open frontier on cache misses.
+      const topCell = cellAtLevel(nodeLeaf, levelCount);
+      let slice = getTopSliceSync(bucket, topCell);
+      if (!slice) {
+        const pending = [loadTopSlice(bucket, topCell)];
+        const seen = new Set([topCell]);
+        const heapVals = heap.values;
+        const scanLimit = Math.min(heap.size, 64);
+        for (let h = 0; h < scanLimit && pending.length < 8; h++) {
+          const candTop = cellAtLevel(leafOfNode(heapVals[h]), levelCount);
+          if (seen.has(candTop)) continue;
+          seen.add(candTop);
+          if (!getTopSliceSync(bucket, candTop)) pending.push(loadTopSlice(bucket, candTop));
+        }
+        const loaded = await Promise.all(pending);
+        slice = loaded[0];
+      }
       const row = slice.index.get(node);
       if (row != null) {
         const level = levelCount + 1;
-        const dirtyChildKey = live?.dirtyKeys.size ? `${levelCount}:${topCell}` : null;
+        const topDirty = hasLiveDirty && dirtyByLevel[levelCount].has(topCell);
         for (let edge = slice.rowStart[row]; edge < slice.rowStart[row + 1]; edge++) {
-          if (dirtyChildKey && live.dirtyKeys.has(dirtyChildKey) && slice.isClique[edge]) continue;
-          if (!admits(slice, edge) || !wantedArc(slice, edge)) continue;
+          if (topDirty && slice.isClique[edge]) continue;
+          if (!unrestricted && (!admits(slice, edge) || !wantedArc(slice, edge))) continue;
           const target = slice.targets[edge];
           push(node, target, weight + penaltyFor(node, target, slice.weights[edge]), {
             kind: slice.isClique[edge] ? "clique" : "crossing",
@@ -1356,116 +1553,24 @@ export async function openRouteGraph(options) {
     return { best, meeting, distF, distB, prevF, prevB, settled: settled.size };
   }
 
-  function searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, vehicle, bucketIndex, avoid) {
+  function searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, restrict) {
     if (root.topOverlay.cells) {
-      return searchLazyTopGraph(bucketIndex, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, vehicle, avoid);
+      return searchLazyTopGraph(restrict.bucket, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, restrict);
     }
     const INF = Infinity;
-    // Optional query-graph edge penalties (alternative-route computation):
-    // multiplies specific (from, to) transitions without refetching.
     const penaltyFor = penalized
-      ? (from, to, weight) => (penalized.has(`${from}:${to}`) ? Math.round(weight * penalized.factor) : weight)
+      ? (from, to, weight) => (penalized.has(from, to) ? Math.round(weight * penalized.factor) : weight)
       : (from, to, weight) => weight;
     const cellList = [...fetched.cells.values()];
-    const limitTable = root.limits || [];
-    /**
-     * Whether this vehicle physically fits down an edge.
-     *
-     * A limit is not a cost. A van 3.4 m tall does not take a 3.2 m bridge
-     * slowly — it does not take it at all — so this refuses the edge outright
-     * rather than pricing it, which is the difference between a longer route
-     * and a wedged vehicle.
-     *
-     * Equality passes: a sign reading 3.5 admits a vehicle declared 3.5. The
-     * driver's own margin is theirs to add, and inventing one here would
-     * silently refuse roads that are posted to fit.
-     */
-    const admits = vehicle
-      ? (cell, edge) => {
-        const id = cell.limits ? cell.limits[edge] : 0;
-        if (!id) return true;
-        const limit = limitTable[id - 1];
-        if (!limit) return true;
-        if (limit.heightCm && vehicle.heightCm > limit.heightCm) return false;
-        if (limit.widthCm && vehicle.widthCm > limit.widthCm) return false;
-        if (limit.lengthCm && vehicle.lengthCm > limit.lengthCm) return false;
-        if (limit.weightKg && vehicle.weightKg > limit.weightKg) return false;
-        return true;
-      }
-      : () => true;
-    /**
-     * Turns shut at this hour, by ban-rule id.
-     *
-     * Read the same way the builder wrote them: a ban applies to a bucket
-     * only when the bucket's whole window sits inside the ban's, so the two
-     * halves cannot drift apart. The overlays for this bucket were built with
-     * the ban already priced out of the metric; this is the same fact on the
-     * raw roads, so a shortcut and the street it stands for always agree
-     * about whether the turn is there at all.
-     */
-    const shutNow = (() => {
-      const rules = root.banRules || [];
-      const window = root.buckets[bucketIndex]?.rules || [];
-      const shut = new Set();
-      if (!rules.length || !window.length) return shut;
-      for (let id = 1; id <= rules.length; id++) {
-        const ban = rules[id - 1];
-        const covered = window.every(rule =>
-          (rule.dayMask & ban.days) === rule.dayMask &&
-          rule.startHour * 60 >= ban.startMinute &&
-          rule.endHour * 60 <= ban.endMinute
-        );
-        if (covered) shut.add(id);
-      }
-      return shut;
-    })();
-
-    /**
-     * What the driver would rather not use.
-     *
-     * A toll is not slow and a ferry is not slow — both are decisions, and a
-     * router that folds the money and the boat into the time has answered
-     * for the driver. So these are refusals, applied to the roads and to the
-     * shortcuts that stand for them alike: `pathFlags` carries what a
-     * shortcut's interior passes through, or "avoid ferries" would be true of
-     * every street and false of the hierarchy above them.
-     */
-    // Carrying dangerous goods is not a preference — the roads that refuse
-    // them refuse them — so it joins the mask from the vehicle rather than
-    // from what the driver would rather avoid.
-    const avoidMask = avoidMaskFor(vehicle, avoid);
-    const wantedEdge = avoidMask
-      ? (cell, edge) => ((cell.flags ? cell.flags[edge] : 0) & avoidMask) === 0
-      : () => true;
-    const wantedArc = avoidMask
-      ? (overlay, e) => ((overlay.pathFlags ? overlay.pathFlags[e] : 0) & avoidMask) === 0
-      : () => true;
-
-    /** A turn that is shut is not a slow one; it is not there. */
-    const openNow = shutNow.size
-      ? (cell, edge) => !(cell.bans && shutNow.has(cell.bans[edge]))
-      : () => true;
-
-    /** The same question of a shortcut, which stands for a whole path. */
-    const admitsArc = vehicle
-      ? (overlay, e) => {
-        const id = overlay.limits ? overlay.limits[e] : 0;
-        if (!id) return true;
-        const limit = limitTable[id - 1];
-        if (!limit) return true;
-        if (limit.heightCm && vehicle.heightCm > limit.heightCm) return false;
-        if (limit.widthCm && vehicle.widthCm > limit.widthCm) return false;
-        if (limit.lengthCm && vehicle.lengthCm > limit.lengthCm) return false;
-        if (limit.weightKg && vehicle.weightKg > limit.weightKg) return false;
-        return true;
-      }
-      : () => true;
+    const { admits, admitsArc, openNow, wantedEdge, wantedArc } = restrict;
+    const unrestricted = Boolean(restrict.unrestricted);
+    const hasLive = Boolean(live);
+    const hasLiveDirty = Boolean(live?.dirtyCount);
+    const dirtyByLevel = hasLiveDirty ? live.dirtyByLevel : null;
     const overlayEntries = [...fetched.overlays.entries()].map(([key, overlay]) => {
       const [levelText, cellText] = key === "top" ? [levelCount + 1, 0] : key.split(":");
       return { overlay, level: Number(levelText), cell: Number(cellText) };
     });
-    // Per-node membership resolution, computed once per node instead of
-    // scanning every fetched object on every relaxation.
     const membership = new Map();
     const membershipOf = (node) => {
       let entry = membership.get(node);
@@ -1515,13 +1620,16 @@ export async function openRouteGraph(options) {
     };
     const relaxForward = (node, weight) => {
       const entry = membershipOf(node);
+      const nodeLeaf = hasLiveDirty ? leafOfNode(node) : 0;
+      const nodeInLiveCell = hasLiveDirty ? live.byCell.has(fetched.cells.get(nodeLeaf)) : false;
       for (const cell of entry.cells || []) {
         if (node < cell.firstNode || node >= cell.firstNode + cell.nodeCount) continue;
         const local = node - cell.firstNode;
         for (let e = cell.rowStart[local]; e < cell.rowStart[local + 1]; e++) {
-          if (!admits(cell, e) || !openNow(cell, e) || !wantedEdge(cell, e)) continue;
+          if (!unrestricted && (!admits(cell, e) || !openNow(cell, e) || !wantedEdge(cell, e))) continue;
           const target = cell.targets[e];
-          const next = weight + penaltyFor(node, target, liveAdjustedWeight(live, cell, e, cellEdgeWeight(cell, e, factors)));
+          const baseW = cellEdgeWeight(cell, e, factors);
+          const next = weight + penaltyFor(node, target, hasLive ? liveAdjustedWeight(live, cell, e, baseW) : baseW);
           if (next < (distF.get(target) ?? INF)) {
             distF.set(target, next);
             prevF.set(target, { prev: node, kind: "raw", leaf: cell.cellId, edge: e });
@@ -1532,17 +1640,13 @@ export async function openRouteGraph(options) {
       for (const { overlay, level, cell } of entry.overlays || []) {
         const index = overlay.index.get(node);
         if (index == null) continue;
-        const dirtyChildKey = live?.dirtyKeys.size
-          ? `${level - 1}:${cellAtLevel(leafOfNode(node), level - 1)}`
-          : null;
+        const childDirty = hasLiveDirty && dirtyByLevel[level - 1].has(cellAtLevel(nodeLeaf, level - 1));
         for (let e = overlay.rowStart[index]; e < overlay.rowStart[index + 1]; e++) {
-          // Shortcuts through a live-adjusted subtree are stale; skip them
-          // so the search descends to the adjusted raw edges instead.
-          if (dirtyChildKey && live.dirtyKeys.has(dirtyChildKey)) {
+          if (childDirty) {
             if (overlay.isClique[e]) continue;
-            if (live.byCell.has(fetched.cells.get(leafOfNode(node)))) continue;
+            if (nodeInLiveCell) continue;
           }
-          if (!admitsArc(overlay, e) || !wantedArc(overlay, e)) continue;
+          if (!unrestricted && (!admitsArc(overlay, e) || !wantedArc(overlay, e))) continue;
           const target = overlay.nodes[overlay.targetIndex[e]];
           const next = weight + penaltyFor(node, target, overlay.weights[e]);
           if (next < (distF.get(target) ?? INF)) {
@@ -1567,9 +1671,10 @@ export async function openRouteGraph(options) {
           const local = node - cell.firstNode;
           for (let e = reverse.rowStart[local]; e < reverse.rowStart[local + 1]; e++) {
             const edge = reverse.edgeIds[e];
-            if (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge)) continue;
+            if (!unrestricted && (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge))) continue;
             const source = reverse.sources[e];
-            const next = weight + penaltyFor(source, node, liveAdjustedWeight(live, cell, edge, cellEdgeWeight(cell, edge, factors)));
+            const baseW = cellEdgeWeight(cell, edge, factors);
+            const next = weight + penaltyFor(source, node, hasLive ? liveAdjustedWeight(live, cell, edge, baseW) : baseW);
             if (next < (distB.get(source) ?? INF)) {
               distB.set(source, next);
               prevB.set(source, { prev: node, kind: "raw", leaf: cell.cellId, edge });
@@ -1582,8 +1687,9 @@ export async function openRouteGraph(options) {
           for (let i = 0; i < external.length; i += 2) {
             const source = external[i];
             const edge = external[i + 1];
-            if (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge)) continue;
-            const next = weight + penaltyFor(source, node, liveAdjustedWeight(live, cell, edge, cellEdgeWeight(cell, edge, factors)));
+            if (!unrestricted && (!admits(cell, edge) || !openNow(cell, edge) || !wantedEdge(cell, edge))) continue;
+            const baseW = cellEdgeWeight(cell, edge, factors);
+            const next = weight + penaltyFor(source, node, hasLive ? liveAdjustedWeight(live, cell, edge, baseW) : baseW);
             if (next < (distB.get(source) ?? INF)) {
               distB.set(source, next);
               prevB.set(source, { prev: node, kind: "raw", leaf: cell.cellId, edge });
@@ -1598,13 +1704,13 @@ export async function openRouteGraph(options) {
         const reverse = reverseOverlay(overlay);
         for (let e = reverse.rowStart[index]; e < reverse.rowStart[index + 1]; e++) {
           const edge = reverse.edgeIds[e];
-          if (!admitsArc(overlay, edge) || !wantedArc(overlay, edge)) continue;
+          if (!unrestricted && (!admitsArc(overlay, edge) || !wantedArc(overlay, edge))) continue;
           const source = overlay.nodes[reverse.sources[e]];
-          if (live?.dirtyKeys.size) {
-            const key = `${level - 1}:${cellAtLevel(leafOfNode(source), level - 1)}`;
-            if (live.dirtyKeys.has(key)) {
+          if (hasLiveDirty) {
+            const sourceLeaf = leafOfNode(source);
+            if (dirtyByLevel[level - 1].has(cellAtLevel(sourceLeaf, level - 1))) {
               if (overlay.isClique[edge]) continue;
-              if (live.byCell.has(fetched.cells.get(leafOfNode(source)))) continue;
+              if (live.byCell.has(fetched.cells.get(sourceLeaf))) continue;
             }
           }
           const next = weight + penaltyFor(source, node, overlay.weights[edge]);
@@ -1677,11 +1783,15 @@ export async function openRouteGraph(options) {
   // Keep the cache local to this graph and bound both keys and path length.
   const expansions = new Map();
   let expansionSize = 0;
-  function expandShortcut(bucket, item, compute) {
+  function expandShortcut(bucket, item, restrict, compute) {
     const { step, fromNode, toNode } = item;
-    const key = [bucket, step.level, fromNode, toNode, step.weight].join("/");
+    const key = `${bucket}/${step.level}/${fromNode}/${toNode}/${step.weight}/${restrict.keySuffix}`;
     const cached = expansions.get(key);
-    if (cached) return cached;
+    if (cached) {
+      expansions.delete(key);
+      expansions.set(key, cached);
+      return cached;
+    }
     const path = compute();
     if (path.length && path.length <= 4096) {
       while (expansions.size >= 1024 || expansionSize + path.length > 16384) {
@@ -1695,7 +1805,8 @@ export async function openRouteGraph(options) {
     return path;
   }
 
-  async function unpackChain(items, bucket, factors) {
+  async function unpackChain(items, bucket, factors, restrict) {
+    const { admits, openNow, wantedEdge } = restrict;
     const root = { children: items.map(item => ({ ...item, resolved: null, children: null })) };
     let frontier = root.children;
     while (frontier.length) {
@@ -1706,9 +1817,6 @@ export async function openRouteGraph(options) {
         if (!loads.has(key)) {
           loads.set(key, need.kind === "cell" ? loadCell(need.leaf, "unpack") : loadOverlay(bucket, need.level, need.cell));
         }
-        // A resolved cell is going to supply the shape of this leg. Put
-        // that range in the same fetch wave as its topology, allowing both
-        // reads to proceed while other shortcuts are still being expanded.
         if (need.kind === "cell" && !geometryCache.has(need.leaf)) {
           loadCellGeometry(need.leaf).catch(() => {});
         }
@@ -1729,14 +1837,17 @@ export async function openRouteGraph(options) {
           const local = fromNode - cell.firstNode;
           let found = -1;
           for (let e = cell.rowStart[local]; e < cell.rowStart[local + 1]; e++) {
-            if (cell.targets[e] === toNode && cellEdgeWeight(cell, e, factors) === step.weight) {
+            if (cell.targets[e] === toNode
+                && cellEdgeWeight(cell, e, factors) === step.weight
+                && admits(cell, e) && openNow(cell, e) && wantedEdge(cell, e)) {
               found = e;
               break;
             }
           }
           if (found < 0) {
             for (let e = cell.rowStart[local]; e < cell.rowStart[local + 1]; e++) {
-              if (cell.targets[e] === toNode) {
+              if (cell.targets[e] === toNode
+                  && admits(cell, e) && openNow(cell, e) && wantedEdge(cell, e)) {
                 found = e;
                 break;
               }
@@ -1746,12 +1857,12 @@ export async function openRouteGraph(options) {
           item.resolved = [{ leaf: cell.cellId, edge: found, cell }];
         } else if (step.level - 1 === 0) {
           const cell = object;
-          const path = expandShortcut(bucket, item, () => dijkstraWithinCell(cell, fromNode, toNode, step.weight, factors));
+          const path = expandShortcut(bucket, item, restrict, () => dijkstraWithinCell(cell, fromNode, toNode, step.weight, factors, restrict));
           item.resolved = path.map(edge => ({ leaf: cell.cellId, edge, cell }));
         } else {
           const childLevel = step.level - 1;
           const childCell = cellAtLevel(leafOfNode(fromNode), childLevel);
-          const steps = expandShortcut(bucket, item, () => dijkstraWithinOverlay(object, fromNode, toNode, step.weight, childLevel, childCell));
+          const steps = expandShortcut(bucket, item, restrict, () => dijkstraWithinOverlay(object, fromNode, toNode, step.weight, childLevel, childCell, restrict));
           item.children = steps.map(sub => ({ ...sub, resolved: null, children: null }));
           next.push(...item.children);
         }
@@ -1769,7 +1880,8 @@ export async function openRouteGraph(options) {
     return output;
   }
 
-  function dijkstraWithinCell(cell, fromNode, toNode, expectedWeight, factors) {
+  function dijkstraWithinCell(cell, fromNode, toNode, expectedWeight, factors, restrict) {
+    const { admits, openNow, wantedEdge } = restrict;
     const size = cell.nodeCount;
     const dist = new Float64Array(size).fill(Infinity);
     const prevEdge = new Int32Array(size).fill(-1);
@@ -1785,6 +1897,7 @@ export async function openRouteGraph(options) {
       if (weight !== dist[node]) continue;
       if (node === targetLocal) break;
       for (let e = cell.rowStart[node]; e < cell.rowStart[node + 1]; e++) {
+        if (!admits(cell, e) || !openNow(cell, e) || !wantedEdge(cell, e)) continue;
         const target = cell.targets[e];
         if (target < cell.firstNode || target >= cell.firstNode + size) continue;
         const local = target - cell.firstNode;
@@ -1808,7 +1921,8 @@ export async function openRouteGraph(options) {
     return edges;
   }
 
-  function dijkstraWithinOverlay(overlay, fromNode, toNode, expectedWeight, level, cell) {
+  function dijkstraWithinOverlay(overlay, fromNode, toNode, expectedWeight, level, cell, restrict) {
+    const { admitsArc, wantedArc } = restrict;
     const size = overlay.nodes.length;
     const dist = new Float64Array(size).fill(Infinity);
     const prevIdx = new Int32Array(size).fill(-1);
@@ -1825,6 +1939,7 @@ export async function openRouteGraph(options) {
       if (weight !== dist[node]) continue;
       if (node === target) break;
       for (let e = overlay.rowStart[node]; e < overlay.rowStart[node + 1]; e++) {
+        if (!admitsArc(overlay, e) || !wantedArc(overlay, e)) continue;
         const next = weight + overlay.weights[e];
         const to = overlay.targetIndex[e];
         if (next < dist[to]) {
@@ -1909,7 +2024,7 @@ export async function openRouteGraph(options) {
   function departureMoment(params) {
     const raw = params?.departAt;
     if (!raw) return null;
-    const when = raw instanceof Date ? raw : new Date(raw);
+    const when = parseLocalDate(raw);
     if (Number.isNaN(when.getTime())) return null;
     return {
       month: when.getMonth() + 1,
@@ -1928,8 +2043,8 @@ export async function openRouteGraph(options) {
     return at.minute >= rule.startMinute && at.minute < rule.endMinute;
   }
 
-  async function finishRoute(response, chain, sameEdgeUsed, bucket, factors, wantNames, departure = null) {
-    const interior = sameEdgeUsed ? [] : await unpackChain(chain.items, bucket, factors);
+  async function finishRoute(response, chain, sameEdgeUsed, bucket, factors, wantNames, departure = null, restrict = null) {
+    const interior = sameEdgeUsed ? [] : await unpackChain(chain.items, bucket, factors, restrict);
     // The solver may choose either side of an exact intersection as its
     // seed. Include the travelled part once, whichever seed won the tie.
     // Snap already fetched the cells and geometry for these endpoints.
@@ -1970,10 +2085,8 @@ export async function openRouteGraph(options) {
     // straddles a leaf boundary simply goes uncounted, and the instruction
     // falls back to "at the roundabout, take the exit onto X" — which is
     // still the maneuver, just without the number.
-    const cellsInPlay = [...new Map(rawEdges.map(raw => [raw.leaf, raw.cell])).values()];
-    const cellForNode = (node) => cellsInPlay.find(
-      cell => node >= cell.firstNode && node < cell.firstNode + cell.nodeCount
-    );
+    const cellByLeaf = new Map(rawEdges.map(raw => [raw.leaf, raw.cell]));
+    const cellForNode = (node) => cellByLeaf.get(leafOfNode(node));
     /** How many arms lead *out* of the circle at this node: 0 or 1. */
     const exitsAtNode = (node) => {
       const cell = cellForNode(node);
@@ -2034,7 +2147,7 @@ export async function openRouteGraph(options) {
       if (local < 0 || local + 1 >= cell.rowStart.length) return true;
       for (let e = cell.rowStart[local]; e < cell.rowStart[local + 1]; e++) {
         if (cell.targets[e] === cameFrom) continue;
-        const bearing = segmentBearing(edgePolyline(cell.geomRefs[e], block), 0, cosLat);
+        const bearing = segmentBearingView(edgePolylineView(cell.geomRefs[e], block), 0, cosLat);
         if (bearing === null) continue;
         const off = Math.abs(((bearing - approachBearing + 540) % 360) - 180);
         if (off <= STRAIGHT_ON_DEG) return true;
@@ -2063,7 +2176,7 @@ export async function openRouteGraph(options) {
         // hundred kilometres of autoroute into an instruction per junction.
         // A ramp beside a road is a way out of it, not a second way along it.
         if (!takenIsLink && isLink(cell, e)) continue;
-        const bearing = segmentBearing(edgePolyline(cell.geomRefs[e], block), 0, cosLat);
+        const bearing = segmentBearingView(edgePolylineView(cell.geomRefs[e], block), 0, cosLat);
         if (bearing === null) continue;
         const off = Math.abs(((bearing - takenBearing + 540) % 360) - 180);
         if (off <= FORK_SPREAD_DEG) arms.add(cell.targets[e]);
@@ -2097,76 +2210,53 @@ export async function openRouteGraph(options) {
     for (const raw of rawEdges) {
       const cell = raw.cell;
       const edge = raw.edge;
-      const points = edgePolyline(cell.geomRefs[edge], geometryByLeaf.get(raw.leaf));
-      // Where this edge joins the previous one, captured before its own
-      // points land: that junction is where a turn onto a new street
-      // actually happens, and it is the only point whose bearings describe
-      // the maneuver. Reading the index after the push pointed part-way down
-      // the new street instead, where the road is straight by definition.
+      const view = edgePolylineView(cell.geomRefs[edge], geometryByLeaf.get(raw.leaf));
       const edgeStartIndex = Math.max(0, geometry.length - 1);
       const approachCell = previousCell;
       const approachEdge = previousEdge;
-      // The junction this edge sets out from, and how many ways led on from
-      // it. Read here rather than at the step, because a step that carries on
-      // through a junction still crossed one and the count belongs to the
-      // edge that crossed it.
       const startNode = approachCell ? approachCell.targets[approachEdge] : -1;
       const junctionLat = geometry.length ? geometry[edgeStartIndex][0] : 0;
+      const cosLat = Math.cos(junctionLat * Math.PI / 180);
       const forkArms = forkArmsAtNode(
         startNode,
         previousStart,
         cell,
         edge,
-        segmentBearing(points, 0, Math.cos(junctionLat * Math.PI / 180)),
-        Math.cos(junctionLat * Math.PI / 180)
+        segmentBearingView(view, 0, cosLat),
+        cosLat
       );
-      // The way the driver arrived, for asking whether anything carries on
-      // that way. Taken from the edge behind rather than the one ahead: the
-      // question is about the road being left, not the one being joined.
-      const approachBearing = approachCell
-        ? segmentBearing(
-          edgePolyline(approachCell.geomRefs[approachEdge], geometryByLeaf.get(leafOfCell.get(approachCell))),
-          0,
-          Math.cos(junctionLat * Math.PI / 180)
-        )
+      // Use the incoming edge's final segment (not segment 0) for approach bearing.
+      const approachView = approachCell
+        ? edgePolylineView(approachCell.geomRefs[approachEdge], geometryByLeaf.get(leafOfCell.get(approachCell)))
+        : null;
+      const approachBearing = approachView
+        ? segmentBearingView(approachView, Math.max(0, approachView.pointCount - 2), cosLat)
         : null;
       const roadEnds = approachCell
-        ? !continuesAhead(startNode, previousStart, approachBearing, Math.cos(junctionLat * Math.PI / 180))
+        ? !continuesAhead(startNode, previousStart, approachBearing, cosLat)
         : false;
       previousStart = startNode;
       previousCell = cell;
       previousEdge = edge;
       const firstVertex = raw.from ? raw.from.shapeSegment + 1 : 0;
-      const afterVertex = raw.to ? raw.to.shapeSegment + 1 : points.length / 2;
-      for (let i = firstVertex * 2; i < afterVertex * 2; i += 2) pushPoint(points[i], points[i + 1]);
+      const afterVertex = raw.to ? raw.to.shapeSegment + 1 : view.pointCount;
+      for (let v = firstVertex; v < afterVertex; v++) pushPoint(view.latAt(v), view.lonAt(v));
       if (raw.to) pushPoint(raw.to.snappedLatE7, raw.to.snappedLonE7);
-      const packedIndex = Math.min(cell.junctions[edge] >>> 3, points.length / 2 - 1);
+      const packedIndex = Math.min(cell.junctions[edge] >>> 3, view.pointCount - 1);
       if (cell.junctions[edge] && packedIndex >= firstVertex && packedIndex < afterVertex) {
-        // Packed as kind + polylinePointIndex * 8 (signals often sit on
-        // interior way nodes, not the junction node itself).
         const packed = cell.junctions[edge];
         const kind = packed % 8;
-        const pointCount = points.length / 2;
+        const pointCount = view.pointCount;
         const pointIndex = Math.min((packed - kind) / 8, pointCount - 1);
         const along = pointCount > 1 ? pointIndex / (pointCount - 1) : 1;
-        // A wide intersection carries a signal node on each approach, and a
-        // crossing on each side of it — separate nodes in OSM, metres apart,
-        // all describing the one intersection a driver is about to cross.
-        // Reported as they are, the same junction is drawn two or three
-        // times over. Consecutive markers of the same kind that are within a
-        // few metres of each other are that one thing.
         const previous = junctions[junctions.length - 1];
-        const lat = points[pointIndex * 2] / 1e7;
-        const lon = points[pointIndex * 2 + 1] / 1e7;
+        const ptLatE7 = view.latAt(pointIndex);
+        const ptLonE7 = view.lonAt(pointIndex);
+        const lat = ptLatE7 / 1e7;
+        const lon = ptLonE7 / 1e7;
         const travelled = Math.min(raw.fraction ?? 1, Math.max(0, along - (raw.from?.ratio ?? 0)));
         const atMeters = Math.round((distanceMeters + (cell.distsDm[edge] / 10) * travelled) * 10) / 10;
-        const duplicate = mergesWithPreviousJunction(
-          previous,
-          kind,
-          points[pointIndex * 2],
-          points[pointIndex * 2 + 1],
-          atMeters
-        );
+        const duplicate = mergesWithPreviousJunction(previous, kind, ptLatE7, ptLonE7, atMeters);
         if (!duplicate) junctions.push({ kind, lat, lon, atMeters });
       }
       const meters = cell.distsDm[edge] / 10 * (raw.fraction ?? 1);
@@ -2541,32 +2631,10 @@ export async function openRouteGraph(options) {
      * metres on foot, which is what a courier does anyway — and only a
      * neighbourhood with no permitted road in it at all is still a refusal.
      */
-    const restrictSnap = (raw) => {
-      const mask = avoidMaskFor(vehicle, avoid);
-      if (!mask && !vehicle) return raw;
-      // A posted limit closes a doorstep exactly as a sign does — a 4 m van
-      // whose depot is behind a 3.2 m arch is in the same position as a
-      // lorry on a street signed against it, and was getting the same
-      // useless refusal.
-      const limits = root.limits || [];
-      const fits = (match) => {
-        if (!vehicle || !match.limitId) return true;
-        const limit = limits[match.limitId - 1];
-        if (!limit) return true;
-        if (limit.heightCm && vehicle.heightCm > limit.heightCm) return false;
-        if (limit.widthCm && vehicle.widthCm > limit.widthCm) return false;
-        if (limit.lengthCm && vehicle.lengthCm > limit.lengthCm) return false;
-        if (limit.weightKg && vehicle.weightKg > limit.weightKg) return false;
-        return true;
-      };
-      const allowed = (match) => (((match.flags || 0) & mask) === 0) && fits(match);
-      const usable = raw.matches.filter(allowed);
-      if (usable.length) return { ...raw, matches: usable };
-      const reached = (raw.reach || []).filter(allowed);
-      return reached.length ? { ...raw, matches: reached.slice(0, raw.matches.length || 1) } : raw;
-    };
-    const snapFrom = restrictSnap(rawFrom);
-    const snapTo = restrictSnap(rawTo);
+    const restrict = buildRestrictions(bucket, vehicle, avoid);
+    restrict.bucket = bucket;
+    const snapFrom = restrictSnap(rawFrom, vehicle, avoid);
+    const snapTo = restrictSnap(rawTo, vehicle, avoid);
     const snapLeaves = new Set();
     for (const match of snapFrom.matches) {
       snapLeaves.add(match.leaf);
@@ -2718,13 +2786,13 @@ export async function openRouteGraph(options) {
       }
       await finishRoute(
         response, chain, sameEdgeUsed, bucket, factors, params.names !== false,
-        departureMoment(params)
+        departureMoment(params), restrict
       );
       response.stats = statsSnapshot();
       return response;
     };
 
-    const primarySearch = await searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, null, live, vehicle, bucket, avoid);
+    const primarySearch = await searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, null, live, restrict);
     let totalWeight = primarySearch.best;
     let usedSameEdge = false;
     if (sameEdge && sameEdge.weight <= totalWeight) {
@@ -2769,21 +2837,23 @@ export async function openRouteGraph(options) {
 
     // Alternatives: penalize the transitions of every accepted route in the
     // already-fetched query graph and re-search — no extra fetches.
-    const transitionsOf = (searchResult) => {
+    const penalized = new EdgePairSet(1.3);
+    const addChainPenalties = (searchResult) => {
       const chain = reconstructChains(searchResult);
-      return chain.items.map(item => `${item.fromNode}:${item.toNode}`);
+      let shared = 0;
+      for (const item of chain.items) {
+        if (penalized.has(item.fromNode, item.toNode)) shared++;
+      }
+      for (const item of chain.items) penalized.add(item.fromNode, item.toNode);
+      return shared / Math.max(1, chain.items.length);
     };
-    const penalized = new Set(transitionsOf(primarySearch));
-    penalized.factor = 1.3;
+    addChainPenalties(primarySearch);
     const candidates = [primary];
     const searches = [primarySearch];
     for (let i = 0; i < alternativeCount; i++) {
-      const alternativeSearch = await searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, vehicle, bucket, avoid);
+      const alternativeSearch = await searchQueryGraph(contexts, fetched, forwardSeeds, backwardSeeds, factors, penalized, live, restrict);
       if (alternativeSearch.best === Infinity) break;
-      // Recompute the alternative's true (unpenalized) weight from its path.
-      const transitions = transitionsOf(alternativeSearch);
-      const overlap = transitions.filter(key => penalized.has(key)).length / Math.max(1, transitions.length);
-      for (const key of transitions) penalized.add(key);
+      const overlap = addChainPenalties(alternativeSearch);
       if (overlap > 0.8) continue;
       // finishRoute recomputes the exact unpenalized total from the path.
       const alternative = await buildResponse(alternativeSearch, alternativeSearch.best, false);
@@ -2810,11 +2880,19 @@ export async function openRouteGraph(options) {
   // stops. Exact for every pair by the same argument as the bidirectional
   // search: the union contains each pair's context, and every extra edge is
   // a real path length.
-  async function forwardToTargets(bucket, contexts, fetched, seeds, targetSeeds, factors, live) {
+  async function forwardToTargets(bucket, contexts, fetched, seeds, targetSeeds, factors, live, restrict, shared = null) {
     const INF = Infinity;
-    const cellList = [...fetched.cells.values()];
-    const overlayList = [...fetched.overlays.values()];
-    const membership = new Map();
+    const { admits, admitsArc, openNow, wantedEdge, wantedArc } = restrict;
+    const unrestricted = Boolean(restrict.unrestricted);
+    const hasLive = Boolean(live);
+    const hasLiveDirty = Boolean(live?.dirtyCount);
+    const dirtyByLevel = hasLiveDirty ? live.dirtyByLevel : null;
+    const cellList = shared ? shared.cellList : [...fetched.cells.values()];
+    const overlayEntries = shared ? shared.overlayEntries : [...fetched.overlays.entries()].map(([key, overlay]) => {
+      const [levelText] = key === "top" ? [levelCount + 1] : key.split(":");
+      return { overlay, level: Number(levelText) };
+    });
+    const membership = shared ? shared.membership : new Map();
     const membershipOf = (node) => {
       let entry = membership.get(node);
       if (entry) return entry;
@@ -2822,12 +2900,25 @@ export async function openRouteGraph(options) {
       for (const cell of cellList) {
         if (node >= cell.firstNode && node < cell.firstNode + cell.nodeCount) (entry.cells ??= []).push(cell);
       }
-      for (const overlay of overlayList) {
-        if (overlay.index.has(node)) (entry.overlays ??= []).push(overlay);
+      for (const overlayEntry of overlayEntries) {
+        if (overlayEntry.overlay.index.has(node)) (entry.overlays ??= []).push(overlayEntry);
       }
       membership.set(node, entry);
       return entry;
     };
+    let targetsByNode = shared?.targetsByNode;
+    if (!targetsByNode) {
+      targetsByNode = new Map();
+      for (let j = 0; j < targetSeeds.length; j++) {
+        const list = targetSeeds[j];
+        for (let s = 0; s < list.length; s++) {
+          const seed = list[s];
+          let bucketList = targetsByNode.get(seed.node);
+          if (!bucketList) { bucketList = []; targetsByNode.set(seed.node, bucketList); }
+          bucketList.push(j, seed.weight);
+        }
+      }
+    }
     const dist = new Map();
     const heap = new MinHeap();
     for (const seed of seeds) {
@@ -2836,62 +2927,149 @@ export async function openRouteGraph(options) {
         heap.push(seed.weight, seed.node);
       }
     }
-    // best[j] improves as target seed nodes settle; stop once the heap top
-    // can no longer improve any unfinished target.
     const best = targetSeeds.map(() => INF);
     const settled = new Set();
+    const hasTopOverlay = Boolean(root.topOverlay.cells);
     while (heap.size) {
+      const topWeight = heap.peekWeight();
       let unfinished = false;
       for (let j = 0; j < best.length; j++) {
-        if (heap.peekWeight() < best[j]) {
+        if (topWeight < best[j]) {
           unfinished = true;
           break;
         }
       }
       if (!unfinished) break;
-      const weight = heap.peekWeight();
       const node = heap.pop();
-      if (weight !== dist.get(node) || settled.has(node)) continue;
+      if (topWeight !== dist.get(node) || settled.has(node)) continue;
       settled.add(node);
-      for (let j = 0; j < targetSeeds.length; j++) {
-        for (const seed of targetSeeds[j]) {
-          if (seed.node === node && weight + seed.weight < best[j]) best[j] = weight + seed.weight;
+      const targetHits = targetsByNode.get(node);
+      if (targetHits) {
+        for (let k = 0; k < targetHits.length; k += 2) {
+          const j = targetHits[k];
+          const cand = topWeight + targetHits[k + 1];
+          if (cand < best[j]) best[j] = cand;
         }
       }
+      const nodeLeaf = (hasLiveDirty || hasTopOverlay) ? leafOfNode(node) : 0;
+      const nodeInLiveCell = hasLiveDirty ? live.byCell.has(fetched.cells.get(nodeLeaf)) : false;
       const entry = membershipOf(node);
-      for (const cell of entry.cells || []) {
-        const local = node - cell.firstNode;
-        for (let e = cell.rowStart[local]; e < cell.rowStart[local + 1]; e++) {
-          const next = weight + liveAdjustedWeight(live, cell, e, cellEdgeWeight(cell, e, factors));
-          const target = cell.targets[e];
-          if (next < (dist.get(target) ?? INF)) {
-            dist.set(target, next);
-            heap.push(next, target);
+      const cells = entry.cells;
+      if (cells) {
+        for (let ci = 0; ci < cells.length; ci++) {
+          const cell = cells[ci];
+          const local = node - cell.firstNode;
+          const rowEnd = cell.rowStart[local + 1];
+          const targets = cell.targets;
+          const weights = cell.weights;
+          const classes = cell.classes;
+          if (unrestricted && !hasLive) {
+            for (let e = cell.rowStart[local]; e < rowEnd; e++) {
+              const next = topWeight + bucketWeight(weights[e], classes[e], factors);
+              const target = targets[e];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
+            }
+          } else {
+            for (let e = cell.rowStart[local]; e < rowEnd; e++) {
+              if (!unrestricted && (!admits(cell, e) || !openNow(cell, e) || !wantedEdge(cell, e))) continue;
+              const baseW = bucketWeight(weights[e], classes[e], factors);
+              const next = topWeight + (hasLive ? liveAdjustedWeight(live, cell, e, baseW) : baseW);
+              const target = targets[e];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
+            }
           }
         }
       }
-      for (const overlay of entry.overlays || []) {
-        const index = overlay.index.get(node);
-        for (let e = overlay.rowStart[index]; e < overlay.rowStart[index + 1]; e++) {
-          const next = weight + overlay.weights[e];
-          const target = overlay.nodes[overlay.targetIndex[e]];
-          if (next < (dist.get(target) ?? INF)) {
-            dist.set(target, next);
-            heap.push(next, target);
+      const overlays = entry.overlays;
+      if (overlays) {
+        for (let oi = 0; oi < overlays.length; oi++) {
+          const { overlay, level } = overlays[oi];
+          const index = overlay.index.get(node);
+          const childDirty = hasLiveDirty && dirtyByLevel[level - 1].has(cellAtLevel(nodeLeaf, level - 1));
+          const rowEnd = overlay.rowStart[index + 1];
+          const oWeights = overlay.weights;
+          const oNodes = overlay.nodes;
+          const oTargetIndex = overlay.targetIndex;
+          if (unrestricted && !childDirty) {
+            for (let e = overlay.rowStart[index]; e < rowEnd; e++) {
+              const next = topWeight + oWeights[e];
+              const target = oNodes[oTargetIndex[e]];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
+            }
+          } else {
+            for (let e = overlay.rowStart[index]; e < rowEnd; e++) {
+              if (childDirty) {
+                if (overlay.isClique[e]) continue;
+                if (nodeInLiveCell) continue;
+              }
+              if (!unrestricted && (!admitsArc(overlay, e) || !wantedArc(overlay, e))) continue;
+              const next = topWeight + oWeights[e];
+              const target = oNodes[oTargetIndex[e]];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
+            }
           }
         }
       }
-      if (root.topOverlay.cells) {
-        const topCell = cellAtLevel(leafOfNode(node), levelCount);
-        const slice = await loadTopSlice(bucket, topCell);
+      if (hasTopOverlay) {
+        const topCell = cellAtLevel(nodeLeaf, levelCount);
+        let slice = getTopSliceSync(bucket, topCell);
+        if (!slice) {
+          const pending = [loadTopSlice(bucket, topCell)];
+          const seen = new Set([topCell]);
+          const heapVals = heap.values;
+          const scanLimit = Math.min(heap.size, 32);
+          for (let h = 0; h < scanLimit && pending.length < 4; h++) {
+            const candTop = cellAtLevel(leafOfNode(heapVals[h]), levelCount);
+            if (seen.has(candTop)) continue;
+            seen.add(candTop);
+            if (!getTopSliceSync(bucket, candTop)) pending.push(loadTopSlice(bucket, candTop));
+          }
+          const loaded = await Promise.all(pending);
+          slice = loaded[0];
+        }
         const index = slice.index.get(node);
         if (index != null) {
-          for (let e = slice.rowStart[index]; e < slice.rowStart[index + 1]; e++) {
-            const next = weight + slice.weights[e];
-            const target = slice.targets[e];
-            if (next < (dist.get(target) ?? INF)) {
-              dist.set(target, next);
-              heap.push(next, target);
+          const topDirty = hasLiveDirty && dirtyByLevel[levelCount].has(topCell);
+          const rowEnd = slice.rowStart[index + 1];
+          const sWeights = slice.weights;
+          const sTargets = slice.targets;
+          if (unrestricted && !topDirty) {
+            for (let e = slice.rowStart[index]; e < rowEnd; e++) {
+              const next = topWeight + sWeights[e];
+              const target = sTargets[e];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
+            }
+          } else {
+            for (let e = slice.rowStart[index]; e < rowEnd; e++) {
+              if (topDirty && slice.isClique[e]) continue;
+              if (!unrestricted && (!admits(slice, e) || !wantedArc(slice, e))) continue;
+              const next = topWeight + sWeights[e];
+              const target = sTargets[e];
+              const prev = dist.get(target);
+              if (prev === undefined || next < prev) {
+                dist.set(target, next);
+                heap.push(next, target);
+              }
             }
           }
         }
@@ -2906,6 +3084,10 @@ export async function openRouteGraph(options) {
     const seconds = Array.from({ length: size }, () => new Array(size).fill(0));
     const bucket = bucketForParams(params);
     const factors = root.buckets[bucket].factors;
+    const vehicle = parseVehicle(params.vehicle);
+    const avoid = params.avoid && (params.avoid.tolls || params.avoid.ferries)
+      ? { tolls: Boolean(params.avoid.tolls), ferries: Boolean(params.avoid.ferries) }
+      : null;
     if (params.pairwise === true || size <= 2) {
       for (let i = 0; i < size; i++) {
         for (let j = 0; j < size; j++) {
@@ -2916,6 +3098,9 @@ export async function openRouteGraph(options) {
             geometry: false,
             bucket: params.bucket,
             departureTime: params.departureTime,
+            departAt: params.departAt,
+            vehicle: params.vehicle,
+            avoid: params.avoid,
             live: params.live
           });
           seconds[i][j] = result.seconds;
@@ -2923,9 +3108,10 @@ export async function openRouteGraph(options) {
       }
       return { seconds, stats: statsSnapshot() };
     }
-    // One shared context fetch for every stop, then one forward multi-target
-    // search per stop.
-    const snaps = await Promise.all(points.map(point => snap(point)));
+    const restrict = buildRestrictions(bucket, vehicle, avoid);
+    restrict.bucket = bucket;
+    const rawSnaps = await Promise.all(points.map(point => snap(point)));
+    const snaps = rawSnaps.map(raw => restrictSnap(raw, vehicle, avoid));
     const allLeaves = new Set();
     for (const snapped of snaps) {
       for (const match of snapped.matches) {
@@ -2934,9 +3120,17 @@ export async function openRouteGraph(options) {
         allLeaves.add(leafOfNode(match.fromNode));
       }
     }
-    const contexts = buildContexts([...allLeaves]);
-    const fetched = await fetchContexts(contexts, bucket);
+    let contexts = buildContexts([...allLeaves]);
+    let fetched = await fetchContexts(contexts, bucket);
     const live = await buildLiveAdjustments(params.live, fetched, factors);
+    if (live && live.referencedLeaves.size) {
+      const extra = [...live.referencedLeaves].filter(leaf => !fetched.cells.has(leaf)).slice(0, 24);
+      if (extra.length) {
+        contexts = buildContexts([...new Set([...fetched.cells.keys(), ...extra])]);
+        fetched = await fetchContexts(contexts, bucket);
+        applyLiveToCells(live, [...fetched.cells.values()], factors);
+      }
+    }
     const effMatchWeight = (match) => {
       const base = bucketWeight(match.weight, match.classCode, factors);
       const cell = fetched.cells.get(match.leaf);
@@ -2945,23 +3139,43 @@ export async function openRouteGraph(options) {
     const forwardSeedsOf = (snapped) => snapped.matches.map(match => ({
       node: match.toNode,
       weight: Math.round(effMatchWeight(match) * (1 - match.ratio))
-    }));
+    })).filter(seed => Number.isFinite(seed.weight));
     const backwardSeedsOf = (snapped) => snapped.matches.map(match => ({
       node: match.fromNode,
       weight: Math.round(effMatchWeight(match) * match.ratio)
-    }));
+    })).filter(seed => Number.isFinite(seed.weight));
     const targetSeeds = snaps.map(backwardSeedsOf);
+    const targetsByNode = new Map();
+    for (let j = 0; j < targetSeeds.length; j++) {
+      const list = targetSeeds[j];
+      for (let s = 0; s < list.length; s++) {
+        const seed = list[s];
+        let bucketList = targetsByNode.get(seed.node);
+        if (!bucketList) { bucketList = []; targetsByNode.set(seed.node, bucketList); }
+        bucketList.push(j, seed.weight);
+      }
+    }
+    const shared = {
+      cellList: [...fetched.cells.values()],
+      overlayEntries: [...fetched.overlays.entries()].map(([key, overlay]) => {
+        const [levelText] = key === "top" ? [levelCount + 1] : key.split(":");
+        return { overlay, level: Number(levelText) };
+      }),
+      membership: new Map(),
+      targetsByNode
+    };
     for (let i = 0; i < size; i++) {
-      const best = await forwardToTargets(bucket, contexts, fetched, forwardSeedsOf(snaps[i]), targetSeeds, factors, live);
+      const best = await forwardToTargets(bucket, contexts, fetched, forwardSeedsOf(snaps[i]), targetSeeds, factors, live, restrict, shared);
       for (let j = 0; j < size; j++) {
         if (i === j) continue;
         let weight = best[j];
-        // Same-edge shortcut per pair.
         for (const from of snaps[i].matches) {
           for (const to of snaps[j].matches) {
             if (from.leaf === to.leaf && from.edgeIndex === to.edgeIndex && to.ratio >= from.ratio) {
+              const cell = fetched.cells.get(from.leaf);
+              if (cell && !restrict.openNow(cell, from.edgeIndex)) continue;
               const direct = Math.round(effMatchWeight(from) * (to.ratio - from.ratio));
-              if (direct < weight) weight = direct;
+              if (Number.isFinite(direct) && direct < weight) weight = direct;
             }
           }
         }
@@ -3003,7 +3217,15 @@ export async function openRouteGraph(options) {
     }
     const mode = roundTrip ? "roundTrip" : openEnd ? "openEnd" : "fixedEnd";
     const fixedEnd = mode === "fixedEnd";
-    const { seconds } = await matrix({ points: stops, bucket: params.bucket, departureTime: params.departureTime, live: params.live });
+    const { seconds } = await matrix({
+      points: stops,
+      bucket: params.bucket,
+      departureTime: params.departureTime,
+      departAt: params.departAt,
+      vehicle: params.vehicle,
+      avoid: params.avoid,
+      live: params.live
+    });
     const size = stops.length;
     const interior = [];
     for (let i = 1; i < size - (fixedEnd ? 1 : 0); i++) interior.push(i);
@@ -3026,6 +3248,9 @@ export async function openRouteGraph(options) {
         geometry: params.geometry !== false,
         bucket: params.bucket,
         departureTime: params.departureTime,
+        departAt: params.departAt,
+        vehicle: params.vehicle,
+        avoid: params.avoid,
         live: params.live
       });
       legs.push({ ...leg, fromStop: order[i], toStop: order[i + 1] });
@@ -3167,9 +3392,16 @@ export async function openRouteGraph(options) {
     objectCache.clear();
     cellCache.clear();
     overlayCache.clear();
-    // Derived from the cells that just went; holding it would keep the
-    // decoded rows alive for every leaf a live-traffic session warmed.
     factsCache.clear();
+    geometryCache.clear();
+    topSliceCache.clear();
+    topSliceResolved.clear();
+    snapCache.clear();
+    expansions.clear();
+    expansionSize = 0;
+    namesPromise = null;
+    lruEntries.clear();
+    totalCacheBytes = 0;
   }
 
   return {

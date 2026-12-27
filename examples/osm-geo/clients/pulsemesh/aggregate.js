@@ -36,18 +36,42 @@ function compareReportIds(a, b) {
 
 /**
  * §8.3 weighted median + confidence over one (segment, direction)'s live
- * store entries ({ record, deliveredBy }). Returns null below the n ≥ 2
- * hint minimum. trustOf(peerId) → milli trust; snapshot-fetched records
- * (deliveredBy null) use TRUST_INIT.
+ * store entries ({ record, deliveredBy }). Deduplicates by non-null
+ * `deliveredBy` peer (one vote per bonded peer per segment, keeping the
+ * highest-weight / newest / lowest-reportId entry deterministically) so a
+ * single bonded peer cannot flood consensus with multiple records.
+ * Returns null below the n ≥ 2 hint minimum.
  */
 export function aggregateSegment(entries, { nowMillis, trustOf = null, constants = DEFAULT_CONSTANTS } = {}) {
   if (!entries || entries.length < 2) return null;
-  const rows = entries.map(entry => {
+  const rows = [];
+  const byPeer = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
     const record = entry.record || entry;
-    const trust = entry.deliveredBy != null && trustOf ? trustOf(entry.deliveredBy) : constants.TRUST_INIT;
+    const peer = entry.deliveredBy;
+    const trust = peer != null && trustOf ? trustOf(peer) : constants.TRUST_INIT;
     const age = bucketAgeSeconds(record.timeBucket, nowMillis);
-    return { record, weight: contributionWeight(record, age, trust) };
-  });
+    const row = { record, weight: contributionWeight(record, age, trust) };
+    if (peer == null) {
+      rows.push(row);
+      continue;
+    }
+    const prevIdx = byPeer.get(peer);
+    if (prevIdx === undefined) {
+      byPeer.set(peer, rows.length);
+      rows.push(row);
+    } else {
+      const prev = rows[prevIdx];
+      const replace = row.weight > prev.weight
+        || (row.weight === prev.weight && (
+          record.timeBucket > prev.record.timeBucket
+          || (record.timeBucket === prev.record.timeBucket && compareReportIds(record.reportId, prev.record.reportId) < 0)
+        ));
+      if (replace) rows[prevIdx] = row;
+    }
+  }
+  if (rows.length < 2) return null;
   rows.sort((a, b) => (a.record.speedBin - b.record.speedBin) || compareReportIds(a.record.reportId, b.record.reportId));
 
   let total = 0;
@@ -110,17 +134,30 @@ export function congestionRatio(aggregate, freeflowKmh) {
 
 // --- §8.4 trust ledger (local, never gossiped) ---------------------------
 
+export const MAX_TRUST_PEERS = 16384;
+const MAX_DECAY_MINUTES = 1440;
+const DECAY_FACTOR = 0.99;
+
 export class TrustLedger {
-  constructor({ constants = DEFAULT_CONSTANTS, clock = Date.now } = {}) {
+  constructor({ constants = DEFAULT_CONSTANTS, clock = Date.now, maxPeers = MAX_TRUST_PEERS } = {}) {
     this.constants = constants;
     this.clock = clock;
-    this.peers = new Map(); // peerId -> { value, updatedAt }
+    this.maxPeers = maxPeers;
+    this.peers = new Map(); // peerId -> { value, updatedAt } (LRU ordered)
   }
 
   #entry(peerId) {
     let entry = this.peers.get(peerId);
     if (!entry) {
+      if (this.peers.size >= this.maxPeers) {
+        const oldest = this.peers.keys().next().value;
+        if (oldest !== undefined) this.peers.delete(oldest);
+      }
       entry = { value: this.constants.TRUST_INIT, updatedAt: this.clock() };
+      this.peers.set(peerId, entry);
+    } else {
+      // Refresh LRU order.
+      this.peers.delete(peerId);
       this.peers.set(peerId, entry);
     }
     return entry;
@@ -129,8 +166,11 @@ export class TrustLedger {
   #decay(entry, nowMillis) {
     const minutes = Math.floor((nowMillis - entry.updatedAt) / 60000);
     if (minutes <= 0) return;
-    for (let i = 0; i < minutes; i++) {
-      entry.value += Math.round((this.constants.TRUST_INIT - entry.value) * 0.01);
+    const init = this.constants.TRUST_INIT;
+    if (minutes >= MAX_DECAY_MINUTES) {
+      entry.value = init;
+    } else {
+      entry.value = Math.round(init + (entry.value - init) * Math.pow(DECAY_FACTOR, minutes));
     }
     entry.updatedAt += minutes * 60000;
   }
@@ -173,11 +213,12 @@ export class TrustLedger {
   /**
    * Post-aggregate feedback: +25 for landing within ±1 bin of an n ≥ 3
    * aggregate (at most one credit per aggregate per peer), −100 for ≥ 3
-   * bins away.
+   * bins away (at most one penalty per aggregate per peer).
    */
   applyAggregateFeedback(aggregate, entries) {
     if (!aggregate || aggregate.n < 3) return;
     const credited = new Set();
+    const penalized = new Set();
     for (const entry of entries) {
       const peer = entry.deliveredBy;
       if (peer == null) continue;
@@ -185,7 +226,7 @@ export class TrustLedger {
       if (delta <= 1) {
         if (!credited.has(peer)) { this.#adjust(peer, 25); credited.add(peer); }
       } else if (delta >= 3) {
-        this.#adjust(peer, -100);
+        if (!penalized.has(peer)) { this.#adjust(peer, -100); penalized.add(peer); }
       }
     }
   }

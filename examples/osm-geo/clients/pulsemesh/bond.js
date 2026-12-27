@@ -22,12 +22,101 @@
 // attacker's constraint, and the doctrine stands — corroboration and the
 // speed anchor defend, proofs only throttle.
 
-import { sha256 } from "./sha256.js";
+import { SHA256_K, sha256, sha256Into } from "./sha256.js";
 import { leadingZeroBits, utf8Bytes } from "./codec.js";
 
 const SEED_TAG = utf8Bytes("rangefind-bond-v1");
-
 const PHASE_TAG = utf8Bytes("rangefind-bond-phase-v1");
+const EMPTY_SLOT = 0xffffffff;
+const MAX_TABLE_SLOTS = 1 << 23; // 32 MiB u32 table, matching rust/mobile/src/network/bond.rs
+const PAIR_BUF = new Uint8Array(40);
+const PAIR_DIGEST = new Uint8Array(32);
+
+const H0 = 0x6a09e667;
+const H1 = 0xbb67ae85;
+const H2 = 0x3c6ef372;
+const H3 = 0xa54ff53a;
+const H4 = 0x510e527f;
+const H5 = 0x9b05688c;
+const H6 = 0x1f83d9ab;
+const H7 = 0x5be0cd19;
+
+// Precomputes the SHA-256 single-block schedule for `seed32 || nonce(u32)`
+// (36 bytes = 288 bits) and runs rounds 0..7 once, since w[0..7] and w[16..22]
+// are independent of the 4-byte nonce at w[8].
+function createSeedMidstate(seed32) {
+  const w = new Uint32Array(64);
+  for (let i = 0; i < 8; i++) {
+    const o = i * 4;
+    w[i] = (seed32[o] << 24) | (seed32[o + 1] << 16) | (seed32[o + 2] << 8) | seed32[o + 3];
+  }
+  w[9] = 0x80000000;
+  w[15] = 288;
+  for (let i = 16; i < 23; i++) {
+    const wa = w[i - 15];
+    const wb = w[i - 2];
+    const s0 = ((wa >>> 7) | (wa << 25)) ^ ((wa >>> 18) | (wa << 14)) ^ (wa >>> 3);
+    const s1 = ((wb >>> 17) | (wb << 15)) ^ ((wb >>> 19) | (wb << 13)) ^ (wb >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+  }
+  let a = H0, b = H1, c = H2, d = H3, e = H4, f = H5, g = H6, h = H7;
+  for (let i = 0; i < 8; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0;
+    d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  return { w, ma: a, mb: b, mc: c, md: d, me: e, mf: f, mg: g, mh: h };
+}
+
+// Writes the top 48 bits of SHA-256(seed32 || nonce) into `out[0]` (hi 24b)
+// and `out[1]` (lo 24b), masked to `birthdayBits`. Zero heap allocations.
+const BIRTHDAY_OUT = new Int32Array(2);
+function evalBirthday(state, nonce, hiMask, loMask) {
+  const w = state.w;
+  const K = SHA256_K;
+  w[8] = nonce >>> 0;
+  for (let i = 23; i < 64; i++) {
+    const wa = w[i - 15];
+    const wb = w[i - 2];
+    const s0 = ((wa >>> 7) | (wa << 25)) ^ ((wa >>> 18) | (wa << 14)) ^ (wa >>> 3);
+    const s1 = ((wb >>> 17) | (wb << 15)) ^ ((wb >>> 19) | (wb << 13)) ^ (wb >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+  }
+  let a = state.ma, b = state.mb, c = state.mc, d = state.md;
+  let e = state.me, f = state.mf, g = state.mg, h = state.mh;
+  for (let i = 8; i < 64; i++) {
+    const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+    const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) | 0;
+    h = g; g = f; f = e; e = (d + t1) | 0;
+    d = c; c = b; b = a; a = (t1 + t2) | 0;
+  }
+  const d0 = (H0 + a) | 0;
+  const d1 = (H1 + b) | 0;
+  BIRTHDAY_OUT[0] = ((d0 >>> 8) & 0x00ffffff) & hiMask;
+  BIRTHDAY_OUT[1] = (((d0 & 0xff) << 16) | (d1 >>> 16)) & loMask;
+}
+
+function writePairDigest(seed32, i, j) {
+  PAIR_BUF.set(seed32, 0);
+  PAIR_BUF[32] = (i >>> 24) & 0xff;
+  PAIR_BUF[33] = (i >>> 16) & 0xff;
+  PAIR_BUF[34] = (i >>> 8) & 0xff;
+  PAIR_BUF[35] = i & 0xff;
+  PAIR_BUF[36] = (j >>> 24) & 0xff;
+  PAIR_BUF[37] = (j >>> 16) & 0xff;
+  PAIR_BUF[38] = (j >>> 8) & 0xff;
+  PAIR_BUF[39] = j & 0xff;
+  return sha256Into(PAIR_BUF, PAIR_DIGEST, 40);
+}
 
 /**
  * Per-peer phase offset within the bond lifetime. Without it every bond
@@ -78,36 +167,6 @@ export function bondSeed(epoch32, dayBucket, salt, peerId) {
 // birthdayBits above 48 would silently truncate, so it is the hard cap.
 export const MAX_BIRTHDAY_BITS = 48;
 
-function birthdayHasher(seed32) {
-  const message = new Uint8Array(seed32.length + 4);
-  message.set(seed32, 0);
-  const offset = seed32.length;
-  return (nonce, mask) => {
-    message[offset] = (nonce >>> 24) & 0xff;
-    message[offset + 1] = (nonce >>> 16) & 0xff;
-    message[offset + 2] = (nonce >>> 8) & 0xff;
-    message[offset + 3] = nonce & 0xff;
-    const h = sha256(message);
-    const value = ((h[0] << 16) | (h[1] << 8) | h[2]) * 0x1000000 + ((h[3] << 16) | (h[4] << 8) | h[5]);
-    return value % mask;
-  };
-}
-
-function pairMessage(seed32, i, j) {
-  const message = new Uint8Array(seed32.length + 8);
-  message.set(seed32, 0);
-  const offset = seed32.length;
-  message[offset] = (i >>> 24) & 0xff;
-  message[offset + 1] = (i >>> 16) & 0xff;
-  message[offset + 2] = (i >>> 8) & 0xff;
-  message[offset + 3] = i & 0xff;
-  message[offset + 4] = (j >>> 24) & 0xff;
-  message[offset + 5] = (j >>> 16) & 0xff;
-  message[offset + 6] = (j >>> 8) & 0xff;
-  message[offset + 7] = j & 0xff;
-  return message;
-}
-
 /**
  * Three hashes, constant memory: two birthday evaluations and one pair
  * hash. This is the property the whole design leans on — a keeper
@@ -116,11 +175,17 @@ function pairMessage(seed32, i, j) {
  */
 export function verifyBondProof(seed32, i, j, birthdayBits, pairDifficulty) {
   if (i === j) return false;
-  if (birthdayBits > MAX_BIRTHDAY_BITS) return false;
-  const mask = 2 ** birthdayBits;
-  const birthday = birthdayHasher(seed32);
-  if (birthday(i, mask) !== birthday(j, mask)) return false;
-  return leadingZeroBits(sha256(pairMessage(seed32, i, j))) >= pairDifficulty;
+  if (birthdayBits < 1 || birthdayBits > MAX_BIRTHDAY_BITS) return false;
+  const hiMask = birthdayBits > 24 ? (1 << (birthdayBits - 24)) - 1 : 0;
+  const loMask = birthdayBits >= 24 ? 0xffffff : (1 << birthdayBits) - 1;
+  const state = createSeedMidstate(seed32);
+  evalBirthday(state, i, hiMask, loMask);
+  const iHi = BIRTHDAY_OUT[0];
+  const iLo = BIRTHDAY_OUT[1];
+  evalBirthday(state, j, hiMask, loMask);
+  if (iHi !== BIRTHDAY_OUT[0] || iLo !== BIRTHDAY_OUT[1]) return false;
+  if (pairDifficulty <= 0) return true;
+  return leadingZeroBits(writePairDigest(seed32, i, j)) >= pairDifficulty;
 }
 
 function monotonicNow() {
@@ -139,40 +204,61 @@ const MIN_SLICE = 1000;
 const MAX_SLICE = 500000;
 
 /**
- * Mines one bond instance: scans nonces, storing (birthday value, nonce)
- * in an open-addressed table, until a collision whose pair hash meets
- * `pairDifficulty` appears. Sliced with adaptive chunks that yield to
- * the event loop — a mint runs for seconds on a phone and must never own
- * the thread; it is meant for the background, ideally while charging,
- * once per bucket.
+ * Mines one bond instance using a direct-indexed 32 MiB slot table matching
+ * rust/mobile/src/network/bond.rs (u32::MAX sentinel, capped at 1 << 23
+ * slots), precomputed SHA-256 midstate, and reusable scratch buffers.
  *
  * Returns { i, j, hashes, tableBytes } or null when the scan window,
- * budget, or signal ends the search (the caller retries at salt+1 — a
- * collision-free window happens with probability ~e^-8 per salt).
+ * budget, or signal ends the search (the caller retries at salt+1).
  */
+function solveBondSlice(state, table, slotMask, hiMask, loMask, startNonce, sliceEnd, seed32, pairDifficulty) {
+  let hashes = 0;
+  for (let nonce = startNonce; nonce < sliceEnd; nonce++) {
+    evalBirthday(state, nonce, hiMask, loMask);
+    const bHi = BIRTHDAY_OUT[0];
+    const bLo = BIRTHDAY_OUT[1];
+    hashes++;
+    const slot = bLo & slotMask;
+    const other = table[slot];
+    table[slot] = nonce;
+    if (other !== EMPTY_SLOT && other !== nonce) {
+      evalBirthday(state, other, hiMask, loMask);
+      hashes++;
+      if (BIRTHDAY_OUT[0] === bHi && BIRTHDAY_OUT[1] === bLo) {
+        if (pairDifficulty <= 0 || leadingZeroBits(writePairDigest(seed32, other, nonce)) >= pairDifficulty) {
+          return { i: other, j: nonce, hashes: hashes + (pairDifficulty > 0 ? 1 : 0) };
+        }
+        hashes++;
+      }
+    }
+  }
+  return hashes;
+}
+
 export async function solveBondProof(seed32, birthdayBits, pairDifficulty, {
   chunkMillis = 10,
   budgetMillis = null,
   signal = null,
   yieldTo = defaultYield,
   now = monotonicNow,
-  // First-slice size, before the adaptive sizer has a measurement. Small
-  // values force early yields (tests, very slow devices).
   sliceIterations = INITIAL_SLICE
 } = {}) {
-  if (birthdayBits > MAX_BIRTHDAY_BITS) throw new Error(`birthdayBits above ${MAX_BIRTHDAY_BITS} truncates.`);
-  const mask = 2 ** birthdayBits;
-  const birthday = birthdayHasher(seed32);
-  // A collision is expected after ~1.18 * 2^(B/2) draws; scan 4x that and
-  // size the table for the whole window at load factor 0.5, or linear
-  // probing degrades exactly when the answer is near.
+  if (birthdayBits < 1 || birthdayBits > MAX_BIRTHDAY_BITS) {
+    throw new Error(`birthdayBits must be in 1..${MAX_BIRTHDAY_BITS}.`);
+  }
+  const hiMask = birthdayBits > 24 ? (1 << (birthdayBits - 24)) - 1 : 0;
+  const loMask = birthdayBits >= 24 ? 0xffffff : (1 << birthdayBits) - 1;
   const scan = Math.ceil(4 * 2 ** (birthdayBits / 2));
-  const slotBits = Math.ceil(Math.log2(scan)) + 1;
-  const slots = 2 ** slotBits;
+  const slotBits = Math.min(23, birthdayBits, Math.max(8, Math.ceil(Math.log2(scan)) + 1));
+  const slots = 1 << slotBits;
   const slotMask = slots - 1;
-  const keys = new Uint32Array(slots);   // low 32 bits of the birthday value
-  const vals = new Uint32Array(slots);   // nonce + 1; 0 means empty
-  const tableBytes = keys.byteLength + vals.byteLength;
+  // Direct-indexed u32 table (32 MiB max, matching Rust's `vec![u32::MAX; 1 << 23]`).
+  // On slot collision we replace the occupant unconditionally and always
+  // re-derive the displaced nonce's full birthday — no truncated-key break bug.
+  const table = new Uint32Array(slots);
+  table.fill(EMPTY_SLOT);
+  const tableBytes = table.byteLength;
+  const state = createSeedMidstate(seed32);
   const started = now();
   let hashes = 0;
   let slice = Math.max(1, sliceIterations);
@@ -182,34 +268,12 @@ export async function solveBondProof(seed32, birthdayBits, pairDifficulty, {
     if (budgetMillis != null && now() - started >= budgetMillis) return null;
     const sliceEnd = Math.min(nonce + slice, scan);
     const sliceStart = now();
-    for (; nonce < sliceEnd; nonce++) {
-      const value = birthday(nonce, mask);
-      hashes++;
-      const key = value >>> 0;
-      let slot = (value % slots) & slotMask;
-      for (let probe = 0; probe < slots; probe++) {
-        const occupant = vals[slot];
-        if (occupant === 0) {
-          keys[slot] = key;
-          vals[slot] = nonce + 1;
-          break;
-        }
-        if (keys[slot] === key) {
-          const other = occupant - 1;
-          // Re-derive to reject a truncated-key false positive.
-          if (other !== nonce && birthday(other, mask) === value) {
-            hashes++;
-            if (leadingZeroBits(sha256(pairMessage(seed32, other, nonce))) >= pairDifficulty) {
-              return { i: other, j: nonce, hashes: hashes + 1, tableBytes };
-            }
-          } else {
-            hashes++;
-          }
-          break;
-        }
-        slot = (slot + 1) & slotMask;
-      }
+    const outcome = solveBondSlice(state, table, slotMask, hiMask, loMask, nonce, sliceEnd, seed32, pairDifficulty);
+    if (typeof outcome === "object") {
+      return { i: outcome.i, j: outcome.j, hashes: hashes + outcome.hashes, tableBytes };
     }
+    hashes += outcome;
+    nonce = sliceEnd;
     const elapsed = now() - sliceStart;
     if (elapsed > 0) {
       const scaled = Math.round((slice * chunkMillis) / elapsed);

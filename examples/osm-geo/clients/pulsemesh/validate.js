@@ -72,6 +72,33 @@ function fail(rule, reason, { trustPenalty = false } = {}) {
  *   bond. When absent, proofType 3 is rejected on the wire: a mesh that
  *   has not deployed bonds must not accept proofless records.
  */
+const DEFAULT_MAX_RATE_PEERS = 16384;
+
+function takeRingRate(map, peerId, nowMillis, windowMs, limit, maxPeers) {
+  if (peerId == null) return true;
+  if (limit <= 0) return false;
+  let ring = map.get(peerId);
+  if (!ring) {
+    if (map.size >= maxPeers) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    ring = { buf: new Float64Array(limit), head: 0, count: 0 };
+    map.set(peerId, ring);
+  } else {
+    map.delete(peerId);
+    map.set(peerId, ring);
+  }
+  while (ring.count > 0 && nowMillis - ring.buf[ring.head] > windowMs) {
+    ring.head = (ring.head + 1) % limit;
+    ring.count--;
+  }
+  if (ring.count >= limit) return false;
+  ring.buf[(ring.head + ring.count) % limit] = nowMillis;
+  ring.count++;
+  return true;
+}
+
 export function createValidator({
   constants = DEFAULT_CONSTANTS,
   epoch32,
@@ -82,12 +109,13 @@ export function createValidator({
   transport = "wire",
   suppressedTypes = [],
   isBonded = null,
+  maxRatePeers = DEFAULT_MAX_RATE_PEERS,
   clock = Date.now
 } = {}) {
   if (!epoch32 || epoch32.length !== 32) throw new Error("Validator requires the full 32-byte epoch.");
   const suppressed = new Set(suppressedTypes);
-  const peerBuckets = new Map();     // peerId -> { tokens, lastMillis }
-  const incidentRates = new Map();   // peerId -> [acceptMillis...]
+  const peerBuckets = new Map();     // peerId -> { tokens, lastMillis } (LRU bounded)
+  const incidentRates = new Map();   // peerId -> O(1) ring buffer (LRU bounded)
   // §11.5: the previous epoch is accepted only for EPOCH_OVERLAP after
   // handover. Segment ids are meaningful for exactly one graph epoch, so
   // an unbounded overlap would keep applying ids that no longer denote
@@ -107,12 +135,31 @@ export function createValidator({
   }
 
   // §6 rule 7 token bucket: RATE_SUSTAINED tokens/s, burst RATE_BURST.
+  let lastBucketPeer = undefined;
+  let lastBucketRef = null;
   function takeToken(peerId, nowMillis) {
     if (peerId == null) return true; // locally produced or snapshot-merged
-    let bucket = peerBuckets.get(peerId);
-    if (!bucket) {
-      bucket = { tokens: constants.RATE_BURST, lastMillis: nowMillis };
-      peerBuckets.set(peerId, bucket);
+    let bucket;
+    if (peerId === lastBucketPeer) {
+      bucket = lastBucketRef;
+    } else {
+      bucket = peerBuckets.get(peerId);
+      if (!bucket) {
+        if (peerBuckets.size >= maxRatePeers) {
+          const oldest = peerBuckets.keys().next().value;
+          if (oldest !== undefined) {
+            peerBuckets.delete(oldest);
+            if (oldest === lastBucketPeer) { lastBucketPeer = undefined; lastBucketRef = null; }
+          }
+        }
+        bucket = { tokens: constants.RATE_BURST, lastMillis: nowMillis };
+        peerBuckets.set(peerId, bucket);
+      } else if (peerBuckets.size > 1) {
+        peerBuckets.delete(peerId);
+        peerBuckets.set(peerId, bucket);
+      }
+      lastBucketPeer = peerId;
+      lastBucketRef = bucket;
     }
     bucket.tokens = Math.min(
       constants.RATE_BURST,
@@ -127,27 +174,13 @@ export function createValidator({
   // §8.4 ban-announcement rate: BAN_PEER_RATE per BAN_PEER_RATE_WINDOW
   // per delivering peer — testimony is cheap to relay, so its volume is
   // bounded the same way incidents are.
-  const banRates = new Map(); // peerId -> [acceptMillis...]
+  const banRates = new Map(); // peerId -> O(1) ring buffer (LRU bounded)
   function takeBanToken(peerId, nowMillis) {
-    if (peerId == null) return true;
-    const windowMs = constants.BAN_PEER_RATE_WINDOW * 1000;
-    let times = banRates.get(peerId);
-    if (!times) { times = []; banRates.set(peerId, times); }
-    while (times.length && nowMillis - times[0] > windowMs) times.shift();
-    if (times.length >= constants.BAN_PEER_RATE) return false;
-    times.push(nowMillis);
-    return true;
+    return takeRingRate(banRates, peerId, nowMillis, constants.BAN_PEER_RATE_WINDOW * 1000, constants.BAN_PEER_RATE, maxRatePeers);
   }
 
   function takeIncidentToken(peerId, nowMillis) {
-    if (peerId == null) return true;
-    const windowMs = constants.INCIDENT_PEER_RATE_WINDOW * 1000;
-    let times = incidentRates.get(peerId);
-    if (!times) { times = []; incidentRates.set(peerId, times); }
-    while (times.length && nowMillis - times[0] > windowMs) times.shift();
-    if (times.length >= constants.INCIDENT_PEER_RATE) return false;
-    times.push(nowMillis);
-    return true;
+    return takeRingRate(incidentRates, peerId, nowMillis, constants.INCIDENT_PEER_RATE_WINDOW * 1000, constants.INCIDENT_PEER_RATE, maxRatePeers);
   }
 
   function checkProof(record, vouchPeer) {
@@ -190,9 +223,14 @@ export function createValidator({
   function checkLeafRules(record, isIncident) {
     const context = cellContext ? cellContext(record.leafCell) : null;
     if (!context) return { judged: false, failure: null }; // rules 10–12 are probabilistic across peers
-    // Rule 11: segment existence.
+    // Rule 11: segment existence (and directed edge existence when provided).
     if ((record.geomRef >>> 1) >= context.polylineCount) {
       return { judged: true, failure: fail(11, "segment does not exist in leaf", { trustPenalty: true }) };
+    }
+    if (context.edges && (typeof context.edges.has === "function"
+      ? !context.edges.has(record.geomRef)
+      : !context.edges.includes(record.geomRef))) {
+      return { judged: true, failure: fail(11, "directed segment does not exist in leaf", { trustPenalty: true }) };
     }
     // Rule 12: reportable class.
     const roadClass = context.classOf ? context.classOf(record.geomRef) : null;
@@ -237,7 +275,7 @@ export function createValidator({
       return fail(1, error.message);
     }
     if (record.bytes.length > constants.MAX_RECORD_BYTES) return fail(1, "record exceeds MAX_RECORD_BYTES");
-    if (!epochPrefixMatches(record.epochPrefix8)) return fail(2, "unknown epoch");
+    if (!epochPrefixMatches(record.epochPrefix8, nowMillis)) return fail(2, "unknown epoch");
     if (record.speedBin > MAX_SPEED_BIN) return fail(3, "speedBin out of range");
     if (record.qualityBin < 1 || record.qualityBin > 7) return fail(3, "qualityBin out of range");
     if (record.ttlSeconds < 1 || record.ttlSeconds > 90) return fail(3, "ttlSeconds out of range");
@@ -267,7 +305,7 @@ export function createValidator({
       return fail(1, error.message);
     }
     if (record.bytes.length > constants.MAX_RECORD_BYTES) return fail(1, "record exceeds MAX_RECORD_BYTES");
-    if (!epochPrefixMatches(record.epochPrefix8)) return fail(2, "unknown epoch");
+    if (!epochPrefixMatches(record.epochPrefix8, nowMillis)) return fail(2, "unknown epoch");
     const type = INCIDENT_TYPES[record.type];
     if (!type) return fail(3, "unknown incident type");
     if (suppressed.has(record.type)) return fail(3, "incident type suppressed by deployment policy");

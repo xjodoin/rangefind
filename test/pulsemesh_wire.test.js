@@ -68,14 +68,16 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
     await Promise.all(hosts.map(host => host.stop().catch(() => {})));
   });
 
-  const carPeer = await makePeer();
+  const carPeers = [await makePeer(), await makePeer(), await makePeer()];
   const consumerA = await makePeer();
   const consumerB = await makePeer();
 
-  // Star-plus-edge topology: the car talks to both consumers, and the
-  // consumers know each other (gossip and sync need routes after churn).
-  await carPeer.host.dial(consumerA.host.getMultiaddrs()[0]);
-  await carPeer.host.dial(consumerB.host.getMultiaddrs()[0]);
+  // Star-plus-edge topology: each bonded vehicle talks to both consumers,
+  // and the consumers know each other (gossip and sync need routes after churn).
+  for (const carPeer of carPeers) {
+    await carPeer.host.dial(consumerA.host.getMultiaddrs()[0]);
+    await carPeer.host.dial(consumerB.host.getMultiaddrs()[0]);
+  }
   await consumerA.host.dial(consumerB.host.getMultiaddrs()[0]);
 
   const makeNode = ({ host, network }) => {
@@ -91,7 +93,7 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
     node.subscribeZones([ZONE]);
     return node;
   };
-  const carNode = makeNode(carPeer);
+  const carNodes = carPeers.map(makeNode);
   const nodeA = makeNode(consumerA);
   const nodeB = makeNode(consumerB);
 
@@ -101,20 +103,25 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
   for (const network of networks) await network.ready;
   for (const network of networks) assert.ok(await network.mintBond(), "bond mint");
   await waitFor(
-    () => [carNode, nodeA, nodeB].every(node => node.stats.bondsAccepted >= 2),
+    () => [nodeA, nodeB].every(node => node.stats.bondsAccepted >= 4)
+      && carNodes.every(node => node.stats.bondsAccepted >= 2),
     { label: "bonds exchanged across the mesh" }
   );
 
   // GossipSub meshes need the subscriptions to propagate before publishing.
-  const topicWithPeers = () => [...carNode.subscribedTopics]
-    .some(topic => carPeer.host.services.pubsub.getSubscribers(topic).length >= 2);
-  await waitFor(topicWithPeers, { label: "gossip mesh formation" });
+  for (let idx = 0; idx < carNodes.length; idx++) {
+    const carNode = carNodes[idx];
+    const carPeer = carPeers[idx];
+    const topicWithPeers = () => [...carNode.subscribedTopics]
+      .some(topic => carPeer.host.services.pubsub.getSubscribers(topic).length >= 2);
+    await waitFor(topicWithPeers, { label: `gossip mesh formation for car ${idx}` });
+  }
 
-  // Three simulated vehicles drive eight segments through the real
-  // contributor pipeline — snap, quality, smoothing, cadence — all
-  // publishing proofless records from the bonded car host.
+  // Three distinct bonded vehicles drive eight segments through the real
+  // contributor pipeline — snap, quality, smoothing, cadence.
   const emitted = [];
   for (let vehicle = 0; vehicle < 3; vehicle++) {
+    const carNode = carNodes[vehicle];
     const contributor = createContributor({
       epoch32: carNode.epoch32,
       epochPrefix8: carNode.epochPrefix8,
@@ -145,15 +152,15 @@ test("M3: nodes converge over real libp2p TCP transports", async t => {
   assert.equal(digestOf(nodeA), digestOf(nodeB), "consumer digests identical over the wire");
   assert.ok(nodeA.stats.gossipAccepted >= 24, "records passed full wire validation including rule 5 bond vouching");
 
-  // Aggregates come out corroborated: 3 vehicles per segment.
+  // Aggregates come out corroborated: 3 distinct bonded vehicles per segment.
   const aggregates = nodeA.provider.aggregates(Date.now());
   assert.equal(aggregates.size, 8, "one aggregate per driven segment");
   for (const aggregate of aggregates.values()) {
-    assert.equal(aggregate.n, 3, "three distinct reports per segment");
+    assert.equal(aggregate.n, 3, "three distinct bonded peers per segment");
   }
 
-  // Churn: the contributor vanishes. Nothing already replicated is lost.
-  await carPeer.host.stop();
+  // Churn: one contributor vanishes. Nothing already replicated is lost.
+  await carPeers[0].host.stop();
   assert.equal(nodeA.store.size(), 24, "records survive the contributor leaving");
   assert.equal(nodeB.store.size(), 24);
 

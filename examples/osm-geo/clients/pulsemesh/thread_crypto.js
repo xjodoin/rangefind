@@ -96,6 +96,67 @@ async function hkdf(publicKey, info, lengthBytes) {
  * on the 32 bytes it got in a link and can then find, open, and verify
  * the thread — and do nothing else.
  */
+const TAG_DOMAIN_BYTES = utf8Bytes(TAG_DOMAIN);
+const ADMISSION_DOMAIN_BYTES = utf8Bytes(ADMISSION_DOMAIN);
+const SIGNED_RECORD_DOMAIN_BYTES = utf8Bytes(SIGNED_RECORD_DOMAIN);
+const PHOTO_INFO_BYTES = utf8Bytes(PHOTO_INFO);
+const keyHandleCache = new WeakMap();
+
+function getKeyHandles(keys) {
+  let handles = keyHandleCache.get(keys);
+  if (!handles) {
+    handles = { topic: null, admission: null, content: null };
+    keyHandleCache.set(keys, handles);
+  }
+  return handles;
+}
+
+function writeUint64Be(out, offset, value) {
+  let remaining = BigInt(value);
+  for (let i = offset + 7; i >= offset; i--) {
+    out[i] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+}
+
+function writeUint32Be(out, offset, value) {
+  out[offset] = (value >>> 24) & 0xff;
+  out[offset + 1] = (value >>> 16) & 0xff;
+  out[offset + 2] = (value >>> 8) & 0xff;
+  out[offset + 3] = value & 0xff;
+}
+
+function concatBytes(prefix, rest) {
+  const out = new Uint8Array(prefix.length + rest.length);
+  out.set(prefix, 0);
+  out.set(rest, prefix.length);
+  return out;
+}
+
+async function getTopicCryptoKey(keys) {
+  const handles = getKeyHandles(keys);
+  if (!handles.topic) {
+    handles.topic = await subtle().importKey("raw", keys.topicKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  }
+  return handles.topic;
+}
+
+async function getAdmissionCryptoKey(keys) {
+  const handles = getKeyHandles(keys);
+  if (!handles.admission) {
+    handles.admission = await subtle().importKey("raw", keys.admissionKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  }
+  return handles.admission;
+}
+
+async function getContentCryptoKey(keys) {
+  const handles = getKeyHandles(keys);
+  if (!handles.content) {
+    handles.content = await subtle().importKey("raw", keys.contentKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+  }
+  return handles.content;
+}
+
 export async function deriveThreadKeys(threadSecret) {
   if (threadSecret?.length !== 32) throw new Error("A thread capability secret is a 32-byte value.");
   const [topicKey, contentKey, admissionKey] = await Promise.all([
@@ -103,7 +164,15 @@ export async function deriveThreadKeys(threadSecret) {
     hkdf(threadSecret, CONTENT_INFO, 32),
     hkdf(threadSecret, ADMISSION_INFO, 32)
   ]);
-  return { threadSecret, topicKey, contentKey, admissionKey };
+  const api = subtle();
+  const [topic, content, admission] = await Promise.all([
+    api.importKey("raw", topicKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]),
+    api.importKey("raw", contentKey, "AES-GCM", false, ["encrypt", "decrypt"]),
+    api.importKey("raw", admissionKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+  ]);
+  const keys = { threadSecret, topicKey, contentKey, admissionKey };
+  keyHandleCache.set(keys, { topic, content, admission });
+  return keys;
 }
 
 /**
@@ -129,21 +198,22 @@ export function threadWindow(unixMillis) {
  * windows are unlinkable without `K_topic`.
  */
 export async function threadTag(keys, epoch32, window) {
-  const key = await subtle().importKey("raw", keys.topicKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const message = new Uint8Array([...utf8Bytes(TAG_DOMAIN), ...epoch32, ...uint64be(window)]);
+  const key = await getTopicCryptoKey(keys);
+  const message = new Uint8Array(TAG_DOMAIN_BYTES.length + epoch32.length + 8);
+  message.set(TAG_DOMAIN_BYTES, 0);
+  message.set(epoch32, TAG_DOMAIN_BYTES.length);
+  writeUint64Be(message, TAG_DOMAIN_BYTES.length + epoch32.length, window);
   const mac = bytes(await subtle().sign("HMAC", key, message));
   return mac.subarray(0, 8);
 }
 
 /** Cheap capability check over a sealed record, before AEAD/signatures. */
 export async function threadAdmissionTag(keys, aad, ciphertext, length = 16) {
-  const key = await subtle().importKey("raw", keys.admissionKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const message = new Uint8Array(utf8Bytes(ADMISSION_DOMAIN).length + aad.length + ciphertext.length);
-  let offset = 0;
-  const domain = utf8Bytes(ADMISSION_DOMAIN);
-  message.set(domain, offset); offset += domain.length;
-  message.set(aad, offset); offset += aad.length;
-  message.set(ciphertext, offset);
+  const key = await getAdmissionCryptoKey(keys);
+  const message = new Uint8Array(ADMISSION_DOMAIN_BYTES.length + aad.length + ciphertext.length);
+  message.set(ADMISSION_DOMAIN_BYTES, 0);
+  message.set(aad, ADMISSION_DOMAIN_BYTES.length);
+  message.set(ciphertext, ADMISSION_DOMAIN_BYTES.length + aad.length);
   return bytes(await subtle().sign("HMAC", key, message)).subarray(0, length);
 }
 
@@ -161,8 +231,12 @@ export function equalThreadAuth(left, right) {
  * no longer transplant a valid signature into a new envelope.
  */
 export function threadRecordSigningMessage(aad, bodyPreimage) {
-  const domain = utf8Bytes(SIGNED_RECORD_DOMAIN);
-  return new Uint8Array([...domain, ...sha256(aad), ...bodyPreimage]);
+  const aadHash = sha256(aad);
+  const out = new Uint8Array(SIGNED_RECORD_DOMAIN_BYTES.length + aadHash.length + bodyPreimage.length);
+  out.set(SIGNED_RECORD_DOMAIN_BYTES, 0);
+  out.set(aadHash, SIGNED_RECORD_DOMAIN_BYTES.length);
+  out.set(bodyPreimage, SIGNED_RECORD_DOMAIN_BYTES.length + aadHash.length);
+  return out;
 }
 
 export function threadTopic(epochPrefix16hex, tag) {
@@ -196,7 +270,7 @@ export const THREAD_NONCE_BYTES = 12;
  * Neither event can therefore repeat an IV.
  */
 export async function sealThreadBody(keys, _seq, aad, plaintext, { nonce = null } = {}) {
-  const key = await subtle().importKey("raw", keys.contentKey, "AES-GCM", false, ["encrypt"]);
+  const key = await getContentCryptoKey(keys);
   const iv = nonce || globalThis.crypto.getRandomValues(new Uint8Array(THREAD_NONCE_BYTES));
   if (iv.length !== THREAD_NONCE_BYTES) throw new Error("A thread record nonce is 12 bytes.");
   const sealed = await subtle().encrypt(
@@ -217,7 +291,7 @@ export async function openThreadBody(keys, _seq, aad, ciphertext) {
     if (ciphertext.length < THREAD_NONCE_BYTES + 16) return null;
     const iv = ciphertext.subarray(0, THREAD_NONCE_BYTES);
     const sealed = ciphertext.subarray(THREAD_NONCE_BYTES);
-    const key = await subtle().importKey("raw", keys.contentKey, "AES-GCM", false, ["decrypt"]);
+    const key = await getContentCryptoKey(keys);
     const opened = await subtle().decrypt(
       { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
       key,
@@ -263,7 +337,10 @@ export async function photoKeyFor(privateSeed, planRef, stopIndex) {
     throw new Error(`A photo belongs to a 1-based plan stop, not ${stopIndex}.`);
   }
   const ref = planRef && planRef.length === 8 ? planRef : new Uint8Array(8);
-  const info = new Uint8Array([...utf8Bytes(PHOTO_INFO), ...ref, ...uint32be(stopIndex)]);
+  const info = new Uint8Array(PHOTO_INFO_BYTES.length + ref.length + 4);
+  info.set(PHOTO_INFO_BYTES, 0);
+  info.set(ref, PHOTO_INFO_BYTES.length);
+  writeUint32Be(info, PHOTO_INFO_BYTES.length + ref.length, stopIndex);
   return hkdfBytes(privateSeed, info, 32);
 }
 
@@ -319,7 +396,8 @@ export async function openPhoto(sealed, { privateSeed, planRef, stopIndex, hash 
   if (!(sealed instanceof Uint8Array) || sealed.length <= PHOTO_SEAL_OVERHEAD) {
     throw new Error("That is not a sealed photo.");
   }
-  if (toHex(photoCommitment(sealed)) !== wanted) {
+  const digest = new Uint8Array(await subtle().digest("SHA-256", sealed));
+  if (toHex(digest) !== wanted) {
     throw new Error("These bytes do not match the commitment the driver signed.");
   }
   const key = await photoKeyFor(privateSeed, planRef, stopIndex);
@@ -362,6 +440,7 @@ export function photoHashHex(hash) {
 // backdate anything and the chain no longer reproduces that value.
 
 const PHOTO_CHAIN_INFO = "pulsemesh/photo-chain/1";
+const PHOTO_CHAIN_INFO_BYTES = utf8Bytes(PHOTO_CHAIN_INFO);
 
 /** A₀: the accumulator of a run that has published no photos. */
 export const PHOTO_CHAIN_ZERO = "0".repeat(64);
@@ -382,13 +461,12 @@ export function photoChainStep(previous, stopIndex, commitment) {
   const head = photoHashBytes(previous ?? PHOTO_CHAIN_ZERO);
   const varint = [];
   pushVarint(varint, stopIndex);
-  const info = utf8Bytes(PHOTO_CHAIN_INFO);
   const commitmentBytes = photoHashBytes(commitment);
-  const message = new Uint8Array(info.length + 32 + varint.length + 32);
-  message.set(info, 0);
-  message.set(head, info.length);
-  message.set(varint, info.length + 32);
-  message.set(commitmentBytes, info.length + 32 + varint.length);
+  const message = new Uint8Array(PHOTO_CHAIN_INFO_BYTES.length + 32 + varint.length + 32);
+  message.set(PHOTO_CHAIN_INFO_BYTES, 0);
+  message.set(head, PHOTO_CHAIN_INFO_BYTES.length);
+  message.set(varint, PHOTO_CHAIN_INFO_BYTES.length + 32);
+  message.set(commitmentBytes, PHOTO_CHAIN_INFO_BYTES.length + 32 + varint.length);
   return toHex(sha256(message));
 }
 
@@ -462,7 +540,7 @@ function nativeEd25519Available() {
       try {
         const seed = new Uint8Array(32);
         const key = await subtle().importKey(
-          "pkcs8", new Uint8Array([...PKCS8_PREFIX, ...seed]), { name: "Ed25519" }, true, ["sign"]
+          "pkcs8", concatBytes(PKCS8_PREFIX, seed), { name: "Ed25519" }, true, ["sign"]
         );
         const jwk = await subtle().exportKey("jwk", key);
         const probe = utf8Bytes("pulsemesh/thread/ed25519-probe");
@@ -494,7 +572,7 @@ export async function publicKeyFromSeed(privateSeed) {
   if (!(await nativeEd25519Available())) return ed25519PublicKeyFromSeed(privateSeed);
   const key = await subtle().importKey(
     "pkcs8",
-    new Uint8Array([...PKCS8_PREFIX, ...privateSeed]),
+    concatBytes(PKCS8_PREFIX, privateSeed),
     { name: "Ed25519" },
     true,
     ["sign"]
@@ -511,7 +589,7 @@ export async function signThread(message, privateSeed) {
   if (!(await nativeEd25519Available())) return ed25519Sign(message, privateSeed);
   const key = await subtle().importKey(
     "pkcs8",
-    new Uint8Array([...PKCS8_PREFIX, ...privateSeed]),
+    concatBytes(PKCS8_PREFIX, privateSeed),
     { name: "Ed25519" },
     false,
     ["sign"]
@@ -571,7 +649,7 @@ export function nativeX25519Available() {
       try {
         const key = await subtle().importKey(
           "pkcs8",
-          new Uint8Array([...X25519_PKCS8_PREFIX, ...X25519_PROBE_PRIVATE]),
+          concatBytes(X25519_PKCS8_PREFIX, X25519_PROBE_PRIVATE),
           { name: "X25519" },
           true,
           ["deriveBits"]
@@ -595,7 +673,7 @@ export async function x25519PublicKey(privateKey) {
   if (!(await nativeX25519Available())) return x25519Base(privateKey);
   const key = await subtle().importKey(
     "pkcs8",
-    new Uint8Array([...X25519_PKCS8_PREFIX, ...privateKey]),
+    concatBytes(X25519_PKCS8_PREFIX, privateKey),
     { name: "X25519" },
     true,
     ["deriveBits"]
@@ -617,7 +695,7 @@ export async function x25519SharedSecret(privateKey, peerPublicKey) {
   if (!(await nativeX25519Available())) return x25519(privateKey, peerPublicKey);
   const key = await subtle().importKey(
     "pkcs8",
-    new Uint8Array([...X25519_PKCS8_PREFIX, ...privateKey]),
+    concatBytes(X25519_PKCS8_PREFIX, privateKey),
     { name: "X25519" },
     false,
     ["deriveBits"]
@@ -628,10 +706,22 @@ export async function x25519SharedSecret(privateKey, peerPublicKey) {
 
 // --- base64url (links travel in URL fragments) ----------------------------
 
+const BASE64_CHUNK_SIZE = 0x8000;
+
 export function bytesToBase64Url(input) {
-  let binary = "";
-  for (const byte of input) binary += String.fromCharCode(byte);
-  const base64 = typeof btoa === "function" ? btoa(binary) : Buffer.from(input).toString("base64");
+  let base64;
+  if (typeof btoa === "function") {
+    const view = input instanceof Uint8Array ? input : new Uint8Array(input);
+    const chunks = [];
+    for (let i = 0; i < view.length; i += BASE64_CHUNK_SIZE) {
+      chunks.push(String.fromCharCode.apply(null, view.subarray(i, i + BASE64_CHUNK_SIZE)));
+    }
+    base64 = btoa(chunks.join(""));
+  } else {
+    base64 = input instanceof Uint8Array
+      ? Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString("base64")
+      : Buffer.from(input).toString("base64");
+  }
   return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 

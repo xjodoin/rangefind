@@ -265,6 +265,9 @@ export function repriceDecision({
   // either live figure missing this falls back to the reported pair,
   // which errs the other way — it refuses real diversions — so a host
   // that can price both should.
+  // When both live times are Infinity (both roads closed), keep the current
+  // route instead of falling back to a static-time switch comparison.
+  if (currentLive === Infinity && candidateLive === Infinity) return blank;
   const currentUsable = !Number.isNaN(currentLive) && currentLive >= 0;
   const candidateUsable = Number.isFinite(candidateLive) && candidateLive >= 0;
   const bothLive = currentUsable && candidateUsable;
