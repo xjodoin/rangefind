@@ -12,6 +12,7 @@ const { createServer } = require("node:http");
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const { readFile, readdir, stat } = require("node:fs/promises");
+const { findRangefindBuild } = require("../builder");
 
 const PKG_DIR = path.resolve(__dirname, "..");
 const FIXTURE_DIR = path.join(PKG_DIR, "test", "fixture");
@@ -87,6 +88,10 @@ async function findHtml(dir, predicate) {
 }
 
 test("docusaurus build produces a Rangefind index, assets, tags, and is searchable", async (t) => {
+  if (!findRangefindBuild({ startDir: PKG_DIR })) {
+    t.skip("rangefind-build binary not installed");
+    return;
+  }
   // 1) Run the real Docusaurus build CLI over the fixture.
   execFileSync(DOCUSAURUS_BIN, ["build"], {
     cwd: FIXTURE_DIR,

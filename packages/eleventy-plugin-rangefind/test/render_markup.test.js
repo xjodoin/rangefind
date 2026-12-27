@@ -7,6 +7,11 @@ import {
   escapeAttr,
   KNOWN_ATTRS
 } from "../src/render_markup.js";
+import { copyRangefindAssets, hoistRangefindHeadAssets, shouldSkipHtmlFile } from "../src/builder.js";
+import { derivePrefixDefaults } from "../index.js";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 test("toKebab normalizes camelCase and snake_case", () => {
   assert.equal(toKebab("pageSize"), "page-size");
@@ -85,7 +90,70 @@ test("unknown attribute names are dropped, not invented", () => {
 });
 
 test("KNOWN_ATTRS covers the documented vocabulary", () => {
-  for (const name of ["src", "page-size", "highlight", "input-class", "mark-class", "empty-text"]) {
+  for (const name of [
+    "src", "page-size", "highlight", "input-class", "mark-class", "empty-text",
+    "suggest-text-class", "suggest-count-class"
+  ]) {
     assert.ok(KNOWN_ATTRS.has(name), `${name} recognized`);
   }
+  assert.equal(escapeAttr("a'b"), "a&#39;b");
+});
+
+test("derivePrefixDefaults honors pathPrefix", () => {
+  assert.deepEqual(derivePrefixDefaults("/docs/"), {
+    baseUrl: "/docs/",
+    src: "/docs/rangefind/",
+    assetsBase: "/docs/_rangefind"
+  });
+  assert.deepEqual(derivePrefixDefaults("/"), {
+    baseUrl: "/",
+    src: "/rangefind/",
+    assetsBase: "/_rangefind"
+  });
+});
+
+test("hoistRangefindHeadAssets moves CSS to <head> and dedupes module scripts", () => {
+  const html = [
+    "<html><head><title>x</title></head><body>",
+    '<link rel="stylesheet" href="/_rangefind/rangefind-search.css">',
+    '<script type="module" src="/_rangefind/rangefind-search.js"></script>',
+    '<link rel="stylesheet" href="/_rangefind/rangefind-search.css">',
+    '<script type="module" src="/_rangefind/rangefind-search.js"></script>',
+    "<rangefind-search></rangefind-search></body></html>"
+  ].join("\n");
+  const out = hoistRangefindHeadAssets(html);
+  const head = out.slice(0, out.indexOf("</head>"));
+  const body = out.slice(out.indexOf("<body>"));
+  assert.equal((head.match(/rangefind-search\.css/g) || []).length, 1);
+  assert.equal((head.match(/rangefind-search\.js/g) || []).length, 1);
+  assert.ok(!body.includes("rangefind-search.css"));
+  assert.ok(!body.includes("<script"));
+});
+
+test("shouldSkipHtmlFile and copyRangefindAssets behave correctly", async t => {
+  assert.equal(shouldSkipHtmlFile("404.html", ""), true);
+  assert.equal(shouldSkipHtmlFile("redir/index.html", '<meta http-equiv="refresh" content="0;url=/">'), true);
+  assert.equal(shouldSkipHtmlFile("ok/index.html", "<main>Hi</main>"), false);
+
+  const dir = await mkdtemp(join(tmpdir(), "rf-11ty-assets-"));
+  const dest = join(dir, "out");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, "rangefind-search.js"), "js");
+  await writeFile(join(dir, "rangefind-search.css"), "css");
+  await writeFile(join(dir, "rangefind_wasm.wasm"), "wasm");
+  await writeFile(join(dir, "rangefind_core.wasm"), "core");
+  const map = {
+    "rangefind/element": join(dir, "rangefind-search.js"),
+    "rangefind/element.css": join(dir, "rangefind-search.css"),
+    "rangefind/rangefind_wasm.wasm": join(dir, "rangefind_wasm.wasm"),
+    "rangefind/rangefind_core.wasm": join(dir, "rangefind_core.wasm")
+  };
+  const copied = await copyRangefindAssets({ destDir: dest, resolveFn: s => map[s] || null });
+  assert.deepEqual(copied.sort(), [
+    "rangefind-search.css",
+    "rangefind-search.js",
+    "rangefind_core.wasm",
+    "rangefind_wasm.wasm"
+  ]);
+  assert.equal(await readFile(join(dest, "rangefind_wasm.wasm"), "utf8"), "wasm");
 });

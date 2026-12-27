@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { readFile, rm, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { createSearch } from "rangefind";
+import { findRangefindBuild } from "../src/builder.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const pkgDir = resolve(testDir, "..");
@@ -76,7 +76,12 @@ async function exists(path) {
   }
 }
 
-test("astro build produces a searchable Rangefind index and client assets", async () => {
+test("astro build produces a searchable Rangefind index and client assets", async (t) => {
+  if (!findRangefindBuild({ startDir: pkgDir })) {
+    t.skip("rangefind-build binary not installed");
+    return;
+  }
+  const { createSearch } = await import("rangefind");
   await rm(distDir, { recursive: true, force: true });
 
   // 1. Real Astro build via the local CLI.
@@ -100,6 +105,10 @@ test("astro build produces a searchable Rangefind index and client assets", asyn
   assert.ok(
     await exists(join(distDir, "_rangefind", "rangefind-search.css")),
     "rangefind-search.css should exist"
+  );
+  assert.ok(
+    await exists(join(distDir, "_rangefind", "rangefind_wasm.wasm")),
+    "rangefind_wasm.wasm should exist"
   );
 
   // 4. Query the built index through the real runtime over Range requests.

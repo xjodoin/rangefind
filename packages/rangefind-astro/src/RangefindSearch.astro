@@ -1,18 +1,9 @@
 ---
-// Thin, faithful passthrough to the `<rangefind-search>` web component. All
-// behavior lives in the component itself; this only wires up the client asset
-// URLs and maps props onto the element's real attributes (see the monorepo's
-// docs/reference.md "Search UI component" section for every attribute + class
-// hook). Headless by default — the optional theme stylesheet is linked only
-// when `theme` is truthy.
-
-// The web component's real config attributes (from src/rangefind_search_element.js
-// CONFIG_ATTRS). `src` is handled explicitly below.
-const CONFIG_ATTRS = [
-  "placeholder", "page-size", "debounce", "min-length", "highlight",
-  "suggest", "router", "open-on-focus", "hotkey", "label", "empty-text",
-  "loading-text", "error-text"
-];
+// Thin passthrough to `<rangefind-search>`. Normalizes camelCase/snake_case
+// props with `toKebab`, defaults `theme = false` (matching the integration),
+// deduplicates `<link>`/`<script>` per request via `Astro.locals`, and lets
+// the `astro:build:done` pass hoist any emitted stylesheet/script into `<head>`.
+import { buildElementAttrs } from "./attrs.js";
 
 const {
   src = "/rangefind/",
@@ -22,24 +13,17 @@ const {
   ...rest
 } = Astro.props;
 
-// Build the attribute map for the custom element. Only known config attributes
-// and per-part `*-class` attributes pass through — nothing is invented.
-const attrs = { src };
-if (placeholder !== undefined && placeholder !== null) attrs.placeholder = placeholder;
-for (const [key, value] of Object.entries(rest)) {
-  if (value === undefined || value === null) continue;
-  if (!CONFIG_ATTRS.includes(key) && !/-class$/.test(key)) continue;
-  // Faithful boolean mapping: `true` -> bare attribute, `false` -> "false"
-  // (so e.g. highlight={false} actually disables it), else the string value.
-  if (value === true) attrs[key] = "";
-  else if (value === false) attrs[key] = "false";
-  else attrs[key] = String(value);
-}
-
+const attrs = buildElementAttrs({ src, placeholder, ...rest });
 const base = String(assetsBase).endsWith("/") ? assetsBase : `${assetsBase}/`;
 const scriptSrc = `${base}rangefind-search.js`;
 const styleHref = `${base}rangefind-search.css`;
+
+const seen = (Astro.locals.__rangefindAssets ??= new Set());
+const emitStyle = Boolean(theme) && !seen.has(`css:${styleHref}`);
+const emitScript = !seen.has(`js:${scriptSrc}`);
+if (emitStyle) seen.add(`css:${styleHref}`);
+if (emitScript) seen.add(`js:${scriptSrc}`);
 ---
-{theme && <link rel="stylesheet" href={styleHref} />}
-<script is:inline type="module" src={scriptSrc}></script>
+{emitStyle && <link rel="stylesheet" href={styleHref} />}
+{emitScript && <script is:inline type="module" src={scriptSrc}></script>}
 <rangefind-search {...attrs}></rangefind-search>

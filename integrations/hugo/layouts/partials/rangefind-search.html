@@ -1,47 +1,96 @@
 {{- /*
   Rangefind search box for Hugo.
 
-  Copy this file into your site at layouts/partials/rangefind-search.html,
-  then include it from any layout with:
+  Copy this file into your site at layouts/partials/rangefind-search.html.
+
+  Simple usage (renders CSS + module script once per page + search element):
 
       {{ partial "rangefind-search.html" . }}
 
-  It assumes you have vendored the search UI bundle into Hugo's static/
-  directory (Hugo copies static/ verbatim to the site root):
+  Head/body split (recommended so the stylesheet sits in <head>):
 
-      static/rangefind-search.js    (from node_modules/rangefind/dist/)
-      static/rangefind-search.css
+      {{/* In <head> of baseof.html: */}}
+      {{ partial "rangefind-search.html" (dict "page" . "part" "head" "theme" true) }}
 
-  and that you have built the index into public/rangefind (the default), i.e.
-  ran `rangefind build public` after `hugo`.
+      {{/* Anywhere in <body> (deduped via page Store/Scratch): */}}
+      {{ partial "rangefind-search.html" (dict "page" . "placeholder" "Search docs…" "hotkey" true) }}
 
-  Every URL below is passed through Hugo's `relURL` template function so it
-  respects your site's baseURL and any subpath deploy (e.g. a project served
-  from https://user.github.io/repo/). Use `absURL` instead if you specifically
-  need absolute URLs.
+  Supported dict keys:
+    page        (Page, required when using a dict for per-page deduplication)
+    part        ("all" | "head" | "element", default "all")
+    src         (index URL relative to baseURL, default "rangefind/")
+    assetsBase  (prefix for static JS/CSS/WASM assets, default "")
+    theme       (bool, default true — emit rangefind-search.css)
+    placeholder (string, default "Search the docs")
+    router      (bool, optional)
+    hotkey      (bool, optional)
+    highlight   (bool, optional — false emits highlight="false")
+    suggest     (bool or "auto", optional)
+    attrs       (map of extra attribute name -> value)
+
+  Vendor these files into Hugo's static/ directory (or static/<assetsBase>/):
+    static/rangefind-search.js
+    static/rangefind-search.css       (optional when theme is false)
+    static/rangefind_wasm.wasm
+    static/rangefind_core.wasm        (if present in your rangefind dist/)
 */ -}}
 
-{{/* The optional default theme. Delete this line if you style the component
-     yourself (it renders into light DOM, so your own CSS applies directly). */}}
-<link rel="stylesheet" href="{{ "rangefind-search.css" | relURL }}">
+{{- $page := . -}}
+{{- $opts := dict -}}
+{{- if reflect.IsMap . -}}
+  {{- $opts = . -}}
+  {{- with index . "page" -}}
+    {{- $page = . -}}
+  {{- end -}}
+{{- end -}}
 
-{{/* The Web Component bundle. It is a self-contained ES module that also
-     bundles the query runtime, so it must be loaded as type="module". */}}
-<script type="module" src="{{ "rangefind-search.js" | relURL }}"></script>
+{{- $part := default "all" (index $opts "part") -}}
+{{- $src := default "rangefind/" (index $opts "src") -}}
+{{- $assetsBase := trim (default "" (index $opts "assetsBase")) "/" -}}
+{{- $assetPrefix := cond (eq $assetsBase "") "" (printf "%s/" $assetsBase) -}}
+{{- $theme := true -}}
+{{- if isset $opts "theme" -}}
+  {{- $theme = index $opts "theme" -}}
+{{- end -}}
+{{- $placeholder := default "Search the docs" (index $opts "placeholder") -}}
 
-{{/* The custom element. `src` is the index base URL, resolved with relURL so
-     it points at public/rangefind/ under whatever baseURL/subpath you deploy
-     to. The trailing slash matters. */}}
+{{- $hasStore := and $page (reflect.IsMap $page | not) -}}
+{{- $cssKey := printf "rangefind_css_%s" $assetPrefix -}}
+{{- $jsKey := printf "rangefind_js_%s" $assetPrefix -}}
+{{- $cssEmitted := cond $hasStore (default false ($page.Store.Get $cssKey)) false -}}
+{{- $jsEmitted := cond $hasStore (default false ($page.Store.Get $jsKey)) false -}}
+
+{{- if or (eq $part "all") (eq $part "head") -}}
+  {{- if and $theme (not $cssEmitted) -}}
+<link rel="stylesheet" href="{{ printf "%srangefind-search.css" $assetPrefix | relURL }}">
+    {{- if $hasStore }}{{ $page.Store.Set $cssKey true }}{{ end -}}
+  {{- end -}}
+  {{- if not $jsEmitted -}}
+<script type="module" src="{{ printf "%srangefind-search.js" $assetPrefix | relURL }}"></script>
+    {{- if $hasStore }}{{ $page.Store.Set $jsKey true }}{{ end -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if or (eq $part "all") (eq $part "element") -}}
 <rangefind-search
-  src="{{ "rangefind/" | relURL }}"
-  placeholder="Search the docs"
-  {{/* Uncomment to sync ?q= to the URL and seed the box from it on load: */}}
-  {{/* router */}}
-
-  {{/* Per-part class hooks for Tailwind-style styling. These are the real
-       attribute names from src/element_util.js — uncomment and adjust: */}}
-  {{/* input-class="w-full rounded border px-3 py-2" */}}
-  {{/* panel-class="mt-1 rounded border bg-white shadow-lg" */}}
-  {{/* option-class="block px-3 py-2 hover:bg-gray-100" */}}
-  {{/* mark-class="bg-yellow-200" */}}
+  src="{{ $src | relURL }}"
+  placeholder="{{ $placeholder }}"
+  {{- range $flag := slice "router" "hotkey" "highlight" "suggest" -}}
+    {{- if isset $opts $flag -}}
+      {{- $val := index $opts $flag -}}
+      {{- if eq $val true }} {{ $flag }}
+      {{- else if eq $val false }} {{ $flag }}="false"
+      {{- else }} {{ $flag }}="{{ $val }}"
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- with index $opts "attrs" -}}
+    {{- range $k, $v := . -}}
+      {{- if eq $v true }} {{ $k }}
+      {{- else if eq $v false }} {{ $k }}="false"
+      {{- else if ne $v nil }} {{ $k }}="{{ $v }}"
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 ></rangefind-search>
+{{- end -}}

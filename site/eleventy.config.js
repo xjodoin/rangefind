@@ -1,21 +1,118 @@
-import { readFileSync, readdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import markdownIt from "markdown-it";
 import syntaxHighlight from "@11ty/eleventy-plugin-syntaxhighlight";
 import { renderSearchMarkup } from "../packages/eleventy-plugin-rangefind/src/render_markup.js";
-import { buildExample, copyClient } from "../scripts/build_example.mjs";
+import { copyClient } from "../scripts/build_example.mjs";
 import { extractHtml } from "./html_extract.js";
 
 const siteDir = dirname(fileURLToPath(import.meta.url));
+const repoDir = resolve(siteDir, "..");
+const EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
+const EMBEDDING_DTYPE = "q8";
+const EMBEDDING_BATCH_SIZE = 16;
+const DISPLAY_BODY_LIMIT = 600;
+const cachePath = resolve(siteDir, ".cache/embeddings.json");
 
 // GitHub Pages serves the site under /rangefind/; local dev serves at /.
 // Every internal URL goes through Eleventy's `url` filter, and the search
 // plugin gets the same prefix so the index and its assets resolve anywhere.
 const prefix = process.env.PATH_PREFIX || "/";
 
+function addHeadingIds(mdLib) {
+  const slugify = text =>
+    text.toLowerCase().trim().replace(/[^\w\s-]/gu, "").replace(/\s+/gu, "-");
+  mdLib.core.ruler.push("heading_ids", state => {
+    const seen = new Map();
+    for (let i = 0; i < state.tokens.length; i++) {
+      if (state.tokens[i].type !== "heading_open") continue;
+      const inline = state.tokens[i + 1];
+      const text = (inline?.children ?? [])
+        .filter(t => t.type === "text" || t.type === "code_inline")
+        .map(t => t.content)
+        .join("");
+      let slug = slugify(text) || "section";
+      const count = seen.get(slug) ?? 0;
+      seen.set(slug, count + 1);
+      if (count) slug = `${slug}-${count}`;
+      state.tokens[i].attrSet("id", slug);
+    }
+  });
+}
+
+function buildSiteIndex(output, docs, config) {
+  const tmp = mkdtempSync(join(dirname(output), ".rangefind-"));
+  const binaryName = process.platform === "win32" ? "rangefind-build.exe" : "rangefind-build";
+  const prebuilt = resolve(repoDir, "rust/builder/target/release", binaryName);
+  try {
+    const input = join(tmp, "docs.jsonl");
+    const configPath = join(tmp, "config.json");
+    const stagedIndex = join(tmp, "index");
+    writeFileSync(input, docs.map(doc => JSON.stringify(doc)).join("\n"));
+    writeFileSync(configPath, JSON.stringify(config));
+    if (existsSync(prebuilt)) {
+      execFileSync(prebuilt, ["--input", input, "--output", stagedIndex, "--config", configPath], {
+        stdio: "inherit"
+      });
+    } else {
+      execFileSync("cargo", [
+        "run", "--release", "--locked", "--manifest-path",
+        resolve(repoDir, "rust/builder/Cargo.toml"),
+        "--", "--input", input, "--output", stagedIndex, "--config", configPath
+      ], { stdio: "inherit" });
+    }
+    rmSync(output, { recursive: true, force: true });
+    renameSync(stagedIndex, output);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function loadEmbeddingCache() {
+  try {
+    const raw = JSON.parse(readFileSync(cachePath, "utf8"));
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEmbeddingCache(cache) {
+  mkdirSync(dirname(cachePath), { recursive: true });
+  const tmp = `${cachePath}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(cache));
+  renameSync(tmp, cachePath);
+}
+
+function embeddingKey(text) {
+  return createHash("sha256")
+    .update(`${EMBEDDING_MODEL}@${EMBEDDING_DTYPE}\n${text}`)
+    .digest("hex");
+}
+
+function stripRawTags(markdown) {
+  return markdown.replace(/\{%-?\s*(?:end)?raw\s*-?%\}/gu, "");
+}
+
 export default function (eleventyConfig) {
   eleventyConfig.addPlugin(syntaxHighlight);
+
+  // Clear stale search output before each build so deleted pages cannot linger.
+  eleventyConfig.on("eleventy.before", ({ directories }) => {
+    rmSync(resolve(directories.output, "rangefind"), { recursive: true, force: true });
+  });
 
   // Cloudflare otherwise rewrites pinned npm packages as protected email
   // links, hiding the version from readers without JavaScript.
@@ -26,54 +123,96 @@ export default function (eleventyConfig) {
     );
   });
 
-  eleventyConfig.addShortcode("rangefindSearch", args => renderSearchMarkup(args, {
-    src: prefix + "rangefind/", assetsBase: prefix + "_rangefind"
-  }));
+  // Module script is loaded once in base.njk; strip per-shortcode duplicates.
+  eleventyConfig.addShortcode("rangefindSearch", args =>
+    renderSearchMarkup(args, {
+      src: prefix + "rangefind/", assetsBase: prefix + "_rangefind"
+    }).replace(/<script\b[^>]*\bsrc="[^"]*rangefind-search\.js"[^>]*>\s*<\/script>\s*/giu, "")
+  );
+
   eleventyConfig.on("eleventy.after", async ({ directories, results }) => {
     const docs = [];
     for (const page of results) {
       if (!page.outputPath?.endsWith(".html") || ["/404.html", "/demo-events.html"].includes(page.url)) continue;
-      const { skip, title, body } = extractHtml(readFileSync(page.outputPath, "utf8"));
-      if (!skip && title) docs.push({ id: page.url, url: prefix + page.url.slice(1), title, body });
+      const { skip, title, headings, description, lang, body } = extractHtml(readFileSync(page.outputPath, "utf8"));
+      if (!skip && title) {
+        docs.push({
+          id: page.url,
+          url: prefix + page.url.slice(1),
+          title,
+          headings,
+          description,
+          lang,
+          searchBody: body,
+          body: body.slice(0, DISPLAY_BODY_LIMIT)
+        });
+      }
     }
-    const { pipeline } = await import("@huggingface/transformers");
-    const embed = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", { dtype: "q8" });
+
+    const oldCache = loadEmbeddingCache();
+    const nextCache = {};
+    const pending = [];
+    let cacheHits = 0;
+
     for (const doc of docs) {
-      const text = `${doc.title || ""}. ${String(doc.body || "").slice(0, 480)}`;
-      const output = await embed(text, { pooling: "mean", normalize: true });
-      doc.embedding = Array.from(output.data);
-      output.dispose?.();
+      const text = [doc.title, doc.description, doc.headings, doc.searchBody.slice(0, 480)]
+        .filter(Boolean)
+        .join(". ");
+      const key = embeddingKey(text);
+      const cached = oldCache[key];
+      if (Array.isArray(cached) && cached.length === 384) {
+        doc.embedding = cached;
+        nextCache[key] = cached;
+        cacheHits++;
+      } else {
+        pending.push({ doc, key, text });
+      }
     }
-    console.log(`[site] embedded ${docs.length} page(s) for semantic search`);
+
+    if (pending.length > 0) {
+      const { pipeline } = await import("@huggingface/transformers");
+      const embed = await pipeline("feature-extraction", EMBEDDING_MODEL, { dtype: EMBEDDING_DTYPE });
+      for (let i = 0; i < pending.length; i += EMBEDDING_BATCH_SIZE) {
+        const batch = pending.slice(i, i + EMBEDDING_BATCH_SIZE);
+        const output = await embed(batch.map(item => item.text), { pooling: "mean", normalize: true });
+        const rows = typeof output.tolist === "function" ? output.tolist() : null;
+        if (rows && rows.length === batch.length) {
+          for (let j = 0; j < batch.length; j++) {
+            batch[j].doc.embedding = rows[j];
+            nextCache[batch[j].key] = rows[j];
+          }
+        } else {
+          const dims = output.dims?.[output.dims.length - 1] ?? Math.round(output.data.length / batch.length);
+          for (let j = 0; j < batch.length; j++) {
+            const vec = Array.from(output.data.slice(j * dims, (j + 1) * dims));
+            batch[j].doc.embedding = vec;
+            nextCache[batch[j].key] = vec;
+          }
+        }
+        output.dispose?.();
+      }
+      saveEmbeddingCache(nextCache);
+    } else if (Object.keys(oldCache).length !== Object.keys(nextCache).length) {
+      saveEmbeddingCache(nextCache);
+    }
+
+    console.log(`[site] embedded ${docs.length} page(s) (${cacheHits} cached, ${pending.length} computed)`);
     const output = resolve(directories.output);
-    buildExample(resolve(output, "rangefind"), docs, {
-      display: ["id", "url", "title", "body"],
+    buildSiteIndex(resolve(output, "rangefind"), docs, {
+      fields: [
+        { name: "title", path: "title", weight: 4.5, b: 0.55, phrase: true },
+        { name: "headings", path: "headings", weight: 2.5, b: 0.65, phrase: true },
+        { name: "description", path: "description", weight: 2.0, b: 0.65 },
+        { name: "body", path: "searchBody", weight: 1.0, b: 0.75 }
+      ],
+      display: ["id", "url", "title", "description", "lang", "body"],
       vectors: [{ name: "embedding", path: "embedding", dims: 384 }]
     });
     copyClient(resolve(output, "_rangefind"));
   });
 
   // GitHub-style heading ids so #fragment links between docs pages resolve.
-  eleventyConfig.amendLibrary("md", mdLib => {
-    const slugify = text =>
-      text.toLowerCase().trim().replace(/[^\w\s-]/gu, "").replace(/\s+/gu, "-");
-    mdLib.core.ruler.push("heading_ids", state => {
-      const seen = new Map();
-      for (let i = 0; i < state.tokens.length; i++) {
-        if (state.tokens[i].type !== "heading_open") continue;
-        const inline = state.tokens[i + 1];
-        const text = (inline?.children ?? [])
-          .filter(t => t.type === "text" || t.type === "code_inline")
-          .map(t => t.content)
-          .join("");
-        let slug = slugify(text) || "section";
-        const count = seen.get(slug) ?? 0;
-        seen.set(slug, count + 1);
-        if (count) slug = `${slug}-${count}`;
-        state.tokens[i].attrSet("id", slug);
-      }
-    });
-  });
+  eleventyConfig.amendLibrary("md", addHeadingIds);
 
   eleventyConfig.addPassthroughCopy({ "src/assets": "assets" });
 
@@ -83,8 +222,10 @@ export default function (eleventyConfig) {
   // the repository tree instead of letting them 404 under /changelog/.
   eleventyConfig.addGlobalData("changelogHtml", () => {
     const md = markdownIt({ html: false, linkify: true });
+    addHeadingIds(md);
     const repoTree = "https://github.com/xjodoin/rangefind/tree/main/";
     const source = readFileSync(resolve(siteDir, "../CHANGELOG.md"), "utf8")
+      .replace(/\r\n?/gu, "\n")
       .replace(/^# Changelog\s*/u, ""); // the page supplies its own H1
     return md
       .render(source)
@@ -97,8 +238,10 @@ export default function (eleventyConfig) {
   // one exists.
   eleventyConfig.addGlobalData("googleMapsMigrationHtml", () => {
     const md = markdownIt({ html: false, linkify: true });
+    addHeadingIds(md);
     const repoBlob = "https://github.com/xjodoin/rangefind/blob/main/";
     const source = readFileSync(resolve(siteDir, "../docs/google-maps-migration.md"), "utf8")
+      .replace(/\r\n?/gu, "\n")
       .replace(/^# Replace Google Maps search APIs with Rangefind OSM\s*/u, "")
       .replace(/\]\(\.\.\/src\/([^)]+)\)/gu, `](${repoBlob}src/$1)`)
       .replace(/\]\(\.\.\/examples\/([^)]+)\)/gu, `](${repoBlob}examples/$1)`)
@@ -136,12 +279,13 @@ export default function (eleventyConfig) {
   eleventyConfig.addGlobalData("engines", engines);
 
   // llms-full.txt: every docs page as raw Markdown (front matter stripped,
-  // title/lede promoted to a heading), in nav order.
+  // {% raw %}/{% endraw %} removed, CRLF normalized, title/lede promoted to a
+  // heading), in nav order.
   eleventyConfig.addGlobalData("llmsFullDocs", () => {
     const dir = resolve(siteDir, "src/docs");
     const pages = [];
     for (const file of readdirSync(dir).filter(name => name.endsWith(".md")).sort()) {
-      const raw = readFileSync(resolve(dir, file), "utf8");
+      const raw = readFileSync(resolve(dir, file), "utf8").replace(/\r\n?/gu, "\n");
       const match = raw.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/u);
       if (!match) continue;
       const front = match[1];
@@ -152,7 +296,8 @@ export default function (eleventyConfig) {
       if (!version) throw new Error("Missing compatibility in " + file);
       const slug = file === "index.md" ? "" : file.replace(/\.md$/u, "/");
       const canonical = "https://rangefind.dev/docs/" + slug;
-      pages.push({ order, text: `## ${title}\n\n${version} · ${canonical}\n\n${lede ? `> ${lede}\n\n` : ""}${match[2].trim().replace("{{ benchmarkTable | safe }}", benchmarkTable)}` });
+      const body = stripRawTags(match[2]).trim().replace("{{ benchmarkTable | safe }}", benchmarkTable);
+      pages.push({ order, text: `## ${title}\n\n${version} · ${canonical}\n\n${lede ? `> ${lede}\n\n` : ""}${body}` });
     }
     return pages.sort((a, b) => a.order - b.order).map(page => page.text).join("\n\n---\n\n");
   });

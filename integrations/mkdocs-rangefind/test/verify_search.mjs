@@ -1,22 +1,13 @@
 // Proves the Rangefind index produced by the MkDocs plugin is actually
-// searchable through the real range-request runtime (not merely present on
-// disk). Serves the built site with a Range-capable static server (mirroring
-// the serveStatic helper in the repo's test/build-runtime.test.js), then runs a
-// real query and asserts the expected document comes back.
+// searchable through the `rangefind/node` runtime over HTTP Range requests.
 //
 // Usage: node verify_search.mjs <site_dir> [outputDir] [query]
 
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
-
-// Resolve the runtime from the monorepo checkout (this file lives at
-// integrations/mkdocs-rangefind/test/, so the repo root is three levels up).
-const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, "..", "..", "..");
-const { createSearch } = await import(resolve(repoRoot, "src", "runtime.js"));
+import { resolve } from "node:path";
+import { createNodeSearch } from "rangefind/node";
 
 const siteDir = process.argv[2];
 const outputDir = process.argv[3] || "rangefind";
@@ -63,8 +54,9 @@ async function serveStatic(root) {
 }
 
 const server = await serveStatic(siteDir);
+let engine;
 try {
-  const engine = await createSearch({ baseUrl: server.baseUrl });
+  engine = await createNodeSearch({ baseUrl: server.baseUrl });
   const response = await engine.search({ q: query, size: 5 });
   const results = response.results || [];
   console.log(
@@ -86,5 +78,6 @@ try {
   );
   console.log(`OK: "${query}" resolved to the About page (${match.url || match.id}).`);
 } finally {
+  engine?.close();
   await server.close();
 }

@@ -1,34 +1,59 @@
-// Semantic hybrid search for this site's own boxes — progressive
-// enhancement over the always-working lexical search.
+// Semantic hybrid search for the homepage showcase — progressive enhancement
+// over the always-working lexical search.
 //
 // The index carries a 384-dim MiniLM embedding per page (built by the
-// enrich hook in eleventy.config.js). This module lazily loads the same
-// model in the browser via transformers.js, embeds the query, and installs
-// a params transform on each <rangefind-search> so results fuse the text
-// and vector lanes (reciprocal-rank fusion).
+// eleventy.after hook in eleventy.config.js). This module lazily loads the same
+// model in the browser via @huggingface/transformers 4.x (matching
+// site/package.json), embeds the query, and installs a params transform on each
+// <rangefind-search> so results fuse the text and vector lanes (reciprocal-rank
+// fusion).
 //
-// Loading policy: the ~25 MB model is fetched only after someone focuses
-// the hero search box (clear intent, explained in its caption); it then
-// caches in the browser. The header box upgrades to hybrid automatically
-// once the model is available, and stays instant-lexical until then.
+// Pages without `.hero__demo` skip initialization completely so docs pages do
+// zero extra work.
+
+const TRANSFORMERS_CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0";
+const MODEL_ID = "Xenova/all-MiniLM-L6-v2";
 
 let embedderPromise = null;
+let ready = false;
 
-function loadEmbedder() {
+function setSemanticState(box, state) {
+  if (!box) return;
+  if (state) {
+    box.dataset.semantic = state;
+  } else {
+    delete box.dataset.semantic;
+  }
+  if (state === "loading") {
+    box.setAttribute("aria-busy", "true");
+  } else {
+    box.removeAttribute("aria-busy");
+  }
+}
+
+function loadEmbedder(indicatorBox) {
   if (!embedderPromise) {
+    if (!ready) setSemanticState(indicatorBox, "loading");
     embedderPromise = (async () => {
-      const { pipeline } = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.1");
-      return pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", { dtype: "q8" });
+      const { pipeline } = await import(TRANSFORMERS_CDN);
+      return pipeline("feature-extraction", MODEL_ID, { dtype: "q8" });
     })();
-    embedderPromise.catch(() => { embedderPromise = null; });
+    embedderPromise.then(
+      () => {
+        ready = true;
+        if (indicatorBox?.dataset.semantic === "loading") setSemanticState(indicatorBox, "on");
+      },
+      () => {
+        embedderPromise = null;
+        if (indicatorBox?.dataset.semantic === "loading") setSemanticState(indicatorBox, "");
+      }
+    );
   }
   return embedderPromise;
 }
 
-let ready = false;
-
-async function embed(q) {
-  const extractor = await loadEmbedder();
+async function embed(q, indicatorBox) {
+  const extractor = await loadEmbedder(indicatorBox);
   const output = await extractor(q, { pooling: "mean", normalize: true });
   const vector = Array.from(output.data);
   output.dispose?.();
@@ -43,21 +68,25 @@ function transformFor(box, { wait }) {
       // The hero box waits for the model (it is the showcase); other boxes
       // use it only once it's already warm, so they never stall.
       if (!wait && !ready) return params;
-      params.vector = await embed(params.q);
-      box.dataset.semantic = "on";
+      if (!ready) setSemanticState(box, "loading");
+      params.vector = await embed(params.q, box);
+      setSemanticState(box, "on");
     } catch {
       // Model unavailable (offline, blocked CDN): lexical results stand.
+      if (box.dataset.semantic === "loading") setSemanticState(box, "");
     }
     return params;
   };
 }
 
-customElements.whenDefined("rangefind-search").then(() => {
-  const hero = document.querySelector(".hero__demo rangefind-search");
-  for (const box of document.querySelectorAll("rangefind-search")) {
-    const isHero = box === hero;
-    box.searchOptions = { ...box.searchOptions, transform: transformFor(box, { wait: isHero }) };
-  }
-  // Warm the model on clear intent.
-  hero?.addEventListener("focusin", () => { loadEmbedder(); }, { once: true });
-});
+const hero = document.querySelector(".hero__demo rangefind-search");
+if (hero) {
+  customElements.whenDefined("rangefind-search").then(() => {
+    for (const box of document.querySelectorAll("rangefind-search")) {
+      const isHero = box === hero;
+      box.searchOptions = { ...box.searchOptions, transform: transformFor(box, { wait: isHero }) };
+    }
+    // Warm the model on clear intent and show immediate loading state.
+    hero.addEventListener("focusin", () => { loadEmbedder(hero); }, { once: true });
+  });
+}

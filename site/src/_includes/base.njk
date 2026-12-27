@@ -29,6 +29,7 @@
   <link rel="stylesheet" href="{{ '/assets/site.css' | url }}">
   <link rel="stylesheet" href="{{ '/_rangefind/rangefind-search.css' | url }}">
   <link rel="sitemap" href="{{ '/sitemap.xml' | url }}">
+  <script type="module" src="{{ '/_rangefind/rangefind-search.js' | url }}"></script>
   <script type="module" src="{{ '/assets/semantic.js' | url }}"></script>
   {% if site.analyticsId %}
   <script async src="https://www.googletagmanager.com/gtag/js?id={{ site.analyticsId }}"></script>
@@ -36,9 +37,13 @@
     window.dataLayer = window.dataLayer || [];
     function gtag(){dataLayer.push(arguments);}
     gtag("js", new Date());
+    let pageReferrer = "";
+    if (document.referrer) {
+      try { pageReferrer = new URL(document.referrer).origin; } catch {}
+    }
     gtag("config", "{{ site.analyticsId }}", {
       page_location: location.origin + location.pathname,
-      page_referrer: document.referrer ? new URL(document.referrer).origin : ""
+      page_referrer: pageReferrer
     });
   </script>
   <script defer src="{{ '/assets/adoption.js' | url }}"></script>

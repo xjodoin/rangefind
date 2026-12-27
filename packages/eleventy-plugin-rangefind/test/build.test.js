@@ -9,8 +9,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import Eleventy from "@11ty/eleventy";
-import { createSearch } from "rangefind";
 import eleventyConfigFn from "./fixture/eleventy.config.js";
+import { findRangefindBuild } from "../src/builder.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const inputDir = join(here, "fixture", "src");
@@ -63,6 +63,11 @@ async function exists(path) {
 }
 
 test("eleventy-plugin-rangefind: real Eleventy build produces a searchable index", async (t) => {
+  if (!findRangefindBuild({ startDir: here })) {
+    t.skip("rangefind-build binary not installed");
+    return;
+  }
+  const { createSearch } = await import("rangefind");
   const outputDir = await mkdtemp(join(tmpdir(), "eleventy-rangefind-"));
   t.after(() => rm(outputDir, { recursive: true, force: true }));
 

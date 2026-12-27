@@ -2,7 +2,7 @@
 compatibility: 1.x
 title: Search component
 lede: An accessible, dependency-free web component — the search box at the top of this page is one.
-description: The <rangefind-search> web component — every attribute, keyboard behavior, theming through CSS custom properties, and class hooks for Tailwind or custom CSS.
+description: The <rangefind-search> web component — attributes, keyboard behavior, WebAssembly asset staging, theming through CSS custom properties, and semantic hybrid hooks.
 order: 8
 ---
 
@@ -13,10 +13,19 @@ order: 8
 <rangefind-search src="/rangefind/" placeholder="Search…" hotkey></rangefind-search>
 ```
 
-Both files ship inside the npm package (`rangefind/element` and
-`rangefind/element.css`); the [plugins](../plugins/) copy them into your
-build output automatically. The stylesheet is **opt-in** — the component
-renders semantic, unstyled light DOM you can style however you like.
+Stage all four client assets from the `rangefind` package in `/_rangefind/`
+(or wherever you serve the module):
+
+- `rangefind-search.js` (`rangefind/element`)
+- `rangefind-search.css` (`rangefind/element.css`, opt-in)
+- `rangefind_wasm.mjs` (`rangefind/wasm`)
+- `rangefind_wasm.wasm` (`rangefind/rangefind_wasm.wasm`, served with `Content-Type: application/wasm`)
+
+Load `<script type="module" src="/_rangefind/rangefind-search.js"></script>`
+**once per page** (for example in your shared `<head>` layout), even when
+mounting multiple `<rangefind-search>` boxes. The stylesheet is **opt-in** —
+the component renders semantic, unstyled light DOM you can style however you
+like.
 
 ## Attributes
 
@@ -92,20 +101,19 @@ box.searchOptions = {
 };
 ```
 
-The search boxes on this site do exactly this: pages are embedded at build
-time through the Eleventy plugin's `enrich` hook, and the browser lazily
-loads the same MiniLM model to embed queries — lexical results are instant,
-and rankings upgrade to hybrid once the model is warm. Static `search`
-params (extra filters, facets) can be set the same way via
-`searchOptions.search`.
+On this site, `site/eleventy.config.js` computes batched, content-hash-cached
+MiniLM embeddings (`@huggingface/transformers` 4.x) in its `eleventy.after`
+hook, builds the index with native `rangefind-build`, and stages
+`rangefind_wasm.wasm` alongside the element script. In the browser,
+`site/src/assets/semantic.js` runs only on pages with `.hero__demo`, lazily
+loads `@huggingface/transformers@4.2.0` on focus, and sets
+`dataset.semantic` (`"loading"` while downloading, `"on"` once hybrid ranking
+is active) so CSS can display a live status indicator. Lexical results stay
+instant even if the model has not loaded or is blocked.
 
 ## In static site generators
 
-Every plugin renders this markup for you with a shortcode or component —
-`{% raw %}{% rangefindSearch %}{% endraw %}` in Eleventy,
-`<RangefindSearch />` in Astro, and the equivalents for Docusaurus and
-MkDocs. See [Plugins](../plugins/).
-
-For fully custom UIs, skip the component and drive the
-[query API](../query-api/) directly — the component is a convenience, not a
-requirement.
+See [Plugins](../plugins/) for the recommended Rangefind 2.0 native
+`rangefind-build html` workflow (and legacy 0.x plugin references such as
+`{% raw %}{% rangefindSearch %}{% endraw %}` in Eleventy). For fully custom
+UIs, skip the component and drive the [query API](../query-api/) directly.

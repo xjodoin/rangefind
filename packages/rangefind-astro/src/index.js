@@ -1,63 +1,76 @@
 // Astro integration for Rangefind.
 //
-// At `astro build` time (the `astro:build:done` hook) this crawls the built
-// static output with Rangefind's own crawler, writes the search index nested
-// under the site output so it deploys with everything else, and copies the
-// drop-in `<rangefind-search>` web component + optional theme into a public
-// assets directory. Pair it with the `RangefindSearch.astro` component.
+// Captures Astro's `base` and `site` in `astro:config:done`, builds the static
+// search index in `astro:build:done` (via native `rangefind-build html`, with
+// JS crawler fallback and content-hash incremental skipping), copies the
+// client JS/CSS + WebAssembly runtime files into `assetsDir`, and hoists /
+// deduplicates `<link rel="stylesheet">` and `<script type="module">` into
+// `<head>` in every generated HTML file.
 
-import { mkdir, copyFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { join, isAbsolute } from "node:path";
-import { buildFromCrawl } from "rangefind/crawler";
+import { isAbsolute, join, posix } from "node:path";
+import { normalizeBaseUrl } from "./attrs.js";
+import { buildIndexFromHtml, copyRangefindAssets, postProcessHtmlAssets } from "./builder.js";
 
 const NAME = "rangefind";
 
-// Resolve a client asset shipped by the `rangefind` package to a real file
-// path. `import.meta.resolve` returns a `file://` URL for a package export.
-function resolveAsset(specifier) {
-  return fileURLToPath(import.meta.resolve(specifier));
-}
-
-// Join a configured sub-path onto the build output directory. Absolute paths
-// are honored as-is; relative paths (the default) stay nested under the site.
 function resolveUnderOut(outDir, subPath) {
   return isAbsolute(subPath) ? subPath : join(outDir, subPath);
+}
+
+function joinAssetUrl(baseUrl, subDir, filename) {
+  const cleanDir = String(subDir).replace(/^\/+|\/+$/g, "");
+  if (/^https?:\/\//i.test(baseUrl)) {
+    const parsed = new URL(baseUrl);
+    if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
+    return new URL(`${cleanDir}/${filename}`, parsed).href;
+  }
+  const base = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  return posix.join(base, cleanDir, filename);
 }
 
 /**
  * @param {object} [options]
  * @param {boolean} [options.enabled=true] Set false to skip indexing entirely.
- * @param {string} [options.baseUrl="/"] URL prefix/origin for result URLs.
- * @param {string} [options.outputDir="rangefind"] Index output dir, relative to the build output (or absolute).
- * @param {string} [options.assetsDir="_rangefind"] Client-asset dir, relative to the build output (or absolute).
- * @param {object} [options.config] Rangefind config overrides merged into the crawler's generated config.
- * @param {Function|string} [options.enrich] Async function(docs) — or a path to an ES module default-exporting one —
- *   run on the crawled documents before indexing (embeddings, metadata, …).
+ * @param {boolean} [options.theme=false] Link the optional theme CSS in <head> on every page.
+ * @param {string} [options.baseUrl] URL prefix/origin for result URLs (defaults to Astro `config.base` / `config.site`).
+ * @param {string} [options.outputDir="rangefind"] Index output dir, relative to build output (or absolute).
+ * @param {string} [options.assetsDir="_rangefind"] Client-asset dir, relative to build output (or absolute).
+ * @param {object} [options.config] Rangefind builder config overrides.
+ * @param {Function|string} [options.enrich] Optional async enrichment hook or module path.
+ * @param {string} [options.builderPath] Explicit path to `rangefind-build`.
+ * @param {boolean} [options.incremental=true] Skip rebuilding when HTML content hash is unchanged.
  * @returns {import("astro").AstroIntegration}
  */
 export default function rangefindAstro(options = {}) {
   const {
     enabled = true,
-    baseUrl = "/",
+    theme = false,
+    baseUrl: explicitBaseUrl,
     outputDir = "rangefind",
     assetsDir = "_rangefind",
     config = null,
-    enrich = null
+    enrich = null,
+    builderPath = null,
+    incremental = true
   } = options;
+
+  let derivedBaseUrl = normalizeBaseUrl(explicitBaseUrl);
 
   return {
     name: NAME,
     hooks: {
+      "astro:config:done": ({ config: astroConfig }) => {
+        derivedBaseUrl = explicitBaseUrl != null
+          ? normalizeBaseUrl(explicitBaseUrl)
+          : normalizeBaseUrl(astroConfig?.base, astroConfig?.site);
+      },
+
       "astro:build:done": async ({ dir, logger }) => {
-        // `astro:build:done` only fires for `astro build`, so there is no dev
-        // mode to guard against — the `enabled` flag is the per-env opt-out.
         if (enabled === false) {
           logger.info("disabled (options.enabled === false); skipping index build");
           return;
         }
-        // `dir` may be missing on server/adapter builds that emit no static
-        // HTML output directory; skip cleanly rather than crash.
         if (!dir) {
           logger.warn("no static output directory for this build; skipping index build");
           return;
@@ -68,35 +81,32 @@ export default function rangefindAstro(options = {}) {
         const assetsOut = resolveUnderOut(outDir, assetsDir);
 
         try {
-          const result = await buildFromCrawl({
+          const result = await buildIndexFromHtml({
             root: outDir,
-            scanDir: outDir,
             output: indexOut,
-            baseUrl,
+            baseUrl: derivedBaseUrl,
             config,
-            enrich
+            enrich,
+            excludeDirs: [indexOut, assetsOut],
+            builderPath,
+            incremental
           });
-          logger.info(
-            `indexed ${result.docs} doc(s) from ${result.files} file(s) -> ${indexOut}`
-          );
+          if (result.skipped) {
+            logger.info(`index unchanged (hash ${result.hash.slice(0, 8)}); skipping rebuild`);
+          } else {
+            logger.info(`indexed ${result.docs} doc(s) from ${result.files} file(s) -> ${indexOut}`);
+          }
         } catch (error) {
-          // A site with no indexable HTML (e.g. crawler throws) should fail the
-          // build loudly — the developer added this integration on purpose.
           logger.error(`index build failed: ${error?.message || error}`);
           throw error;
         }
 
-        // Copy the client assets so `<rangefind-search>` can load them.
-        await mkdir(assetsOut, { recursive: true });
-        await copyFile(
-          resolveAsset("rangefind/element"),
-          join(assetsOut, "rangefind-search.js")
-        );
-        await copyFile(
-          resolveAsset("rangefind/element.css"),
-          join(assetsOut, "rangefind-search.css")
-        );
-        logger.info(`copied search component assets -> ${assetsOut}`);
+        const copied = await copyRangefindAssets({ destDir: assetsOut, includeCss: true });
+        logger.info(`copied search assets (${copied.join(", ")}) -> ${assetsOut}`);
+
+        const cssHref = joinAssetUrl(derivedBaseUrl, assetsDir, "rangefind-search.css");
+        const jsHref = joinAssetUrl(derivedBaseUrl, assetsDir, "rangefind-search.js");
+        await postProcessHtmlAssets(outDir, { cssHref, jsHref, forceCss: Boolean(theme) });
       }
     }
   };

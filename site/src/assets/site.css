@@ -13,7 +13,7 @@
 @font-face {
   font-family: "Martian Mono";
   src: url("./fonts/martian-mono-400-latin.woff2") format("woff2");
-  font-weight: 400 700;
+  font-weight: 400;
   font-display: swap;
 }
 
@@ -209,6 +209,43 @@ pre code { background: none; padding: 0; font-size: inherit; color: inherit; }
   --rf-mark-fg: var(--ink);
   --rf-radius: 8px;
   font-size: 0.92rem;
+}
+
+rangefind-search[data-semantic="loading"],
+rangefind-search[data-semantic="on"] {
+  display: block;
+  position: relative;
+}
+rangefind-search[data-semantic="loading"]::after,
+rangefind-search[data-semantic="on"]::after {
+  display: inline-block;
+  margin-top: 0.45rem;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+  padding: 0.2rem 0.48rem;
+  border-radius: 999px;
+}
+rangefind-search[data-semantic="loading"]::after {
+  content: "Loading semantic model…";
+  color: var(--marker);
+  background: color-mix(in srgb, var(--marker) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--marker) 38%, transparent);
+}
+rangefind-search[data-semantic="on"]::after {
+  content: "Semantic hybrid active";
+  color: var(--pine-bright);
+  background: color-mix(in srgb, var(--pine-bright) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pine-bright) 38%, transparent);
+}
+.site-header__search rangefind-search[data-semantic="on"]::after,
+.site-header__search rangefind-search[data-semantic="loading"]::after {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 2px);
+  margin-top: 0;
+  pointer-events: none;
 }
 
 /* ---------- landing ---------- */

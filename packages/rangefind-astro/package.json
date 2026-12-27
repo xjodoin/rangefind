@@ -1,6 +1,6 @@
 {
   "name": "rangefind-astro",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Astro integration for Rangefind — builds a static search index at `astro build` time and ships a drop-in search component.",
   "type": "module",
   "license": "MIT",
@@ -26,10 +26,10 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/build.test.js"
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
-    "rangefind": "^0.3.0"
+    "rangefind": "^1.7.1 || ^2.0.0"
   },
   "peerDependencies": {
     "astro": ">=4.0.0"

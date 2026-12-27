@@ -1,12 +1,11 @@
 // End-to-end check for the Hugo recipe.
 //
 // Assumes the fixture has already been built:
-//   hugo                                  # -> public/
-//   node ../../../bin/rangefind.js build public   # -> public/rangefind/
+//   hugo --minify
+//   rangefind-build html --input public --output public/rangefind --base-url /
 //
-// This test serves public/ with a Range-capable static server (mirroring the
-// serveStatic helper in test/build-runtime.test.js), loads the index through
-// the real runtime, and asserts the rare word "xylophone" returns the second
+// Serves public/ with a Range-capable static server, loads the index through
+// `rangefind/node`, and asserts the rare word "xylophone" returns the second
 // post and only the second post.
 
 import assert from "node:assert/strict";
@@ -15,7 +14,7 @@ import { readFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { createSearch } from "../../../src/runtime.js";
+import { createNodeSearch } from "rangefind/node";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const publicDir = resolve(here, "public");
@@ -63,12 +62,14 @@ test("Hugo-built site is searchable through the Rangefind runtime", async () => 
   assert.ok(manifest.total >= 2, `expected total >= 2, got ${manifest.total}`);
 
   const server = await serveStatic(publicDir);
+  let engine;
   try {
-    const engine = await createSearch({ baseUrl: server.baseUrl });
+    engine = await createNodeSearch({ baseUrl: server.baseUrl });
     const { results } = await engine.search({ q: "xylophone" });
     assert.equal(results.length, 1, "xylophone should match exactly one page");
     assert.match(results[0].url, /second/, `expected the second post, got ${results[0].url}`);
   } finally {
+    engine?.close();
     await server.close();
   }
 });

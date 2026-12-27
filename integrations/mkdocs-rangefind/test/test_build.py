@@ -1,22 +1,33 @@
-"""End-to-end test for the mkdocs-rangefind plugin.
-
-Runs a real `mkdocs build` against a fixture site, then asserts that the
-Rangefind index and widget assets were produced and the widget tags injected.
-Finally it runs a companion Node script that serves the built site over a
-Range-capable HTTP server and queries the real runtime, proving the index is
-searchable.
-"""
+"""Unit and end-to-end tests for the mkdocs-rangefind plugin."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+PKG_ROOT = os.path.abspath(os.path.join(HERE, ".."))
+SRC_DIR = os.path.join(PKG_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import mkdocs_rangefind
+from mkdocs_rangefind.plugin import (
+    RangefindPlugin,
+    _attr,
+    _compute_build_hash,
+    _find_rangefind_build,
+    _inject_body_end,
+    _inject_head,
+    _resolve_assets_with_node,
+    _should_skip_html,
+)
+
 FIXTURE = os.path.join(HERE, "fixture")
-# integrations/mkdocs-rangefind/test -> repo root is three levels up.
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 SITE_DIR = os.path.join(FIXTURE, "site")
 
@@ -32,24 +43,87 @@ def _link(target, link_path):
     os.symlink(target, link_path)
 
 
+class RangefindMkDocsUnitTest(unittest.TestCase):
+    def test_version_matches_pyproject(self):
+        with open(os.path.join(PKG_ROOT, "pyproject.toml"), encoding="utf-8") as fh:
+            match = re.search(r'^version\s*=\s*"([^"]+)"', fh.read(), re.MULTILINE)
+        self.assertIsNotNone(match)
+        self.assertEqual(mkdocs_rangefind.__version__, match.group(1))
+
+    def test_attr_escapes_all_html_chars(self):
+        self.assertEqual(_attr("""a&b"c'd<e>f"""), "a&amp;b&quot;c&#39;d&lt;e&gt;f")
+
+    def test_render_element_preserves_false_booleans(self):
+        plugin = RangefindPlugin()
+        plugin.config = {
+            "placeholder": "Find",
+            "element_attributes": {"highlight": False, "hotkey": True, "empty": None},
+        }
+        el = plugin._render_element("/rangefind/")
+        self.assertIn('highlight="false"', el)
+        self.assertIn(" hotkey", el)
+        self.assertNotIn("empty=", el)
+
+    def test_safe_html_injection_skips_comments_script_and_pre(self):
+        html = (
+            "<html><head><title>x</title>"
+            "<script>const s = '</head></body>';</script>"
+            "</head><body>"
+            "<!-- </body> -->"
+            "<pre><code></body></code></pre>"
+            "</body></html>"
+        )
+        with_head = _inject_head(html, '<link rel="stylesheet" href="rf.css">')
+        self.assertLess(with_head.index('href="rf.css"'), with_head.rindex("</head>"))
+        self.assertGreater(with_head.index('href="rf.css"'), with_head.index("</script>"))
+
+        with_body = _inject_body_end(html, "<rangefind-search></rangefind-search>")
+        self.assertTrue(with_body.endswith("<rangefind-search></rangefind-search>\n</body></html>"))
+
+        plugin = RangefindPlugin()
+        plugin.config = {"selector": '<div id="s">', "element_attributes": {}, "placeholder": "Search"}
+        sel_html = '<html><body><pre><div id="s"></pre><div id="s"></div></body></html>'
+        injected = plugin._inject_element(sel_html, "<rangefind-search></rangefind-search>")
+        self.assertIn('<pre><div id="s"></pre>', injected)
+        self.assertIn('<div id="s">\n<rangefind-search></rangefind-search></div>', injected)
+
+    def test_resolve_assets_single_call_and_skip_css_when_theme_false(self):
+        no_css = _resolve_assets_with_node(node_bin="node", project_dir=REPO_ROOT, include_css=False)
+        self.assertTrue(os.path.isfile(no_css["js"]))
+        self.assertIsNone(no_css["css"])
+        self.assertTrue(os.path.isfile(no_css["wasm"]))
+
+        with_css = _resolve_assets_with_node(node_bin="node", project_dir=REPO_ROOT, include_css=True)
+        self.assertTrue(os.path.isfile(with_css["css"]))
+
+    def test_should_skip_html_and_build_hash(self):
+        self.assertTrue(_should_skip_html("404.html", ""))
+        self.assertTrue(_should_skip_html("old/index.html", '<meta http-equiv="refresh" content="0;url=/new/">'))
+        self.assertTrue(_should_skip_html("skip/index.html", "<body data-rangefind-ignore></body>"))
+        self.assertFalse(_should_skip_html("guide/index.html", "<main>OK</main>"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            idx = os.path.join(tmp, "index.html")
+            with open(idx, "w", encoding="utf-8") as fh:
+                fh.write("<h1>v1</h1>")
+            h1 = _compute_build_hash(tmp, [], "/")
+            with open(idx, "w", encoding="utf-8") as fh:
+                fh.write("<h1>v2</h1>")
+            h2 = _compute_build_hash(tmp, [], "/")
+            self.assertNotEqual(h1, h2)
+
+
+@unittest.skipUnless(_find_rangefind_build(start_dir=REPO_ROOT), "rangefind-build binary not installed")
 class RangefindMkDocsBuildTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Make the local repo checkout resolvable as the `rangefind` npm package
-        # from the fixture dir, so `npx rangefind` and Node's require.resolve
-        # work offline (mirrors what `npm install rangefind` would produce).
         node_modules = os.path.join(FIXTURE, "node_modules")
-        os.makedirs(os.path.join(node_modules, ".bin"), exist_ok=True)
+        os.makedirs(node_modules, exist_ok=True)
         _link(REPO_ROOT, os.path.join(node_modules, "rangefind"))
-        _link(
-            os.path.join("..", "rangefind", "bin", "rangefind.js"),
-            os.path.join(node_modules, ".bin", "rangefind"),
-        )
 
         if os.path.isdir(SITE_DIR):
             shutil.rmtree(SITE_DIR)
 
-        # Run the real MkDocs build from within the venv.
         result = subprocess.run(
             [sys.executable, "-m", "mkdocs", "build", "--strict"],
             cwd=FIXTURE,
@@ -80,6 +154,7 @@ class RangefindMkDocsBuildTest(unittest.TestCase):
         assets = os.path.join(SITE_DIR, "_rangefind")
         self.assertTrue(os.path.isfile(os.path.join(assets, "rangefind-search.js")))
         self.assertTrue(os.path.isfile(os.path.join(assets, "rangefind-search.css")))
+        self.assertTrue(os.path.isfile(os.path.join(assets, "rangefind_wasm.wasm")))
 
     def test_page_html_has_injected_tags(self):
         index_html = os.path.join(SITE_DIR, "index.html")
@@ -88,12 +163,9 @@ class RangefindMkDocsBuildTest(unittest.TestCase):
         self.assertIn('<script type="module"', html)
         self.assertIn("rangefind-search.js", html)
         self.assertIn("<rangefind-search", html)
-        # theme: true in the fixture -> stylesheet link injected too.
         self.assertIn("rangefind-search.css", html)
 
     def test_nested_relative_paths(self):
-        # The About page lives at site/about/index.html (use_directory_urls),
-        # so its asset references must be one level up.
         about_html = os.path.join(SITE_DIR, "about", "index.html")
         with open(about_html, encoding="utf-8") as handle:
             html = handle.read()

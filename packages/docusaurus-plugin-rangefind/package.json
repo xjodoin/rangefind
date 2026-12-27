@@ -1,6 +1,6 @@
 {
   "name": "docusaurus-plugin-rangefind",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Docusaurus plugin that indexes your built site with Rangefind (static search over HTTP Range requests, no server) and injects the drop-in <rangefind-search> web component.",
   "license": "MIT",
   "author": "Xavier Jodoin <xavier@jodoin.me> (https://xavierjodoin.com/)",
@@ -15,6 +15,7 @@
   "main": "index.js",
   "files": [
     "index.js",
+    "builder.js",
     "README.md"
   ],
   "scripts": {
@@ -24,7 +25,7 @@
     "@docusaurus/core": ">=3.0.0"
   },
   "dependencies": {
-    "rangefind": "^0.3.0"
+    "rangefind": "^1.7.1 || ^2.0.0"
   },
   "devDependencies": {
     "@docusaurus/core": "^3",

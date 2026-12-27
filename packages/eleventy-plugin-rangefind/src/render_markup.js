@@ -19,7 +19,7 @@ export const PART_CLASS_ATTRS = [
   "root-class", "input-class", "panel-class", "list-class", "option-class",
   "option-title-class", "option-snippet-class", "option-url-class",
   "empty-class", "status-class", "suggest-class", "suggest-item-class",
-  "mark-class"
+  "suggest-text-class", "suggest-count-class", "mark-class"
 ];
 
 export const KNOWN_ATTRS = new Set([...CONFIG_ATTRS, ...PART_CLASS_ATTRS]);
@@ -42,7 +42,8 @@ export function escapeAttr(value) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // Escape a value for use in an unquoted URL-ish attribute (src/href). Same as
