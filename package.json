@@ -49,19 +49,29 @@
       "types": "./types/osm.d.ts",
       "default": "./dist/osm.mjs"
     },
-    "./element": "./dist/rangefind-search.js",
+    "./element": {
+      "types": "./types/element.d.ts",
+      "default": "./dist/rangefind-search.js"
+    },
     "./element.css": "./dist/rangefind-search.css",
+    "./core": {
+      "types": "./types/wasm.d.ts",
+      "default": "./dist/rangefind_core.wasm"
+    },
     "./rangefind_wasm.wasm": "./dist/rangefind_wasm.wasm",
+    "./rangefind_core.wasm": "./dist/rangefind_core.wasm",
     "./package.json": "./package.json"
   },
   "files": [
     "dist/rangefind_wasm.wasm",
+    "dist/rangefind_core.wasm",
     "dist/rangefind_wasm.mjs",
     "dist/osm.mjs",
     "dist/rangefind-search.css",
     "dist/rangefind-search.js",
     "types/wasm.d.ts",
     "types/osm.d.ts",
+    "types/element.d.ts",
     "MIGRATION.md",
     "LICENSE",
     "README.md"

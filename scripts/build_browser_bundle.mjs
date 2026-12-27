@@ -13,5 +13,12 @@ await build({
     "pulsemesh-threads.browser": "examples/osm-geo/clients/pulsemesh/threads.js",
     "qr.browser": "examples/osm-geo/clients/qr.js"
   },
-  outdir, bundle: true, format: "esm", platform: "browser", target: "es2022", legalComments: "none"
+  outdir,
+  bundle: true,
+  minify: true,
+  treeShaking: true,
+  format: "esm",
+  platform: "browser",
+  target: "es2022",
+  legalComments: "none"
 });

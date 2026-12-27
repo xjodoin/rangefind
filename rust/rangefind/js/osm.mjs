@@ -1,37 +1,33 @@
 // All queries, ranking, directory lookups and geospatial calculations run in Rust.
-import { syncRust, loadRangefindWasm } from "./rangefind_wasm.mjs";
+import {
+  syncRust,
+  loadRangefindWasm,
+  prepareRouteHandle,
+  matchPointToRouteBinary,
+  openPlacesBytes
+} from "./rangefind_wasm.mjs";
 
 export const searchOsmQuery = (engine, params = {}) => engine.osm.search(params);
 export const suggestOsmQuery = (engine, params = {}) => engine.osm.suggest(params);
 export const reverseGeocodeOsm = (engine, params = {}) => engine.osm.reverseGeocode(params);
 export const resolveOsmSuggestion = (engine, item) => engine.osm.resolveSuggestion(item);
 export const hydrateOsmDetails = (engine, rows) => engine.osm.hydrateDetails(rows);
-export async function hydrateOsmSuggestions(engine, suggestions) {
-  await engine.osm.hydrateSuggestions(suggestions);
+export function hydrateOsmSuggestions(engine, suggestions) {
+  return engine.osm.hydrateSuggestions(suggestions);
 }
 
 export function decodePolyline(value, precision = 5) {
   return syncRust("geo.decodePolyline", { value: String(value || ""), precision });
 }
 
-// The Rust session holds one route. A switch (or a cloned model) sends its
-// points again. Steady GPS updates pass only the new fix across the ABI.
-let activeRoute;
+// Each prepared route gets an opaque Rust handle stored in a WeakMap so
+// interleaved GPS updates across multiple routes never go stale and bypass JSON.
 export function prepareRoute(route, options = {}) {
-  activeRoute = syncRust("geo.prepareRoute", { route, options });
-  return activeRoute;
+  return prepareRouteHandle(route, options);
 }
 
 export function matchPointToRoute(prepared, lat, lon) {
-  const point = { lat, lon };
-  if (prepared !== activeRoute) {
-    point.points = prepared.points;
-    point.corridorMeters = prepared.corridorMeters;
-    activeRoute = undefined;
-  }
-  const result = syncRust("geo.matchPointToRoute", point);
-  activeRoute = prepared;
-  return result;
+  return matchPointToRouteBinary(prepared, lat, lon);
 }
 
 export const normalizeResource = input => syncRust("resource.normalize", { input });
@@ -42,9 +38,14 @@ export const searchResourceIndex = (index, input, options = {}) =>
 let nextHandle = 1;
 const release = handle => syncRust("places.close", { handle });
 const registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(release) : null;
+
 export function createOsmPlaceIndex(index, aliases = {}) {
   const handle = nextHandle++;
-  syncRust("places.open", { handle, index, aliases });
+  if (index instanceof Uint8Array) {
+    openPlacesBytes(handle, index, aliases);
+  } else {
+    syncRust("places.open", { handle, index, aliases });
+  }
   const lookup = (input, size = 5) => syncRust("places.lookup", { handle, input, size });
   lookup.close = () => {
     registry?.unregister(lookup);
@@ -58,9 +59,9 @@ export async function openOsmPlaceIndex(url, aliases) {
   await loadRangefindWasm();
   const response = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
   if (!response.ok) throw new Error("Place index unavailable");
-  return createOsmPlaceIndex(await response.json(), aliases);
+  // Pass raw UTF-8 JSON bytes straight to Rust — skip JS parse & re-stringify.
+  return createOsmPlaceIndex(new Uint8Array(await response.arrayBuffer()), aliases);
 }
-
 
 // Configuration and the place cache are per engine.
 export async function createRangefindMapsAdapter(engine, { defaults = {} } = {}) {

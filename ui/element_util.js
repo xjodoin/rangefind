@@ -1,17 +1,18 @@
 // Pure, DOM-free helpers for <rangefind-search>. Kept separate from the custom
-// element so the branching logic (attribute parsing, class merging, highlight
-// segmentation, snippet selection, keyboard navigation) is unit-testable under
-// plain `node --test` without a DOM shim.
+// element so the branching logic (attribute parsing, class merging, safe URL
+// validation, highlight segmentation, client highlighting, snippet selection,
+// keyboard navigation) is unit-testable under plain `node --test`.
 
 // Namespaced class hooks for every rendered part. Light DOM means the host
 // page's CSS (Tailwind, global stylesheets, the optional theme) applies
-// directly, and these stable hooks give authors something to target. The keys
-// are the camelCase part names used by the `.classNames` JS property; the
-// values are the BEM-ish classes always present on the element.
+// directly, and these stable hooks give authors something to target.
 export const PART_HOOKS = {
   root: "rf-search",
+  field: "rf-search__field",
   input: "rf-search__input",
+  clear: "rf-search__clear",
   panel: "rf-search__panel",
+  listbox: "rf-search__listbox",
   list: "rf-search__list",
   option: "rf-search__option",
   optionTitle: "rf-search__option-title",
@@ -26,12 +27,13 @@ export const PART_HOOKS = {
   mark: "rf-search__mark"
 };
 
-// The HTML attribute that injects extra classes onto each part, e.g.
-// `input-class="w-full border rounded"`. Applied additively on top of the hook.
 export const PART_CLASS_ATTRS = {
   root: "root-class",
+  field: "field-class",
   input: "input-class",
+  clear: "clear-class",
   panel: "panel-class",
+  listbox: "listbox-class",
   list: "list-class",
   option: "option-class",
   optionTitle: "option-title-class",
@@ -46,15 +48,35 @@ export const PART_CLASS_ATTRS = {
   mark: "mark-class"
 };
 
-// Fields probed (in order) when choosing a result's snippet / title. The first
-// present string field wins; the index's actual display fields decide what is
-// available (crawler indexes commonly expose `excerpt`/`body`, the basic
-// example exposes `body`).
 export const SNIPPET_FIELDS = ["excerpt", "summary", "description", "body", "content", "text", "snippet"];
 export const TITLE_FIELDS = ["title", "name", "heading", "label"];
 
-// Splits every part on whitespace, keeps first occurrence, drops duplicates.
-// The hook class is passed first so it is always present and always leads.
+/**
+ * Strictly validate a link target before writing it to `href`.
+ * Allows only `http:`, `https:`, and safe relative URLs starting with `/`,
+ * `./`, `../`, `#`, or `?`. Blocks `javascript:`, `data:`, `vbscript:`,
+ * control-character tricks, backslashes, and protocol-relative (`//`) spoofs.
+ */
+export function safeHref(url) {
+  const value = String(url ?? "").trim();
+  if (!value) return null;
+  // Reject ASCII control characters (tabs/newlines can obfuscate schemes).
+  if (/[\u0000-\u001F\u007F]/u.test(value)) return null;
+  // Reject protocol-relative and backslash-spoofed URLs (`//evil`, `/\evil`, `\\evil`).
+  if (value.startsWith("//") || value.startsWith("/\\") || value.startsWith("\\\\")) return null;
+  if (value.startsWith("/") || value.startsWith("./") || value.startsWith("../") ||
+      value.startsWith("#") || value.startsWith("?")) {
+    return value;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return value;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function mergeClassNames(...parts) {
   const seen = new Set();
   const out = [];
@@ -69,8 +91,6 @@ export function mergeClassNames(...parts) {
   return out.join(" ");
 }
 
-// Final class string for a part: namespaced hook + `*-class` attribute value +
-// `.classNames[part]`, merged and de-duplicated with the hook leading.
 export function partClass(part, { attrs = {}, classNames = {} } = {}) {
   const hook = PART_HOOKS[part];
   if (!hook) return "";
@@ -79,10 +99,6 @@ export function partClass(part, { attrs = {}, classNames = {} } = {}) {
   return mergeClassNames(hook, fromAttr, classNames[part]);
 }
 
-// Boolean attribute parsing. Absent → fallback; a bare attribute (`highlight`)
-// or truthy token → true; `false`/`0`/`off`/`no` → false. This is what makes
-// `highlight="false"` turn highlighting off while `highlight` alone leaves the
-// default on.
 export function parseBoolAttr(value, fallback = false) {
   if (value == null) return fallback;
   const v = String(value).trim().toLowerCase();
@@ -92,7 +108,6 @@ export function parseBoolAttr(value, fallback = false) {
   return fallback;
 }
 
-// Integer attribute parsing with a clamp. Blank/absent/non-numeric → fallback.
 export function parseIntAttr(value, fallback, { min = -Infinity, max = Infinity } = {}) {
   if (value == null || String(value).trim() === "") return fallback;
   const n = Math.floor(Number(value));
@@ -100,10 +115,6 @@ export function parseIntAttr(value, fallback, { min = -Infinity, max = Infinity 
   return Math.min(max, Math.max(min, n));
 }
 
-// The `suggest` attribute is tri-state: "auto" (default) enables autocomplete
-// only when the index actually ships an authority autocomplete lexicon;
-// explicit true/false
-// force it on/off.
 export function parseSuggestAttr(value) {
   if (value == null) return "auto";
   const v = String(value).trim().toLowerCase();
@@ -113,9 +124,6 @@ export function parseSuggestAttr(value) {
   return "auto";
 }
 
-// Resolves the full attribute map into a normalized config object. `attrs` is a
-// plain name→value map (values are strings, or null when the attribute is
-// absent), so this stays testable without an Element.
 export function resolveConfig(attrs = {}) {
   const get = name => (name in attrs ? attrs[name] : null);
   return {
@@ -136,13 +144,6 @@ export function resolveConfig(attrs = {}) {
   };
 }
 
-// Turns a highlight `{ text, ranges }` into an ordered list of
-// `{ text, mark }` segments the renderer converts to text nodes and <mark>
-// elements. Ranges are sanitized: non-arrays and NaN dropped, offsets clamped
-// to the text bounds, empty/reversed ranges removed, then sorted and merged so
-// overlapping or out-of-order ranges produce clean, non-nested marks. Because
-// only slices of the original text are emitted (never markup), the caller can
-// render them as text and no HTML injection is possible.
 export function buildHighlightSegments(highlight) {
   const text = typeof highlight?.text === "string" ? highlight.text : "";
   if (!text) return [];
@@ -177,8 +178,89 @@ export function buildHighlightSegments(highlight) {
   return segments;
 }
 
-// Word-boundary truncation with an ellipsis, used for plain (un-highlighted)
-// snippet fallbacks.
+function foldWord(raw) {
+  let out = "";
+  for (const ch of raw.normalize("NFKD").toLowerCase()) {
+    if (ch >= "\u0300" && ch <= "\u036f") continue;
+    if (ch === "œ") out += "oe";
+    else if (ch === "æ") out += "ae";
+    else if (ch === "ß") out += "ss";
+    else if (ch === "ø") out += "o";
+    else if (ch === "đ") out += "d";
+    else if (ch === "ł") out += "l";
+    else if (ch === "ı") out += "i";
+    else out += ch;
+  }
+  return out;
+}
+
+/**
+ * Compute lightweight `{ text, ranges }` highlights client-side so `<mark>`
+ * rendering works even when the compact zero-WASM fast path omits `highlight`
+ * on the request. Never emits HTML markup.
+ */
+export function computeHighlight(rawText, query, maxLength = 200) {
+  const text = typeof rawText === "string" ? rawText : "";
+  const q = typeof query === "string" ? query : "";
+  if (!text || !q.trim()) return null;
+  const queryTerms = [];
+  const qRe = /[\p{L}\p{N}]+/gu;
+  let m;
+  while ((m = qRe.exec(q)) !== null) {
+    const folded = foldWord(m[0]);
+    if (folded) queryTerms.push(folded);
+  }
+  if (!queryTerms.length) return null;
+  const exact = new Set(queryTerms);
+  const hits = [];
+  const wRe = /[\p{L}\p{N}]+/gu;
+  while ((m = wRe.exec(text)) !== null) {
+    const folded = foldWord(m[0]);
+    if (!folded) continue;
+    let matched = exact.has(folded);
+    if (!matched && folded.length >= 3) {
+      for (const term of queryTerms) {
+        if (term.length >= 3 && (folded.startsWith(term) || (term.length >= 4 && folded.length >= 4 && term.startsWith(folded)))) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) hits.push([m.index, m.index + m[0].length]);
+  }
+  if (!hits.length) return null;
+
+  let start = 0;
+  let end = text.length;
+  if (text.length > maxLength) {
+    const first = hits[0][0];
+    start = Math.max(0, first - Math.floor(maxLength * 0.3));
+    if (start > 0) {
+      const space = text.indexOf(" ", start);
+      if (space >= 0 && space < first) start = space + 1;
+    }
+    end = Math.min(text.length, start + maxLength);
+    if (end < text.length) {
+      const space = text.lastIndexOf(" ", end);
+      if (space > first) end = space;
+    }
+  }
+  const ranges = [];
+  for (const [s, e] of hits) {
+    if (e <= start || s >= end) continue;
+    ranges.push([Math.max(0, s - start), Math.min(end - start, e - start)]);
+  }
+  if (!ranges.length) return null;
+  let slice = text.slice(start, end);
+  let shift = 0;
+  if (start > 0) {
+    slice = `…${slice}`;
+    shift = 1;
+  }
+  if (end < text.length) slice += "…";
+  return { text: slice, ranges: shift ? ranges.map(([a, b]) => [a + shift, b + shift]) : ranges };
+}
+
 export function truncate(text, maxLength = 200) {
   const s = String(text ?? "");
   if (s.length <= maxLength) return s;
@@ -188,7 +270,6 @@ export function truncate(text, maxLength = 200) {
   return `${cut.replace(/[\s,.;:!?–—-]+$/u, "")}…`;
 }
 
-// Picks the field to show as the option title.
 export function pickTitleField(result, preferred = TITLE_FIELDS) {
   for (const field of preferred) {
     if (typeof result?.[field] === "string" && result[field]) return field;
@@ -196,11 +277,7 @@ export function pickTitleField(result, preferred = TITLE_FIELDS) {
   return null;
 }
 
-// Chooses the snippet to render under an option title. Prefers a highlighted
-// non-title field (so the matched terms show), in `preferred` order and then
-// any other highlighted field; otherwise falls back to a plain display string
-// field, truncated. Returns `{ field, text, ranges, highlighted }` or null.
-export function pickSnippet(result, { titleField = null, preferred = SNIPPET_FIELDS, maxLength = 200 } = {}) {
+export function pickSnippet(result, { titleField = null, preferred = SNIPPET_FIELDS, maxLength = 200, query = "" } = {}) {
   const highlights = result?.highlights && typeof result.highlights === "object" ? result.highlights : {};
   const highlightOrder = [...preferred, ...Object.keys(highlights)];
   const seen = new Set();
@@ -216,16 +293,16 @@ export function pickSnippet(result, { titleField = null, preferred = SNIPPET_FIE
     if (field === titleField) continue;
     const value = result?.[field];
     if (typeof value === "string" && value) {
+      if (query) {
+        const clientHit = computeHighlight(value, query, maxLength);
+        if (clientHit) return { field, ...clientHit, highlighted: true };
+      }
       return { field, text: truncate(value, maxLength), ranges: [], highlighted: false };
     }
   }
   return null;
 }
 
-// Keyboard navigation reducer for the listbox. Given the current `active`
-// option index, option `count`, and whether the panel is `open`, returns the
-// next `{ active, open }`. ArrowDown/Up wrap; Home/End jump; Escape closes and
-// clears the active option; an empty list can only close.
 export function reduceNav(state, key) {
   const count = Math.max(0, Math.floor(Number(state?.count) || 0));
   const open = Boolean(state?.open);

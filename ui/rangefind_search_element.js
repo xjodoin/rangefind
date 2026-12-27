@@ -1,18 +1,17 @@
 // <rangefind-search> — a drop-in, framework-agnostic search box.
 //
-// Design intent: integrate cleanly with TailwindCSS and any other CSS
-// framework. To do that the element renders into its **light DOM** (no shadow
-// root), so the host page's utility classes and global CSS apply directly, and
-// ships **no visual styling** of its own — it provides structure, behavior, and
-// the WAI-ARIA combobox pattern only. Authors style it with namespaced hook
-// classes (rf-search__*), per-part `*-class` attributes, the `.classNames`
-// property, and/or the optional `rangefind-search.css` theme.
+// Light DOM + headless: renders into the host page's DOM with no visual CSS
+// injected so TailwindCSS or any stylesheet applies directly. Implements the
+// WAI-ARIA 1.2 combobox pattern (single `role="listbox"` containing labeled
+// `role="group"` sections).
 
 import { createSearch } from "../rust/rangefind/js/rangefind_wasm.mjs";
 import {
   PART_CLASS_ATTRS,
   resolveConfig,
   partClass,
+  safeHref,
+  computeHighlight,
   buildHighlightSegments,
   pickSnippet,
   pickTitleField,
@@ -25,15 +24,10 @@ const CONFIG_ATTRS = [
   "loading-text", "error-text"
 ];
 const OBSERVED_ATTRS = [...CONFIG_ATTRS, ...Object.values(PART_CLASS_ATTRS)];
+const ROUTER_DEBOUNCE_MS = 250;
+const PANEL_FLIP_THRESHOLD_PX = 260;
 
 let instanceSeq = 0;
-
-// Only the id/url part of a display field is unsafe as a link target; text is
-// always rendered via text nodes, never innerHTML.
-function safeHref(url) {
-  const value = String(url ?? "").trim();
-  return value || null;
-}
 
 export class RangefindSearchElement extends HTMLElement {
   static get observedAttributes() {
@@ -48,28 +42,30 @@ export class RangefindSearchElement extends HTMLElement {
     this._searchOptions = {};
     this._engine = null;
     this._enginePromise = null;
+    this._engineSeq = 0;
     this._token = 0;
     this._open = false;
     this._active = -1;
     this._options = [];
     this._resultByOption = new WeakMap();
     this._debounceTimer = 0;
+    this._routerTimer = 0;
+    this._pointerDownInPanel = false;
+    this._activeAbort = null;
     this._built = false;
-    this._destroyed = false;
-    // Memoized search responses keyed by query text. Serves two jobs: a
-    // suggestion accepted from the dropdown re-renders instantly (its search
-    // was already speculatively fetched when the suggestion appeared), and
-    // retyping a recent query costs nothing.
+    this._connected = false;
+    this._currentQuery = "";
     this._searchCache = new Map();
-    // Bound handlers so add/removeEventListener pair up in disconnectedCallback.
+
     this._onInput = this._onInput.bind(this);
     this._onKeydown = this._onKeydown.bind(this);
     this._onFocus = this._onFocus.bind(this);
     this._onFocusOut = this._onFocusOut.bind(this);
     this._onDocKeydown = this._onDocKeydown.bind(this);
+    this._onPanelPointerDown = this._onPanelPointerDown.bind(this);
+    this._onPanelPointerUp = this._onPanelPointerUp.bind(this);
+    this._onClearClick = this._onClearClick.bind(this);
   }
-
-  // --- Programmatic config (framework / advanced use) -----------------------
 
   get classNames() {
     return this._classNames;
@@ -80,44 +76,51 @@ export class RangefindSearchElement extends HTMLElement {
     if (this._built) this._applyClasses();
   }
 
-  // Extra params merged into every engine.search() call (e.g. filters, facets).
   get searchOptions() {
     return this._searchOptions;
   }
 
   set searchOptions(value) {
     this._searchOptions = value && typeof value === "object" ? value : {};
-    // Cached responses were computed with the previous params.
     this._searchCache.clear();
   }
 
   // --- Lifecycle ------------------------------------------------------------
 
   connectedCallback() {
-    if (this._destroyed) return;
+    this._connected = true;
     this._config = this._readConfig();
     if (!this._built) this._build();
     this._applyConfig();
+    this._syncClearButton();
     if (this._config.hotkey) document.addEventListener("keydown", this._onDocKeydown);
-    // Router: seed the input from ?q= and run once so a shared URL restores
-    // its results without any interaction.
+    document.addEventListener("pointerup", this._onPanelPointerUp);
+    document.addEventListener("pointercancel", this._onPanelPointerUp);
     if (this._config.router) {
       const q = new URLSearchParams(location.search).get("q");
       if (q) {
         this._input.value = q;
+        this._syncClearButton();
         this._scheduleSearch(0);
       }
     }
-    // Eagerly warm the engine when a source is known; failures surface as the
-    // error state rather than an unhandled rejection.
     if (this._config.src) this._ensureEngine();
   }
 
   disconnectedCallback() {
+    this._connected = false;
     clearTimeout(this._debounceTimer);
+    clearTimeout(this._routerTimer);
+    this._debounceTimer = 0;
+    this._routerTimer = 0;
+    this._activeAbort?.abort();
+    this._activeAbort = null;
+    this._pointerDownInPanel = false;
     document.removeEventListener("keydown", this._onDocKeydown);
-    // Invalidate any in-flight responses so late resolutions are ignored.
+    document.removeEventListener("pointerup", this._onPanelPointerUp);
+    document.removeEventListener("pointercancel", this._onPanelPointerUp);
     this._token++;
+    this._setLoading(false);
   }
 
   attributeChangedCallback(name, oldValue, newValue) {
@@ -128,22 +131,40 @@ export class RangefindSearchElement extends HTMLElement {
     this._applyConfig();
     if (this._config.hotkey !== wasHotkey) {
       document.removeEventListener("keydown", this._onDocKeydown);
-      if (this._config.hotkey) document.addEventListener("keydown", this._onDocKeydown);
+      if (this._connected && this._config.hotkey) document.addEventListener("keydown", this._onDocKeydown);
     }
-    // A changed source invalidates the engine; rebuild it lazily.
     if (name === "src" && this._config.src !== previousSrc) {
-      this._engine = null;
-      this._enginePromise = null;
-      this._close();
-      if (this._config.src) this._ensureEngine();
+      this._resetEngine();
+      if (this._connected && this._config.src) this._ensureEngine();
     }
   }
 
-  // --- DOM construction (light DOM) -----------------------------------------
+  _resetEngine() {
+    clearTimeout(this._debounceTimer);
+    this._debounceTimer = 0;
+    this._activeAbort?.abort();
+    this._activeAbort = null;
+    this._token++;
+    this._engineSeq++;
+    const oldEngine = this._engine;
+    this._engine = null;
+    this._enginePromise = null;
+    this._searchCache.clear();
+    this._setLoading(false);
+    this._close();
+    try {
+      oldEngine?.close?.();
+    } catch {
+      // Ignore errors closing an already-released engine.
+    }
+  }
+
+  // --- DOM construction (light DOM, WAI-ARIA 1.2) ---------------------------
 
   _build() {
-    const listId = `${this._uid}-list`;
-    const suggestId = `${this._uid}-suggest`;
+    const listId = `${this._uid}-listbox`;
+
+    const field = document.createElement("div");
 
     const input = document.createElement("input");
     input.type = "search";
@@ -154,11 +175,17 @@ export class RangefindSearchElement extends HTMLElement {
     input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-expanded", "false");
     input.setAttribute("aria-haspopup", "listbox");
-    input.setAttribute("aria-controls", `${suggestId} ${listId}`);
+    input.setAttribute("aria-controls", listId);
+    input.setAttribute("aria-busy", "false");
 
-    // aria-live status for screen readers. Visually hidden via inline styles —
-    // this is an accessibility affordance, not opinionated theming, so it is
-    // the one bit of style the element sets on its own.
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.setAttribute("aria-label", "Clear search");
+    clear.hidden = true;
+    clear.textContent = "×";
+
+    field.append(input, clear);
+
     const status = document.createElement("div");
     status.setAttribute("role", "status");
     status.setAttribute("aria-live", "polite");
@@ -166,27 +193,37 @@ export class RangefindSearchElement extends HTMLElement {
 
     const panel = document.createElement("div");
     panel.hidden = true;
+    panel.dataset.placement = "bottom";
 
-    const suggest = document.createElement("ul");
-    suggest.id = suggestId;
-    suggest.setAttribute("role", "listbox");
+    // WAI-ARIA 1.2 combobox: a single role="listbox" popup containing labeled role="group" sections.
+    const listbox = document.createElement("div");
+    listbox.id = listId;
+    listbox.setAttribute("role", "listbox");
+    listbox.setAttribute("aria-busy", "false");
+
+    const suggest = document.createElement("div");
+    suggest.setAttribute("role", "group");
     suggest.setAttribute("aria-label", "Suggestions");
     suggest.hidden = true;
 
-    const list = document.createElement("ul");
-    list.id = listId;
-    list.setAttribute("role", "listbox");
+    const list = document.createElement("div");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", "Results");
     list.hidden = true;
 
     const empty = document.createElement("div");
     empty.hidden = true;
 
-    panel.append(suggest, list, empty);
-    this.append(input, status, panel);
+    listbox.append(suggest, list);
+    panel.append(listbox, empty);
+    this.append(field, status, panel);
 
+    this._field = field;
     this._input = input;
+    this._clear = clear;
     this._status = status;
     this._panel = panel;
+    this._listbox = listbox;
     this._suggest = suggest;
     this._list = list;
     this._empty = empty;
@@ -194,6 +231,10 @@ export class RangefindSearchElement extends HTMLElement {
     input.addEventListener("input", this._onInput);
     input.addEventListener("keydown", this._onKeydown);
     input.addEventListener("focus", this._onFocus);
+    clear.addEventListener("mousedown", event => event.preventDefault());
+    clear.addEventListener("click", this._onClearClick);
+    panel.addEventListener("pointerdown", this._onPanelPointerDown);
+    panel.addEventListener("mousedown", this._onPanelPointerDown);
     this.addEventListener("focusout", this._onFocusOut);
 
     this._built = true;
@@ -203,20 +244,21 @@ export class RangefindSearchElement extends HTMLElement {
     this._applyClasses();
     this._input.placeholder = this._config.placeholder;
     this._input.setAttribute("aria-label", this._config.label);
-    this._list.setAttribute("aria-label", this._config.label);
-    // Config (page size, highlighting, source) shapes search params.
+    this._listbox.setAttribute("aria-label", this._config.label);
     this._searchCache.clear();
   }
 
   _applyClasses() {
     const ctx = { attrs: this._attrMap(), classNames: this._classNames };
     this.className = partClass("root", ctx);
+    this._field.className = partClass("field", ctx);
     this._input.className = partClass("input", ctx);
+    this._clear.className = partClass("clear", ctx);
     this._panel.className = partClass("panel", ctx);
+    this._listbox.className = partClass("listbox", ctx);
     this._suggest.className = partClass("suggest", ctx);
     this._list.className = partClass("list", ctx);
     this._empty.className = partClass("empty", ctx);
-    // The status hook is applied but its inline sr-only styles keep it hidden.
     this._status.className = partClass("status", ctx);
   }
 
@@ -232,6 +274,22 @@ export class RangefindSearchElement extends HTMLElement {
     return resolveConfig(this._attrMap());
   }
 
+  _syncClearButton() {
+    if (this._clear) this._clear.hidden = !this._input.value.length;
+  }
+
+  _setLoading(loading) {
+    if (loading) {
+      this.dataset.loading = "true";
+      this._input?.setAttribute("aria-busy", "true");
+      this._listbox?.setAttribute("aria-busy", "true");
+    } else {
+      delete this.dataset.loading;
+      this._input?.setAttribute("aria-busy", "false");
+      this._listbox?.setAttribute("aria-busy", "false");
+    }
+  }
+
   // --- Engine ---------------------------------------------------------------
 
   async _ensureEngine() {
@@ -239,25 +297,32 @@ export class RangefindSearchElement extends HTMLElement {
     if (this._enginePromise) return this._enginePromise;
     const src = this._config.src;
     if (!src) return null;
+    const seq = this._engineSeq;
     const baseUrl = new URL(src, document.baseURI).href;
-    this._enginePromise = createSearch({ baseUrl, ...(this._searchOptions.create || {}) })
+    const promise = createSearch({ baseUrl, ...(this._searchOptions.create || {}) })
       .then(engine => {
+        if (seq !== this._engineSeq || !this._connected) {
+          try { engine?.close?.(); } catch {}
+          return null;
+        }
         this._engine = engine;
         return engine;
       })
       .catch(error => {
+        if (seq !== this._engineSeq || !this._connected) return null;
         this._enginePromise = null;
         this._showError(error);
         this._emit("rangefind:error", { error });
         return null;
       });
-    return this._enginePromise;
+    this._enginePromise = promise;
+    return promise;
   }
 
   _suggestEnabled() {
     const cfg = this._config.suggest;
     if (cfg === false) return false;
-    if (cfg === true) return true; // try anyway; degrade silently on failure
+    if (cfg === true) return true;
     const manifest = this._engine?.manifest;
     const hasAuthorityTitles = manifest?.authority?.fields?.length === 1
       && manifest.authority.fields[0].path === "title"
@@ -268,10 +333,16 @@ export class RangefindSearchElement extends HTMLElement {
   // --- Query flow -----------------------------------------------------------
 
   _onInput() {
+    this._syncClearButton();
     const query = this._input.value.trim();
-    if (this._config.router) this._syncRouter(query);
+    if (this._config.router) this._syncRouter(query, false);
     if (query.length < this._config.minLength) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = 0;
+      this._activeAbort?.abort();
+      this._activeAbort = null;
       this._token++;
+      this._setLoading(false);
       this._close();
       this._setStatus("");
       return;
@@ -281,32 +352,38 @@ export class RangefindSearchElement extends HTMLElement {
 
   _scheduleSearch(delay) {
     clearTimeout(this._debounceTimer);
+    this._activeAbort?.abort();
     const token = ++this._token;
+    this._setLoading(true);
     this._setStatus(this._config.loadingText);
-    this._debounceTimer = setTimeout(() => this._dispatch(token), Math.max(0, delay));
+    this._debounceTimer = setTimeout(() => {
+      this._debounceTimer = 0;
+      this._dispatch(token);
+    }, Math.max(0, delay));
   }
 
   _dispatch(token) {
     const query = this._input.value.trim();
     if (query.length < this._config.minLength) {
+      this._setLoading(false);
       this._close();
       this._setStatus("");
       return;
     }
-    // Fire search + suggest in parallel; each guards on the token so a slower
-    // earlier response can never overwrite a newer one.
-    this._runSearch(query, token);
-    this._runSuggest(query, token);
+    this._currentQuery = query;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    this._activeAbort = controller;
+    this._runSearch(query, token, controller?.signal);
+    this._runSuggest(query, token, controller?.signal);
   }
 
-  // Search response for `query`, memoized. The promise (not the response) is
-  // cached so concurrent callers — the live keystroke and a speculative
-  // prefetch — coalesce into one request; failed fetches evict themselves so
-  // a later retry is real.
-  _searchResponse(query, engine) {
+  _searchResponse(query, engine, { speculative = false, signal } = {}) {
+    // Do not invoke a user-supplied async transform (e.g. embedding API) speculatively.
+    if (speculative && typeof this._searchOptions.transform === "function") {
+      return Promise.resolve(null);
+    }
     const cached = this._searchCache.get(query);
     if (cached) {
-      // Refresh recency (Map preserves insertion order).
       this._searchCache.delete(query);
       this._searchCache.set(query, cached);
       return cached;
@@ -316,13 +393,16 @@ export class RangefindSearchElement extends HTMLElement {
         q: query,
         page: 1,
         size: this._config.pageSize,
-        highlight: this._config.highlight,
         ...(this._searchOptions.search || {})
       };
-      // Async per-query hook: compute params from the query text — e.g.
-      // embed it for hybrid semantic search and set `params.vector`.
+      // Only send `highlight` if explicitly configured in searchOptions so
+      // compact zero-WASM indexes stay on the fast path; <mark> highlights are
+      // rendered client-side when the engine omits `result.highlights`.
       if (typeof this._searchOptions.transform === "function") {
         params = (await this._searchOptions.transform(params)) || params;
+      }
+      if (signal && params.signal === undefined && !speculative) {
+        params = { ...params, signal };
       }
       return engine.search(params);
     })();
@@ -334,44 +414,45 @@ export class RangefindSearchElement extends HTMLElement {
     return promise;
   }
 
-  async _runSearch(query, token) {
+  async _runSearch(query, token, signal) {
     const engine = await this._ensureEngine();
     if (token !== this._token) return;
-    if (!engine) return; // error state already shown by _ensureEngine
+    if (!engine) {
+      this._setLoading(false);
+      return;
+    }
     try {
-      const response = await this._searchResponse(query, engine);
+      const response = await this._searchResponse(query, engine, { signal });
       if (token !== this._token) return;
+      this._setLoading(false);
       this._renderResults(query, response);
       this._emit("rangefind:search", { query, response });
     } catch (error) {
-      if (token !== this._token) return;
+      if (token !== this._token || error?.name === "AbortError") return;
+      this._setLoading(false);
       this._showError(error);
       this._emit("rangefind:error", { error });
     }
   }
 
-  async _runSuggest(query, token) {
+  async _runSuggest(query, token, signal) {
     if (!this._suggestEnabled()) {
-      this._renderSuggestions([]);
+      if (token === this._token) this._renderSuggestions([]);
       return;
     }
     const engine = await this._ensureEngine();
     if (token !== this._token || !engine || typeof engine.suggest !== "function") return;
     try {
-      // hydrate: true resolves each suggestion's documents into real search
-      // hits (older runtimes/indexes simply ignore it), so the dropdown can
-      // show the same titles/urls the results list will.
-      const response = await engine.suggest({ q: query, size: 6, hydrate: true });
+      const params = { q: query, size: 6, hydrate: true };
+      if (signal) params.signal = signal;
+      const response = await engine.suggest(params);
       if (token !== this._token) return;
       const suggestions = response?.suggestions || [];
-      this._renderSuggestions(suggestions);
-      // Speculatively warm the search for the top completion: accepting it
-      // (Enter/click) then renders from cache instead of paying the full
-      // query on the critical path.
+      this._renderSuggestions(suggestions, query);
       const top = suggestions.find(item => typeof item?.text === "string" && item.text.trim() && item.text.trim() !== query);
-      if (top) this._searchResponse(top.text.trim(), engine).catch(() => {});
+      if (top) this._searchResponse(top.text.trim(), engine, { speculative: true }).catch(() => {});
     } catch {
-      // The index may lack a sidecar even when asked; fail quietly.
+      if (token !== this._token) return;
       this._renderSuggestions([]);
     }
   }
@@ -396,7 +477,7 @@ export class RangefindSearchElement extends HTMLElement {
     this._empty.hidden = true;
     this._list.hidden = false;
     for (const result of results) {
-      this._list.append(this._buildResultOption(result, ctx));
+      this._list.append(this._buildResultOption(result, ctx, query));
     }
     const total = response.approximate ? `${response.total}+` : response.total;
     this._setStatus(`${total} result${Number(response.total) === 1 ? "" : "s"} for “${query}”.`);
@@ -404,28 +485,36 @@ export class RangefindSearchElement extends HTMLElement {
     this._rebuildOptions();
   }
 
-  _buildResultOption(result, ctx) {
+  _buildResultOption(result, ctx, query) {
     const option = document.createElement("a");
     option.className = partClass("option", ctx);
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", "false");
     option.dataset.rfKind = "result";
+    option.dataset.rfKey = `r:${result.id ?? result.url ?? ""}`;
     const href = safeHref(result.url);
     if (href) option.href = href;
 
     const titleField = pickTitleField(result);
+    const titleText = (titleField && result[titleField]) || result.title || result.url || result.id || "Untitled";
     const titleEl = document.createElement("span");
     titleEl.className = partClass("optionTitle", ctx);
-    const titleHighlight = result.highlights?.[titleField];
-    if (titleHighlight) this._renderHighlight(titleEl, titleHighlight, ctx);
-    else titleEl.textContent = (titleField && result[titleField]) || result.title || result.url || result.id || "Untitled";
+    const serverTitleHl = result.highlights?.[titleField];
+    const titleHl = this._config.highlight
+      ? (serverTitleHl || computeHighlight(titleText, query, 200))
+      : null;
+    if (titleHl) this._renderHighlight(titleEl, titleHl, ctx);
+    else titleEl.textContent = titleText;
     option.append(titleEl);
 
-    const snippet = pickSnippet(result, { titleField });
+    const snippet = pickSnippet(result, {
+      titleField,
+      query: this._config.highlight ? query : ""
+    });
     if (snippet) {
       const snippetEl = document.createElement("span");
       snippetEl.className = partClass("optionSnippet", ctx);
-      if (snippet.highlighted) this._renderHighlight(snippetEl, snippet, ctx);
+      if (this._config.highlight && snippet.highlighted) this._renderHighlight(snippetEl, snippet, ctx);
       else snippetEl.textContent = snippet.text;
       option.append(snippetEl);
     }
@@ -438,13 +527,14 @@ export class RangefindSearchElement extends HTMLElement {
     }
 
     this._resultByOption.set(option, result);
-    // Native navigation on click; also emit a select event so frameworks can
-    // intercept. Do not preventDefault — let the anchor follow its href.
-    option.addEventListener("click", () => this._emit("rangefind:select", { result }));
+    option.addEventListener("click", () => {
+      this._pointerDownInPanel = false;
+      this._emit("rangefind:select", { result });
+    });
     return option;
   }
 
-  _renderSuggestions(suggestions) {
+  _renderSuggestions(suggestions, query = this._currentQuery) {
     const ctx = { attrs: this._attrMap(), classNames: this._classNames };
     this._suggest.replaceChildren();
     const items = Array.isArray(suggestions) ? suggestions : [];
@@ -456,47 +546,41 @@ export class RangefindSearchElement extends HTMLElement {
     for (const item of items) {
       const text = String(item?.text ?? "");
       if (!text) continue;
-      // A suggestion that unambiguously resolves to one document renders as
-      // that document — the same card the results list shows — and activating
-      // it navigates straight to the page, no follow-up search.
       const result = item?.result;
       if (result && Number(item.count) === 1 && safeHref(result.url)) {
-        this._suggest.append(this._buildResultOption(result, ctx));
+        this._suggest.append(this._buildResultOption(result, ctx, query));
         continue;
       }
-      const li = document.createElement("li");
-      li.className = partClass("suggestItem", ctx);
-      li.setAttribute("role", "option");
-      li.setAttribute("aria-selected", "false");
-      li.dataset.rfKind = "suggest";
-      li.dataset.rfText = text;
+      const row = document.createElement("div");
+      row.className = partClass("suggestItem", ctx);
+      row.setAttribute("role", "option");
+      row.setAttribute("aria-selected", "false");
+      row.dataset.rfKind = "suggest";
+      row.dataset.rfText = text;
+      row.dataset.rfKey = `s:${text}`;
       const textEl = document.createElement("span");
       textEl.className = partClass("suggestText", ctx);
       textEl.textContent = text;
-      li.append(textEl);
-      // The suggestion's result-set size, so a completion visibly *is* a
-      // query with a known outcome instead of a bare string.
+      row.append(textEl);
       const count = Number(item?.count);
       if (Number.isFinite(count) && count > 1) {
         const countEl = document.createElement("span");
         countEl.className = partClass("suggestCount", ctx);
         countEl.textContent = count.toLocaleString();
-        li.append(countEl);
+        row.append(countEl);
       }
-      // mousedown (not click) so the input never loses focus first.
-      li.addEventListener("mousedown", event => {
+      row.addEventListener("mousedown", event => {
         event.preventDefault();
+        this._pointerDownInPanel = false;
         this._acceptSuggestion(text);
       });
-      this._suggest.append(li);
+      this._suggest.append(row);
     }
     this._suggest.hidden = this._suggest.children.length === 0;
     if (!this._suggest.hidden) this._openPanel();
     this._rebuildOptions();
   }
 
-  // Renders `{ text, ranges }` as text nodes plus <mark> elements. Nothing from
-  // the index is ever treated as HTML.
   _renderHighlight(node, highlight, ctx) {
     node.replaceChildren();
     const segments = buildHighlightSegments(highlight);
@@ -527,29 +611,43 @@ export class RangefindSearchElement extends HTMLElement {
     this._setStatus(this._config.errorText);
     this._openPanel();
     this._rebuildOptions();
-    // Surface the reason for debugging without an unhandled rejection.
     if (error) console.warn("rangefind-search:", error?.message || error);
   }
 
   // --- Panel / navigation ---------------------------------------------------
 
-  // Recomputes the flat, navigable option list (suggestions first, then result
-  // anchors) and resets aria state. A single monotonic option-id scheme lets
-  // aria-activedescendant reference either kind.
   _rebuildOptions() {
+    const prevKey = this._active >= 0 ? this._options[this._active]?.dataset?.rfKey : null;
     const nodes = [];
     if (!this._suggest.hidden) nodes.push(...this._suggest.querySelectorAll('[role="option"]'));
     if (!this._list.hidden) nodes.push(...this._list.querySelectorAll('[role="option"]'));
     this._options = nodes;
+    let restored = -1;
     nodes.forEach((node, index) => {
       node.id = `${this._uid}-opt-${index}`;
       node.setAttribute("aria-selected", "false");
+      if (prevKey && node.dataset.rfKey === prevKey && restored === -1) restored = index;
     });
-    this._active = -1;
-    this._input.removeAttribute("aria-activedescendant");
+    if (this._open && restored >= 0) {
+      this._setActive(restored);
+    } else {
+      this._active = -1;
+      this._input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  _updatePlacement() {
+    if (typeof this.getBoundingClientRect !== "function" || typeof window === "undefined") return;
+    const rect = this.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    this._panel.dataset.placement = (spaceBelow < PANEL_FLIP_THRESHOLD_PX && spaceAbove > spaceBelow)
+      ? "top"
+      : "bottom";
   }
 
   _openPanel() {
+    this._updatePlacement();
     this._panel.hidden = false;
     this._open = true;
     this._input.setAttribute("aria-expanded", "true");
@@ -586,28 +684,55 @@ export class RangefindSearchElement extends HTMLElement {
     }
     const result = this._resultByOption.get(node);
     if (result) this._emit("rangefind:select", { result });
-    const href = node.getAttribute("href");
+    const href = safeHref(node.getAttribute("href"));
     this._close();
     if (href) window.location.assign(href);
   }
 
   _acceptSuggestion(text) {
     this._input.value = text;
+    this._syncClearButton();
     this._close();
-    if (this._config.router) this._syncRouter(text.trim());
+    if (this._config.router) this._syncRouter(text.trim(), true);
     this._scheduleSearch(0);
+  }
+
+  _clearInput() {
+    clearTimeout(this._debounceTimer);
+    this._debounceTimer = 0;
+    this._activeAbort?.abort();
+    this._activeAbort = null;
+    this._token++;
+    this._input.value = "";
+    this._currentQuery = "";
+    this._syncClearButton();
+    this._setLoading(false);
+    this._close();
+    this._setStatus("");
+    if (this._config.router) this._syncRouter("", true);
+    this._input.focus();
   }
 
   _setStatus(message) {
     this._status.textContent = message || "";
   }
 
-  _syncRouter(query) {
-    const params = new URLSearchParams(location.search);
-    if (query) params.set("q", query);
-    else params.delete("q");
-    const qs = params.toString();
-    history.replaceState(history.state, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+  _syncRouter(query, immediate = false) {
+    const write = () => {
+      try {
+        const params = new URLSearchParams(location.search);
+        if (query) params.set("q", query);
+        else params.delete("q");
+        const qs = params.toString();
+        history.replaceState(history.state, "", `${location.pathname}${qs ? `?${qs}` : ""}${location.hash}`);
+      } catch {
+        // Ignore SecurityError in sandboxed frames or Safari rate limits.
+      }
+    };
+    clearTimeout(this._routerTimer);
+    this._routerTimer = 0;
+    if (immediate) write();
+    else this._routerTimer = setTimeout(write, ROUTER_DEBOUNCE_MS);
   }
 
   // --- Event helpers --------------------------------------------------------
@@ -616,7 +741,24 @@ export class RangefindSearchElement extends HTMLElement {
     this.dispatchEvent(new CustomEvent(type, { detail, bubbles: true, composed: true }));
   }
 
+  _onClearClick() {
+    this._clearInput();
+  }
+
+  _onPanelPointerDown() {
+    this._pointerDownInPanel = true;
+  }
+
+  _onPanelPointerUp() {
+    if (!this._pointerDownInPanel) return;
+    setTimeout(() => {
+      this._pointerDownInPanel = false;
+    }, 0);
+  }
+
   _onKeydown(event) {
+    // Do not intercept IME composition confirmation/navigation keys (CJK, etc.).
+    if (event.isComposing || event.keyCode === 229) return;
     const { key } = event;
     if (key === "Tab") {
       this._close();
@@ -627,7 +769,6 @@ export class RangefindSearchElement extends HTMLElement {
         event.preventDefault();
         this._activate(this._active);
       } else {
-        // No active option: run the query immediately, bypassing debounce.
         event.preventDefault();
         this._scheduleSearch(0);
       }
@@ -638,15 +779,12 @@ export class RangefindSearchElement extends HTMLElement {
         event.preventDefault();
         this._close();
       } else if (this._input.value) {
-        this._input.value = "";
-        this._token++;
-        this._setStatus("");
-        if (this._config.router) this._syncRouter("");
+        event.preventDefault();
+        this._clearInput();
       }
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return;
-    // Open a closed panel on first arrow if options exist.
     if (!this._open && this._options.length && (key === "ArrowDown" || key === "ArrowUp")) {
       this._openPanel();
     }
@@ -665,15 +803,14 @@ export class RangefindSearchElement extends HTMLElement {
   }
 
   _onFocusOut(event) {
-    // Close only when focus leaves the whole component (a result click lands
-    // inside it briefly before navigating).
+    if (this._pointerDownInPanel) return;
     const next = event.relatedTarget;
     if (next && this.contains(next)) return;
     this._close();
   }
 
   _onDocKeydown(event) {
-    if (event.key !== "/" || event.defaultPrevented) return;
+    if (event.key !== "/" || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
     const tag = target?.tagName;
     const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
@@ -683,7 +820,6 @@ export class RangefindSearchElement extends HTMLElement {
   }
 }
 
-// Guard against double registration when the bundle loads more than once.
 if (typeof customElements !== "undefined" && !customElements.get("rangefind-search")) {
   customElements.define("rangefind-search", RangefindSearchElement);
 }

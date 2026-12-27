@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  PART_HOOKS,
   resolveConfig,
   parseBoolAttr,
   parseIntAttr,
   parseSuggestAttr,
   partClass,
   mergeClassNames,
+  safeHref,
+  computeHighlight,
   buildHighlightSegments,
   truncate,
   pickTitleField,
@@ -14,11 +17,44 @@ import {
   reduceNav
 } from "../ui/element_util.js";
 
-// Renders segments back to a bracketed string so assertions read naturally and
-// prove the ordered plain/marked segmentation.
 function render(segments) {
   return segments.map(seg => (seg.mark ? `[${seg.text}]` : seg.text)).join("");
 }
+
+test("PART_HOOKS includes field, clear, and listbox hooks", () => {
+  assert.equal(PART_HOOKS.field, "rf-search__field");
+  assert.equal(PART_HOOKS.clear, "rf-search__clear");
+  assert.equal(PART_HOOKS.listbox, "rf-search__listbox");
+});
+
+test("safeHref allows http, https, and safe relative URLs only", () => {
+  assert.equal(safeHref("https://rangefind.dev/docs/"), "https://rangefind.dev/docs/");
+  assert.equal(safeHref("http://example.com/a?b=1#c"), "http://example.com/a?b=1#c");
+  assert.equal(safeHref("/docs/guide/"), "/docs/guide/");
+  assert.equal(safeHref("./guide.html"), "./guide.html");
+  assert.equal(safeHref("../index.html"), "../index.html");
+  assert.equal(safeHref("#section"), "#section");
+  assert.equal(safeHref("?q=hello"), "?q=hello");
+
+  for (const bad of [
+    "",
+    "   ",
+    null,
+    "javascript:alert(1)",
+    "JAVASCRIPT:alert(1)",
+    "java\tscript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)",
+    "file:///etc/passwd",
+    "blob:https://example.com/123",
+    "//evil.example/phish",
+    "/\\evil.example/phish",
+    "\\\\evil.example\\share",
+    "https://example.com/\nspoof"
+  ]) {
+    assert.equal(safeHref(bad), null, `expected blocked URL: ${String(bad)}`);
+  }
+});
 
 test("resolveConfig applies defaults", () => {
   const cfg = resolveConfig({ src: "/rangefind/" });
@@ -53,9 +89,9 @@ test("resolveConfig parses booleans and numbers from attributes", () => {
 });
 
 test("parseBoolAttr distinguishes absent, bare, and explicit values", () => {
-  assert.equal(parseBoolAttr(null, true), true);   // absent → fallback
+  assert.equal(parseBoolAttr(null, true), true);
   assert.equal(parseBoolAttr(null, false), false);
-  assert.equal(parseBoolAttr("", false), true);    // bare attribute present
+  assert.equal(parseBoolAttr("", false), true);
   assert.equal(parseBoolAttr("false"), false);
   assert.equal(parseBoolAttr("0"), false);
   assert.equal(parseBoolAttr("yes"), true);
@@ -87,7 +123,7 @@ test("mergeClassNames dedupes and keeps first occurrence order", () => {
 test("partClass merges hook + attribute + classNames additively", () => {
   const result = partClass("input", {
     attrs: { "input-class": "w-full border" },
-    classNames: { input: "px-3 border" } // duplicate 'border' collapses
+    classNames: { input: "px-3 border" }
   });
   assert.equal(result, "rf-search__input w-full border px-3");
 });
@@ -97,6 +133,16 @@ test("partClass always includes the namespaced hook even with no extras", () => 
   assert.equal(partClass("mark", { attrs: { "mark-class": "bg-yellow-200" } }), "rf-search__mark bg-yellow-200");
 });
 
+test("computeHighlight folds accents and supports prefix matching without HTML injection", () => {
+  const hit = computeHighlight("Le café Montréalais est ouvert", "cafe montreal");
+  assert.ok(hit);
+  assert.equal(render(buildHighlightSegments(hit)), "Le [café] [Montréalais] est ouvert");
+
+  const evil = computeHighlight("<script>alert('cafe')</script>", "cafe");
+  assert.ok(evil);
+  assert.equal(buildHighlightSegments(evil).map(s => s.text).join(""), "<script>alert('cafe')</script>");
+});
+
 test("buildHighlightSegments segments ordered plain and marked text", () => {
   const segments = buildHighlightSegments({ text: "the quick brown fox", ranges: [[4, 9], [16, 19]] });
   assert.equal(render(segments), "the [quick] brown [fox]");
@@ -104,21 +150,17 @@ test("buildHighlightSegments segments ordered plain and marked text", () => {
 
 test("buildHighlightSegments sorts out-of-order and merges overlapping ranges", () => {
   const segments = buildHighlightSegments({ text: "abcdefgh", ranges: [[5, 7], [1, 3], [2, 4]] });
-  // [1,3] and [2,4] merge to [1,4]; [5,7] stays; sorted overall.
   assert.equal(render(segments), "a[bcd]e[fg]h");
 });
 
 test("buildHighlightSegments drops empty, reversed, and out-of-bounds ranges", () => {
   const segments = buildHighlightSegments({ text: "hello", ranges: [[2, 2], [4, 1], [3, 99], "bad", [1, 2]] });
-  // [2,2] empty, [4,1] reversed → dropped; [3,99] clamps to [3,5]; [1,2] kept.
   assert.equal(render(segments), "h[e]l[lo]");
 });
 
 test("buildHighlightSegments cannot inject HTML (text treated as text)", () => {
   const evil = '<img src=x onerror=alert(1)> & "quote"';
   const segments = buildHighlightSegments({ text: evil, ranges: [[0, 5]] });
-  // Concatenating segment text reproduces the raw string verbatim; the renderer
-  // uses textContent, so markup never becomes DOM.
   assert.equal(segments.map(s => s.text).join(""), evil);
   assert.equal(segments[0].mark, true);
 });
@@ -142,7 +184,7 @@ test("pickTitleField prefers the first present title-ish field", () => {
   assert.equal(pickTitleField({ url: "/x" }), null);
 });
 
-test("pickSnippet prefers a highlighted non-title field", () => {
+test("pickSnippet prefers a highlighted non-title field and falls back to client highlights", () => {
   const result = {
     title: "Title",
     body: "plain body text",
@@ -155,6 +197,10 @@ test("pickSnippet prefers a highlighted non-title field", () => {
   assert.equal(snippet.field, "body");
   assert.equal(snippet.highlighted, true);
   assert.equal(snippet.text, "…matched body…");
+
+  const client = pickSnippet({ title: "T", body: "Fast static search engine" }, { titleField: "title", query: "search" });
+  assert.equal(client.highlighted, true);
+  assert.equal(render(buildHighlightSegments(client)), "Fast static [search] engine");
 });
 
 test("pickSnippet falls back to a plain truncated display field", () => {

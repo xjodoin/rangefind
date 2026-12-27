@@ -10,19 +10,60 @@
 //!
 //! The C ABI in `ffi.rs` is a thin byte-buffer wrapper over this type.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use serde_json::{json, Value};
 
 use crate::engine::{Engine, EngineOptions};
 use crate::error::{Error, Result};
-use crate::rt::{Promise, Runtime};
+use crate::rt::{Promise, Runtime, CANCELLED_MESSAGE};
 use crate::transport::{FetchResponse, HostTransport, Transport};
 use crate::util::bytes::Bytes;
 
 pub mod http;
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: Cell<bool>,
+    waker: RefCell<Option<Waker>>,
+}
+
+impl CancelState {
+    fn cancel(&self) {
+        self.cancelled.set(true);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct Cancellable<F> {
+    state: Rc<CancelState>,
+    future: F,
+}
+
+impl<F: Future<Output = Result<Value>>> Future for Cancellable<F> {
+    type Output = Result<Value>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: we never move `future` out of `self` (only project a pinned ref).
+        let this = unsafe { self.get_unchecked_mut() };
+        if this.state.cancelled.get() {
+            return Poll::Ready(Err(Error::new(CANCELLED_MESSAGE)));
+        }
+        let mut slot = this.state.waker.borrow_mut();
+        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *slot = Some(cx.waker().clone());
+        }
+        drop(slot);
+        unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx)
+    }
+}
 
 pub struct Session {
     runtime: Runtime,
@@ -30,7 +71,7 @@ pub struct Session {
     engines: Rc<RefCell<HashMap<u32, Engine>>>,
     next_engine: Rc<RefCell<u32>>,
     next_op: u32,
-    ops: Vec<(u32, Promise<Value>)>,
+    ops: Vec<(u32, Promise<Value>, Rc<CancelState>)>,
 }
 
 impl Default for Session {
@@ -51,13 +92,27 @@ impl Session {
         }
     }
 
-    fn start(&mut self, future: impl std::future::Future<Output = Result<Value>> + 'static) -> u32 {
-        self.next_op += 1;
+    fn start(&mut self, future: impl Future<Output = Result<Value>> + 'static) -> u32 {
+        self.next_op = self.next_op.wrapping_add(1).max(1);
         let op = self.next_op;
-        let promise = self.runtime.start(future);
-        self.ops.push((op, promise));
+        let cancel = Rc::new(CancelState::default());
+        let wrapped = Cancellable { state: cancel.clone(), future };
+        let promise = self.runtime.start(wrapped);
+        self.ops.push((op, promise, cancel));
         self.runtime.run_until_stalled();
         op
+    }
+
+    /// Cancel an in-flight operation. Its future is dropped on the next pump
+    /// (immediately via `run_until_stalled`), releasing any reserved cache slots
+    /// and stopping further fetches. Returns `true` if `op` was active.
+    pub fn cancel(&mut self, op: u32) -> bool {
+        let Some((_, _, cancel)) = self.ops.iter().find(|(id, _, _)| *id == op) else {
+            return false;
+        };
+        cancel.cancel();
+        self.runtime.run_until_stalled();
+        true
     }
 
     /// Open an index. Return its summary, optionally including the root manifest.
@@ -141,6 +196,13 @@ impl Session {
         self.runtime.run_until_stalled();
     }
 
+    /// Zero-copy single-buffer delivery: takes ownership of `data` directly
+    /// into [`Bytes`] without cloning.
+    pub fn complete_single(&mut self, request: u32, data: Vec<u8>) {
+        self.transport.complete(request, Ok(FetchResponse::Ok(vec![Bytes::new(data)])));
+        self.runtime.run_until_stalled();
+    }
+
     pub fn complete_missing(&mut self, request: u32) {
         self.transport.complete(request, Ok(FetchResponse::Missing));
         self.runtime.run_until_stalled();
@@ -170,7 +232,7 @@ impl Session {
             })
             .collect();
         let mut done = Vec::new();
-        self.ops.retain(|(op, promise)| match promise.peek() {
+        self.ops.retain(|(op, promise, _)| match promise.peek() {
             None => true,
             Some(Ok(value)) => {
                 done.push(json!({ "op": op, "ok": true, "value": value }));
