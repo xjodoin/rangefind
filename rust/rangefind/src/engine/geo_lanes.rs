@@ -14,7 +14,7 @@ mod access;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -22,12 +22,12 @@ use serde_json::{json, Map, Value};
 use crate::error::{Error, Result};
 use crate::geo::{
     box_contains_box_e7, box_intersects_e7, decode_geo_branch_page, decode_geo_cell_block, geo_cell_block,
-    geo_cell_block_key, geo_cell_route_key, geo_cells_for_boxes, geo_cells_for_route, haversine_meters_e7, js_round, lat_to_e7_f64,
+    geo_cell_block_key, geo_cells_for_boxes, geo_cells_for_route, haversine_a_e7, haversine_a_to_meters, haversine_meters_e7, js_round, lat_to_e7_f64,
     lon_to_e7_f64, match_point_to_route, parse_geo_tree_root, point_to_box_distance_meters_e7, point_to_box_max_distance_meters_e7,
-    route_match_public, BlockFilter, BlockFilterSummary, FilterSummaries, GeoBox, GeoBranchEntry, GeoBranchPage, GeoCell, GeoCellBlock,
-    GeoLeafEntry, GeoTreeRoot, RouteMatch,
+    radius_to_haversine_a, route_match_public, BlockFilter, BlockFilterSummary, FilterSummaries, GeoBox, GeoBranchEntry, GeoBranchPage, GeoCell,
+    GeoCellBlock, GeoCellBlockKey, GeoLeafEntry, GeoTreeRoot, RouteMatch,
 };
-use crate::geo::tree::{decode_cached_leaf, CachedLeaf};
+use crate::geo::tree::{decode_cached_leaf_bytes, CachedLeaf};
 use crate::pointer::{Pointer, RangePlan};
 use crate::rt::{join2, PromiseCache};
 use crate::util::bytes::Bytes;
@@ -97,8 +97,46 @@ struct PlannedCellIndex {
 
 struct BestItem {
     doc: i32,
+    /// Monotone ranking key: `haversine_a` for distance sort, `route_order` for route sort.
     dist: f64,
     route_match: Option<RouteMatch>,
+    capsule: Option<(Rc<CachedLeaf>, usize)>,
+}
+
+impl PartialEq for BestItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist == other.dist && self.doc == other.doc
+    }
+}
+impl Eq for BestItem {}
+impl PartialOrd for BestItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BestItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist.total_cmp(&other.dist).then_with(|| self.doc.cmp(&other.doc))
+    }
+}
+
+/// Min-heap wrapper for `LeafStream::best_step`.
+struct MinLeafCandidate(Candidate<GeoLeafEntry>);
+impl PartialEq for MinLeafCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.min_dist == other.0.min_dist && self.0.item.index == other.0.item.index
+    }
+}
+impl Eq for MinLeafCandidate {}
+impl PartialOrd for MinLeafCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MinLeafCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.min_dist.total_cmp(&self.0.min_dist).then_with(|| other.0.item.index.cmp(&self.0.item.index))
+    }
 }
 
 /// Payload stats from `rowsToGeoCapsuleResults` / `rowsToResults`.
@@ -137,9 +175,83 @@ fn rounded_distance_meters(distance: f64) -> Value {
     num(round_tenth(distance))
 }
 
-/// `blockMayPass` over a geo leaf/branch filter summary.
-fn geo_block_may_pass(filters: &FilterSummaries, plan: &BlockFilterPlan) -> bool {
+/// Dense integer-indexed mapping from `BlockFilter` summary positions to
+/// plan clause indices (eliminates repeated string lookups in inner loops).
+enum FilterSlot {
+    Facet(usize),
+    Number(usize),
+    Boolean(usize),
+}
+
+struct GeoBlockFilterIds {
+    slots: Vec<(usize, FilterSlot)>,
+}
+
+impl GeoBlockFilterIds {
+    fn build(block_filters: &[BlockFilter], plan: &BlockFilterPlan) -> Self {
+        let mut slots = Vec::new();
+        for (pos, bf) in block_filters.iter().enumerate() {
+            if let Some(i) = plan.facets.iter().position(|(name, _)| name == &bf.name) {
+                slots.push((pos, FilterSlot::Facet(i)));
+            } else if let Some(i) = plan.numbers.iter().position(|(name, _)| name == &bf.name) {
+                slots.push((pos, FilterSlot::Number(i)));
+            } else if let Some(i) = plan.booleans.iter().position(|(name, _)| name == &bf.name) {
+                slots.push((pos, FilterSlot::Boolean(i)));
+            }
+        }
+        GeoBlockFilterIds { slots }
+    }
+}
+
+/// `blockMayPass` over a geo leaf/branch filter summary using dense slot IDs.
+fn geo_block_may_pass(filters: &FilterSummaries, plan: &BlockFilterPlan, ids: Option<&GeoBlockFilterIds>) -> bool {
     if !plan.active {
+        return true;
+    }
+    if let Some(ids) = ids {
+        for &(pos, ref slot) in &ids.slots {
+            let Some((_, summary)) = filters.get(pos) else { continue };
+            match *slot {
+                FilterSlot::Facet(i) => {
+                    let selected = &plan.facets[i].1;
+                    if selected.is_empty() {
+                        continue;
+                    }
+                    let words: &[u64] = match summary {
+                        BlockFilterSummary::Facet { words } => words,
+                        _ => &[],
+                    };
+                    if !words_match(words, selected) {
+                        return false;
+                    }
+                }
+                FilterSlot::Number(i) => {
+                    let range = &plan.numbers[i].1;
+                    let (min, max) = match summary {
+                        BlockFilterSummary::Number { min: Some(min), max: Some(max) } => (*min, *max),
+                        BlockFilterSummary::Range { min, max } => (*min as f64, *max as f64),
+                        _ => continue,
+                    };
+                    if range.min.map(|v| max < v).unwrap_or(false) || range.max.map(|v| min > v).unwrap_or(false) {
+                        return false;
+                    }
+                }
+                FilterSlot::Boolean(i) => {
+                    let code = plan.booleans[i].1 as f64;
+                    let (min, max) = match summary {
+                        BlockFilterSummary::Number { min: Some(min), max: Some(max) } => (*min, *max),
+                        BlockFilterSummary::Range { min, max } => (*min as f64, *max as f64),
+                        _ => continue,
+                    };
+                    if max == 0.0 || max.is_nan() {
+                        continue;
+                    }
+                    if max < code || min > code {
+                        return false;
+                    }
+                }
+            }
+        }
         return true;
     }
     let get = |field: &str| filters.iter().find(|(name, _)| name == field).map(|(_, summary)| summary);
@@ -182,9 +294,15 @@ fn geo_block_may_pass(filters: &FilterSummaries, plan: &BlockFilterPlan) -> bool
 }
 
 /// `geoLeafCandidate` over a bbox + filter summary: `(minDist, geoDefinite)`.
-fn geo_candidate(geo: &GeoPlan, bbox: &GeoBox, filters: Option<&FilterSummaries>, plan: Option<&BlockFilterPlan>) -> Option<(f64, bool)> {
+fn geo_candidate(
+    geo: &GeoPlan,
+    bbox: &GeoBox,
+    filters: Option<&FilterSummaries>,
+    plan: Option<&BlockFilterPlan>,
+    ids: Option<&GeoBlockFilterIds>,
+) -> Option<(f64, bool)> {
     if let (Some(plan), Some(filters)) = (plan, filters) {
-        if !geo_block_may_pass(filters, plan) {
+        if !geo_block_may_pass(filters, plan, ids) {
             return None;
         }
     }
@@ -210,12 +328,12 @@ fn geo_candidate(geo: &GeoPlan, bbox: &GeoBox, filters: Option<&FilterSummaries>
     Some((min_dist, true))
 }
 
-fn leaf_candidate(geo: &GeoPlan, leaf: &GeoLeafEntry, plan: Option<&BlockFilterPlan>) -> Option<Candidate<GeoLeafEntry>> {
-    geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), plan).map(|(min_dist, geo_definite)| Candidate { item: leaf.clone(), min_dist, geo_definite })
+fn leaf_candidate(geo: &GeoPlan, leaf: &GeoLeafEntry, plan: Option<&BlockFilterPlan>, ids: Option<&GeoBlockFilterIds>) -> Option<Candidate<GeoLeafEntry>> {
+    geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), plan, ids).map(|(min_dist, geo_definite)| Candidate { item: leaf.clone(), min_dist, geo_definite })
 }
 
-fn branch_candidate(geo: &GeoPlan, branch: &GeoBranchEntry, plan: Option<&BlockFilterPlan>) -> Option<Candidate<GeoBranchEntry>> {
-    geo_candidate(geo, &branch.bbox, branch.filters.as_ref(), plan)
+fn branch_candidate(geo: &GeoPlan, branch: &GeoBranchEntry, plan: Option<&BlockFilterPlan>, ids: Option<&GeoBlockFilterIds>) -> Option<Candidate<GeoBranchEntry>> {
+    geo_candidate(geo, &branch.bbox, branch.filters.as_ref(), plan, ids)
         .map(|(min_dist, geo_definite)| Candidate { item: branch.clone(), min_dist, geo_definite })
 }
 
@@ -300,6 +418,7 @@ struct LeafStream<'a> {
     root: Rc<GeoTreeRoot>,
     distance_sorted: bool,
     block_plan: Option<&'a BlockFilterPlan>,
+    filter_ids: Option<&'a GeoBlockFilterIds>,
     first_batch: usize,
     max_batch: usize,
     tracking: Tracking,
@@ -315,15 +434,15 @@ enum StreamMode {
     Leaves,
     /// Two-level tree, index order: branch batches of 1, 2, 4, 8.
     Branches { branches: Vec<Candidate<GeoBranchEntry>>, position: usize, batch: usize, loaded: VecDeque<Rc<GeoBranchPage>> },
-    /// Two-level tree, best-first merge across branches.
-    Best { branches: Vec<Candidate<GeoBranchEntry>>, next: usize, pool: Vec<Candidate<GeoLeafEntry>> },
+    /// Two-level tree, best-first merge across branches using a min-heap.
+    Best { branches: Vec<Candidate<GeoBranchEntry>>, next: usize, pool: BinaryHeap<MinLeafCandidate> },
 }
 
 impl<'a> LeafStream<'a> {
     fn leaf_candidates(&mut self, leaves: &[GeoLeafEntry]) -> Vec<Candidate<GeoLeafEntry>> {
         let mut out: Vec<Candidate<GeoLeafEntry>> = leaves.iter()
             .filter(|leaf| self.allowed.is_none_or(|a| a.contains_key(&leaf.index)))
-            .filter_map(|leaf| leaf_candidate(self.geo, leaf, self.block_plan)).collect();
+            .filter_map(|leaf| leaf_candidate(self.geo, leaf, self.block_plan, self.filter_ids)).collect();
         self.tracking.candidate_leaves += out.len();
         if self.distance_sorted {
             sort_by_distance(&mut out, |leaf| leaf.index);
@@ -332,6 +451,7 @@ impl<'a> LeafStream<'a> {
     }
 
     /// `geoCandidateLeafPages(geoPlan, root, distanceSorted, tracking, blockFilterPlan, firstBatchHint)`.
+    #[allow(clippy::too_many_arguments)]
     fn tree(
         engine: &'a IndexEngine,
         geo: &'a GeoPlan,
@@ -339,6 +459,7 @@ impl<'a> LeafStream<'a> {
         distance_sorted: bool,
         tracking: Tracking,
         block_plan: Option<&'a BlockFilterPlan>,
+        filter_ids: Option<&'a GeoBlockFilterIds>,
         first_batch_hint: usize,
         allowed: Option<&'a BTreeMap<usize, Vec<usize>>>,
     ) -> Self {
@@ -350,6 +471,7 @@ impl<'a> LeafStream<'a> {
             root: root.clone(),
             distance_sorted,
             block_plan,
+            filter_ids,
             first_batch,
             max_batch,
             tracking,
@@ -366,7 +488,7 @@ impl<'a> LeafStream<'a> {
         }
         let mut branches: Vec<Candidate<GeoBranchEntry>> =
             root.branches.as_deref().unwrap_or(&[]).iter()
-                .filter_map(|branch| branch_candidate(geo, branch, block_plan))
+                .filter_map(|branch| branch_candidate(geo, branch, block_plan, filter_ids))
                 .filter(|c| allowed.is_none_or(|a| {
                     let start = c.item.first_leaf_index as usize;
                     a.range(start..start.saturating_add(c.item.leaf_count as usize)).next().is_some()
@@ -377,12 +499,13 @@ impl<'a> LeafStream<'a> {
             stream.mode = StreamMode::Branches { branches, position: 0, batch: 1, loaded: VecDeque::new() };
         } else {
             sort_by_distance(&mut branches, |branch| branch.index);
-            stream.mode = StreamMode::Best { branches, next: 0, pool: Vec::new() };
+            stream.mode = StreamMode::Best { branches, next: 0, pool: BinaryHeap::new() };
         }
         stream
     }
 
     /// `geoRoutedLeafPages(geoPlan, leaves, distanceSorted, tracking, blockFilterPlan, firstBatchHint)`.
+    #[allow(clippy::too_many_arguments)]
     fn routed(
         engine: &'a IndexEngine,
         geo: &'a GeoPlan,
@@ -391,11 +514,12 @@ impl<'a> LeafStream<'a> {
         distance_sorted: bool,
         tracking: Tracking,
         block_plan: Option<&'a BlockFilterPlan>,
+        filter_ids: Option<&'a GeoBlockFilterIds>,
         first_batch_hint: usize,
     ) -> Self {
         let max_batch = engine.options.geo_leaf_page_batch_size;
         let first_batch = GEO_LEAF_PAGE_FIRST_BATCH_SIZE.max(first_batch_hint).min(max_batch);
-        let mut candidates: Vec<Candidate<GeoLeafEntry>> = leaves.iter().filter_map(|leaf| leaf_candidate(geo, leaf, block_plan)).collect();
+        let mut candidates: Vec<Candidate<GeoLeafEntry>> = leaves.iter().filter_map(|leaf| leaf_candidate(geo, leaf, block_plan, filter_ids)).collect();
         let mut tracking = tracking;
         tracking.candidate_leaves += candidates.len();
         if distance_sorted {
@@ -409,6 +533,7 @@ impl<'a> LeafStream<'a> {
             root,
             distance_sorted,
             block_plan,
+            filter_ids,
             first_batch,
             max_batch,
             tracking,
@@ -482,12 +607,13 @@ impl<'a> LeafStream<'a> {
         }
     }
 
-    /// One emission round of the best-first branch merge.
+    /// One emission round of the best-first branch merge using a BinaryHeap (O(L log L)).
     async fn best_step(&mut self) -> Result<()> {
         loop {
             let (should_open, branch) = match &self.mode {
                 StreamMode::Best { branches, next, pool } => {
-                    let open = *next < branches.len() && (pool.is_empty() || branches[*next].min_dist <= pool[0].min_dist);
+                    let top_dist = pool.peek().map(|c| c.0.min_dist);
+                    let open = *next < branches.len() && top_dist.is_none_or(|d| branches[*next].min_dist <= d);
                     (open, if open { Some(branches[*next].item.clone()) } else { None })
                 }
                 _ => return Ok(()),
@@ -504,16 +630,7 @@ impl<'a> LeafStream<'a> {
             let candidates = self.leaf_candidates(&leaves);
             if let StreamMode::Best { next, pool, .. } = &mut self.mode {
                 for candidate in candidates {
-                    let (mut lo, mut hi) = (0usize, pool.len());
-                    while lo < hi {
-                        let mid = (lo + hi) >> 1;
-                        if pool[mid].min_dist < candidate.min_dist {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    pool.insert(lo, candidate);
+                    pool.push(MinLeafCandidate(candidate));
                 }
                 *next += 1;
             }
@@ -525,8 +642,12 @@ impl<'a> LeafStream<'a> {
                 }
                 let limit = if *next < branches.len() { branches[*next].min_dist } else { f64::INFINITY };
                 let mut emit = Vec::new();
-                while !pool.is_empty() && pool[0].min_dist <= limit && emit.len() < self.max_batch {
-                    emit.push(pool.remove(0));
+                while emit.len() < self.max_batch {
+                    if pool.peek().is_some_and(|c| c.0.min_dist <= limit) {
+                        emit.push(pool.pop().unwrap().0);
+                    } else {
+                        break;
+                    }
                 }
                 emit
             }
@@ -625,7 +746,7 @@ impl IndexEngine {
                 &self.options.range_plans.geo_leaf_pages,
                 "geo/point-packs",
                 "geo leaf page",
-                |inflated| Ok(Rc::new(decode_cached_leaf(&inflated, Some(&name))?)),
+                |inflated| Ok(Rc::new(decode_cached_leaf_bytes(inflated, Some(&name))?)),
                 stats,
             )
             .await?;
@@ -806,15 +927,41 @@ impl IndexEngine {
         let available = self.geo_cell_directory_entries(&index, &keys).await?;
         let mut block_stats = BatchStats { wanted: requests.len(), fetched: 0, groups: 0 };
         let decoded = self.load_geo_cell_blocks(&index, available, &mut block_stats).await?;
-        let blocks_by_key: HashMap<String, Rc<GeoCellBlock>> = decoded.into_iter().collect();
+        let str_to_packed: HashMap<&str, GeoCellBlockKey> = requests
+            .iter()
+            .map(|(k, block, group)| {
+                (
+                    k.as_str(),
+                    GeoCellBlockKey {
+                        zoom: block.zoom as u8,
+                        y: block.y,
+                        x: block.x,
+                        group: *group,
+                    },
+                )
+            })
+            .collect();
+        let blocks_by_key: HashMap<GeoCellBlockKey, Rc<GeoCellBlock>> = decoded
+            .into_iter()
+            .filter_map(|(key, block)| str_to_packed.get(key.as_str()).map(|&packed| (packed, block)))
+            .collect();
         let mut ordinals_by_leaf: HashMap<usize, Vec<usize>> = HashMap::new();
         for cell in &cells {
             let block = geo_cell_block(cell, block_zoom);
             for code in &selected {
                 let group = (*code as f64 / group_size).floor() as i64;
-                let key = geo_cell_block_key(&geo.field, &index_facet, group, &block);
-                let route_key = geo_cell_route_key(level as u64, cell.x as u64, cell.y as u64, *code as u64);
-                let Some(route) = blocks_by_key.get(&key).and_then(|block| block.route(&route_key)) else { continue };
+                let bkey = GeoCellBlockKey {
+                    zoom: block.zoom as u8,
+                    y: block.y,
+                    x: block.x,
+                    group,
+                };
+                let Some(route) = blocks_by_key
+                    .get(&bkey)
+                    .and_then(|blk| blk.route_packed(level as u64, cell.x as u64, cell.y as u64, *code as u64))
+                else {
+                    continue;
+                };
                 for member in &route.members {
                     let accepted = ordinals_by_leaf.entry(member.leaf as usize).or_default();
                     for ordinal in &member.ordinals {
@@ -934,22 +1081,38 @@ impl IndexEngine {
         let geo_ordered = distance_sorted || route_sorted;
         let mut tracking = Tracking::default();
         let geo_block_plan = if doc_filter_plan.as_ref().map(|p| p.active).unwrap_or(false) { Some(self.make_block_filter_plan(filters)?) } else { None };
+        let geo_block_filter_ids = geo_block_plan.as_ref().map(|plan| GeoBlockFilterIds::build(&self.geo_block_filters(), plan));
         let mut cell_branch_stats = BatchStats::default();
-        // The sparse index covers type too, so it can replace the entire
-        // category-cell lookup. Keep the usual parallel root fetch on both paths.
-        let (root, (access, cell_routing)) = join2(self.load_geo_tree_root(&geo.field), async {
-            let access = self.geo_access(geo, doc_filter_plan.as_ref()).await;
-            let cells = if access.is_none() {
-                self.geo_cell_routed_leaves(geo, doc_filter_plan.as_ref(), &mut cell_branch_stats).await
-            } else {
-                Ok(None)
-            };
-            (access, cells)
-        }).await;
+        // Run sparse access masks and category-cell routing together so both
+        // can intersect their leaf/ordinal sets instead of bypassing cell routing.
+        let (root, (access, cell_routing)) = join2(
+            self.load_geo_tree_root(&geo.field),
+            join2(
+                self.geo_access(geo, doc_filter_plan.as_ref()),
+                self.geo_cell_routed_leaves(geo, doc_filter_plan.as_ref(), &mut cell_branch_stats),
+            ),
+        )
+        .await;
         let (root, cell_routing) = (root?, cell_routing?);
         tracking.branch_fetch.add(cell_branch_stats);
         let Some(root) = root else { return Ok(None) };
         let selected = access.as_ref().and_then(|a| a.select(&root));
+        // When both sparse access masks and cell routing are active, intersect
+        // them so we only visit leaves and ordinals permitted by both.
+        let cell_routing = match (cell_routing, selected.as_ref()) {
+            (Some(mut routing), Some(access_map)) => {
+                routing.ordinals_by_leaf.retain(|leaf_idx, ords| {
+                    let Some(allowed) = access_map.get(leaf_idx) else {
+                        return false;
+                    };
+                    ords.retain(|ord| allowed.binary_search(ord).is_ok());
+                    !ords.is_empty()
+                });
+                routing.leaves.retain(|leaf| routing.ordinals_by_leaf.contains_key(&leaf.index));
+                Some(routing)
+            }
+            (other, _) => other,
+        };
         let effective_plan: Option<DocFilterPlan> = doc_filter_plan.map(|plan| {
             let mut plan = plan;
             if let Some(routing) = &cell_routing {
@@ -984,16 +1147,18 @@ impl IndexEngine {
         });
         let text_set: Option<HashSet<i32>> = text_match_docs.map(|docs| docs.iter().copied().collect());
 
-        let mut best: Vec<BestItem> = Vec::new();
-        let mut collected: Vec<Row> = Vec::new();
+        let k_cap = k.ceil().max(0.0) as usize;
+        let radius_a = radius.map(radius_to_haversine_a);
+        let mut best_heap: BinaryHeap<BestItem> = BinaryHeap::with_capacity(k_cap.min(1024));
+        let mut collected: Vec<(i32, f64, Option<(Rc<CachedLeaf>, usize)>)> = Vec::new();
         let mut distances: HashMap<i32, f64> = HashMap::new();
-        let mut capsule_rows = HashMap::new();
         let mut leaves_visited = 0usize;
         let mut points_scanned = 0usize;
         let mut points_accepted = 0usize;
         let mut definite_leaves = 0usize;
         let mut stopped_early = false;
-        let kth_distance = |best: &Vec<BestItem>| super::text::kth(best, k).map(|item| item.dist).unwrap_or(f64::INFINITY);
+        let mut kth_dist_meters = f64::INFINITY;
+        let mut kth_a = f64::INFINITY;
         let reverse = geo.route_reverse;
         let route_order = |found: &RouteMatch| -> f64 {
             let total = geo.route.as_ref().map(|r| r.total_meters).unwrap_or(0.0);
@@ -1016,9 +1181,9 @@ impl IndexEngine {
         let first_batch_hint = if text_match_docs.is_some() { GEO_TEXT_LEAF_PAGE_FIRST_BATCH_SIZE } else { GEO_LEAF_PAGE_FIRST_BATCH_SIZE };
         let mut stream = match &cell_routing {
             Some(routing) => {
-                LeafStream::routed(self, geo, root.clone(), &routing.leaves, distance_sorted, tracking, geo_block_plan.as_ref(), first_batch_hint)
+                LeafStream::routed(self, geo, root.clone(), &routing.leaves, distance_sorted, tracking, geo_block_plan.as_ref(), geo_block_filter_ids.as_ref(), first_batch_hint)
             }
-            None => LeafStream::tree(self, geo, root.clone(), distance_sorted, tracking, geo_block_plan.as_ref(), first_batch_hint, selected.as_ref()),
+            None => LeafStream::tree(self, geo, root.clone(), distance_sorted, tracking, geo_block_plan.as_ref(), geo_block_filter_ids.as_ref(), first_batch_hint, selected.as_ref()),
         };
         let capsules_enabled = self.options.get("geoCapsules") != &Value::Bool(false);
         let ordinals = |index: usize, count: usize| {
@@ -1027,27 +1192,46 @@ impl IndexEngine {
                 .or_else(|| selected.as_ref().and_then(|a| a.get(&index)));
             (0..all).chain(routed.into_iter().flatten().copied().take_while(move |i| *i < count))
         };
-        let possible = |candidate: &Candidate<GeoLeafEntry>, leaf: &CachedLeaf, i: usize| {
-            let doc = leaf.docs[i] as i32;
-            if text_set.as_ref().is_some_and(|set| !set.contains(&doc))
-                || bitmap_store.as_ref().is_some_and(|store| !store.matches_doc(doc))
-            {
-                return false;
-            }
-            let (lat, lon) = (leaf.lats_e7[i] as i64, leaf.lons_e7[i] as i64);
-            if !candidate.geo_definite && !geo.point_matches_e7(lat, lon) {
-                return false;
-            }
-            if let (Some(center), Some(limit)) = (near, radius) {
-                if haversine_meters_e7(center.lat_e7 as f64, center.lon_e7 as f64, lat as f64, lon as f64) > limit {
-                    return false;
+        // Evaluate geometry ONCE per ordinal and reuse the result across
+        // doc-value prefetch gating and final ranking/collection.
+        let eval_point = |definite: bool, lat_e7: i64, lon_e7: i64| -> Option<(f64, Option<RouteMatch>)> {
+            if let Some(route) = &geo.route {
+                if !definite && !geo.boxes.is_empty() && !geo.boxes.iter().any(|b| crate::geo::box_contains_point_e7(b, lat_e7, lon_e7)) {
+                    return None;
                 }
+                let found = match_point_to_route(route, lat_e7 as f64 / 1e7, lon_e7 as f64 / 1e7).ok().flatten()?;
+                if found.distance_meters > route.corridor_meters {
+                    return None;
+                }
+                let dist_key = if let Some(near) = near {
+                    let a = haversine_a_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64);
+                    if radius_a.is_some_and(|ra| a > ra) {
+                        return None;
+                    }
+                    a
+                } else {
+                    0.0
+                };
+                return Some((dist_key, Some(found)));
             }
-            !chunk_size.is_some_and(|size| !self.chunk_may_pass(doc as usize / size, effective_plan.as_ref()))
+            if let Some(near) = near {
+                if !definite && radius_a.is_none() && !geo.boxes.is_empty() && !geo.boxes.iter().any(|b| crate::geo::box_contains_point_e7(b, lat_e7, lon_e7)) {
+                    return None;
+                }
+                let a = haversine_a_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64);
+                if radius_a.is_some_and(|ra| a > ra) {
+                    return None;
+                }
+                return Some((a, None));
+            }
+            if !definite && !geo.boxes.is_empty() && !geo.boxes.iter().any(|b| crate::geo::box_contains_point_e7(b, lat_e7, lon_e7)) {
+                return None;
+            }
+            Some((0.0, None))
         };
         let mut prefetched = 0;
         while let Some((candidate, leaf_page)) = stream.next().await? {
-            if distance_sorted && best.len() as f64 >= k && candidate.min_dist > kth_distance(&best) {
+            if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && candidate.min_dist > kth_dist_meters {
                 stopped_early = true;
                 break;
             }
@@ -1057,19 +1241,24 @@ impl IndexEngine {
             }
             points_scanned += leaf_page.count;
             let mut code_data: Option<ValueStore> = bitmap_store.clone().map(|bitmaps| ValueStore { bitmaps: Some(bitmaps), ..Default::default() });
-            // A routed page can contain hundreds of unrelated points. Fetch
-            // residual doc values only for possible matches, then apply the
-            // full filter plan to those exact same ordinals.
-            let mut selected = Vec::new();
+            // Evaluated candidates for this leaf: (ordinal, doc, dist_key, route_match).
+            let mut leaf_candidates: Vec<(usize, i32, f64, Option<RouteMatch>)> = Vec::new();
             if !residual_fields.is_empty() {
-                // Only prefetch across the already loaded leaf batch. The
-                // first column can eliminate the rest of the reads entirely.
                 if let Some((_, name, _)) = first_facet {
                     if prefetched == 0 {
                         let mut ids = Vec::new();
                         for (c, leaf) in std::iter::once((&candidate, &leaf_page)).chain(stream.ready.iter().map(|(c, leaf)| (c, leaf))) {
                             for i in ordinals(c.item.index, leaf.count) {
-                                if possible(c, leaf, i) { ids.push(leaf.docs[i] as i32); }
+                                let doc = leaf.docs[i] as i32;
+                                if text_set.as_ref().is_some_and(|set| !set.contains(&doc))
+                                    || bitmap_store.as_ref().is_some_and(|store| !store.matches_doc(doc))
+                                    || chunk_size.is_some_and(|sz| !self.chunk_may_pass(doc as usize / sz, effective_plan.as_ref()))
+                                {
+                                    continue;
+                                }
+                                if eval_point(c.geo_definite, leaf.lats_e7[i] as i64, leaf.lons_e7[i] as i64).is_some() {
+                                    ids.push(doc);
+                                }
                             }
                         }
                         self.ensure_doc_values_for_docs(std::slice::from_ref(name), &ids).await?;
@@ -1081,51 +1270,42 @@ impl IndexEngine {
                 let mut docs = Vec::new();
                 for i in ordinals(candidate.item.index, leaf_page.count) {
                     let doc = leaf_page.docs[i] as i32;
-                    if !possible(&candidate, &leaf_page, i)
+                    if text_set.as_ref().is_some_and(|set| !set.contains(&doc))
+                        || bitmap_store.as_ref().is_some_and(|store| !store.matches_doc(doc))
+                        || chunk_size.is_some_and(|sz| !self.chunk_may_pass(doc as usize / sz, effective_plan.as_ref()))
                         || first_facet.is_some_and(|(_, name, codes)| !self.doc_value(name, doc).facet_matches(codes))
                     {
                         continue;
                     }
-                    selected.push(i);
+                    let Some((dist_key, route_match)) = eval_point(candidate.geo_definite, leaf_page.lats_e7[i] as i64, leaf_page.lons_e7[i] as i64) else {
+                        continue;
+                    };
+                    if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && dist_key > kth_a {
+                        continue;
+                    }
+                    leaf_candidates.push((i, doc, dist_key, route_match));
                     docs.push(doc);
                 }
                 if docs.is_empty() {
                     continue;
                 }
                 code_data = merge_value_stores(self.value_store_for_docs(&residual_fields, &docs).await?, bitmap_store.clone());
+            } else {
+                for i in ordinals(candidate.item.index, leaf_page.count) {
+                    let doc = leaf_page.docs[i] as i32;
+                    if text_set.as_ref().is_some_and(|set| !set.contains(&doc)) {
+                        continue;
+                    }
+                    let Some((dist_key, route_match)) = eval_point(candidate.geo_definite, leaf_page.lats_e7[i] as i64, leaf_page.lons_e7[i] as i64) else {
+                        continue;
+                    };
+                    if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && dist_key > kth_a {
+                        continue;
+                    }
+                    leaf_candidates.push((i, doc, dist_key, route_match));
+                }
             }
-            let unfiltered = if residual_fields.is_empty() { leaf_page.count } else { 0 };
-            for i in ordinals(candidate.item.index, unfiltered).chain(selected) {
-                let lat_e7 = leaf_page.lats_e7[i] as i64;
-                let lon_e7 = leaf_page.lons_e7[i] as i64;
-                if !candidate.geo_definite && !geo.point_matches_e7(lat_e7, lon_e7) {
-                    continue;
-                }
-                let route_match = match &geo.route {
-                    Some(route) => match_point_to_route(route, lat_e7 as f64 / 1e7, lon_e7 as f64 / 1e7).ok().flatten(),
-                    None => None,
-                };
-                if let (Some(found), Some(route)) = (&route_match, &geo.route) {
-                    if found.distance_meters > route.corridor_meters {
-                        continue;
-                    }
-                }
-                let mut dist = 0.0;
-                if let Some(near) = near {
-                    dist = haversine_meters_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64);
-                    if radius.map(|r| dist > r).unwrap_or(false) {
-                        continue;
-                    }
-                }
-                if distance_sorted && best.len() as f64 >= k && dist > kth_distance(&best) {
-                    continue;
-                }
-                let doc = leaf_page.docs[i] as i32;
-                if let Some(text_set) = &text_set {
-                    if !text_set.contains(&doc) {
-                        continue;
-                    }
-                }
+            for (i, doc, dist_key, route_match) in leaf_candidates {
                 if plan_active {
                     if let Some(plan) = &effective_plan {
                         if !self.passes_filter_plan(doc, code_data.as_ref(), plan, None) {
@@ -1134,30 +1314,33 @@ impl IndexEngine {
                     }
                 }
                 points_accepted += 1;
-                if capsules_enabled && leaf_page.columns.is_some() {
-                    capsule_rows.insert(doc, (leaf_page.clone(), i));
-                }
+                let capsule = (capsules_enabled && leaf_page.columns.is_some()).then(|| (leaf_page.clone(), i));
                 if geo_ordered {
-                    let order = if route_sorted { route_match.as_ref().map(route_order).unwrap_or(f64::NAN) } else { dist };
-                    let (mut lo, mut hi) = (0usize, best.len());
-                    while lo < hi {
-                        let mid = (lo + hi) >> 1;
-                        if best[mid].dist < order || (best[mid].dist == order && best[mid].doc < doc) {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
+                    if k_cap == 0 {
+                        continue;
+                    }
+                    let order = if route_sorted { route_match.as_ref().map(route_order).unwrap_or(f64::NAN) } else { dist_key };
+                    if best_heap.len() < k_cap {
+                        best_heap.push(BestItem { doc, dist: order, route_match, capsule });
+                        if distance_sorted && best_heap.len() == k_cap {
+                            kth_a = best_heap.peek().unwrap().dist;
+                            kth_dist_meters = haversine_a_to_meters(kth_a);
+                        }
+                    } else if let Some(worst) = best_heap.peek() {
+                        if order < worst.dist || (order == worst.dist && doc < worst.doc) {
+                            best_heap.pop(); // Drops evicted capsule Rc immediately!
+                            best_heap.push(BestItem { doc, dist: order, route_match, capsule });
+                            if distance_sorted {
+                                kth_a = best_heap.peek().unwrap().dist;
+                                kth_dist_meters = haversine_a_to_meters(kth_a);
+                            }
                         }
                     }
-                    best.insert(lo, BestItem { doc, dist: order, route_match });
-                    // `best.length = Math.ceil(k)`.
-                    if best.len() as f64 > k {
-                        best.truncate(k.ceil() as usize);
-                    }
                 } else {
-                    collected.push((doc, 0.0));
                     if near.is_some() {
-                        distances.insert(doc, dist);
+                        distances.insert(doc, haversine_a_to_meters(dist_key));
                     }
+                    collected.push((doc, 0.0, capsule));
                     if collected.len() as f64 >= k {
                         stopped_early = true;
                         break;
@@ -1171,32 +1354,45 @@ impl IndexEngine {
         let tracking = stream.tracking;
         drop(stream);
 
-        let rows: Vec<Row> = if geo_ordered {
-            {
-                let (from, to) = super::federation::slice_bounds(best.len(), offset, offset + size as f64);
-                best[from..to].iter().map(|item| (item.doc, 0.0)).collect()
-            }
+        let mut best: Vec<BestItem> = if geo_ordered {
+            let mut v = best_heap.into_vec();
+            v.sort();
+            v
         } else {
-            super::text::page_slice(&collected, offset, size)
+            Vec::new()
         };
-        if distance_sorted {
-            for item in &best {
-                distances.insert(item.doc, item.dist);
+        let mut capsule_by_doc: HashMap<i32, Map<String, Value>> = HashMap::new();
+        let rows: Vec<Row> = if geo_ordered {
+            let (from, to) = super::federation::slice_bounds(best.len(), offset, offset + size as f64);
+            let mut slice_rows = Vec::with_capacity(to.saturating_sub(from));
+            for item in &mut best[from..to] {
+                if let Some((leaf, ordinal)) = item.capsule.take() {
+                    capsule_by_doc.insert(item.doc, leaf.row(ordinal)?);
+                }
+                if distance_sorted {
+                    distances.insert(item.doc, haversine_a_to_meters(item.dist));
+                }
+                slice_rows.push((item.doc, 0.0));
             }
-        }
+            slice_rows
+        } else {
+            let (from, to) = super::federation::slice_bounds(collected.len(), offset, offset + size as f64);
+            let mut slice_rows = Vec::with_capacity(to.saturating_sub(from));
+            for (doc, score, capsule) in &mut collected[from..to] {
+                if let Some((leaf, ordinal)) = capsule.take() {
+                    capsule_by_doc.insert(*doc, leaf.row(ordinal)?);
+                }
+                slice_rows.push((*doc, *score));
+            }
+            slice_rows
+        };
         let mut route_matches: HashMap<i32, (Option<RouteMatch>, f64)> = HashMap::new();
         if route_sorted {
             for item in &best {
                 route_matches.insert(item.doc, (item.route_match.clone(), item.dist));
             }
         }
-        let (mut results, payload) = if !capsule_rows.is_empty() {
-            let mut capsule_by_doc = HashMap::new();
-            for (doc, _) in &rows {
-                if let Some((leaf, ordinal)) = capsule_rows.get(doc) {
-                    capsule_by_doc.insert(*doc, leaf.row(*ordinal)?);
-                }
-            }
+        let (mut results, payload) = if !capsule_by_doc.is_empty() {
             self.rows_to_geo_capsule_results(&rows, &capsule_by_doc).await?
         } else {
             let mut context = ResultContext::new(false, PreferDocPages::Yes);
@@ -1256,7 +1452,8 @@ impl IndexEngine {
             lane.push_str("CategoryCells");
         }
         let mut stats = Map::new();
-        stats.insert("exact".into(), json!(if geo_ordered { true } else { exact_total }));
+        stats.insert("exact".into(), json!(exact_total));
+        stats.insert("topKProven".into(), json!(geo_ordered || exact_total));
         stats.insert("geoLane".into(), json!(lane));
         stats.insert("geoField".into(), json!(geo.field));
         stats.insert("geoDistanceSorted".into(), json!(distance_sorted));
@@ -1330,12 +1527,13 @@ impl IndexEngine {
         let Some(root) = self.load_geo_tree_root(&geo.field).await? else { return Ok(()) };
         self.ensure_facet_dictionaries(&filters.facet_fields()).await?;
         let block_plan = self.make_block_filter_plan(filters)?;
+        let block_filter_ids = GeoBlockFilterIds::build(&self.geo_block_filters(), &block_plan);
         let mut tracking = Tracking::default();
         let mut candidate_points: u64 = 0;
         let mut candidate_leaf_bytes: u64 = 0;
         if root.levels == 1 {
             for leaf in root.leaves.as_deref().unwrap_or(&[]) {
-                if geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), Some(&block_plan)).is_some() {
+                if geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), Some(&block_plan), Some(&block_filter_ids)).is_some() {
                     candidate_points += leaf.count;
                     candidate_leaf_bytes += leaf.pointer.length;
                 }
@@ -1346,7 +1544,7 @@ impl IndexEngine {
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
-                .filter(|branch| geo_candidate(geo, &branch.bbox, branch.filters.as_ref(), Some(&block_plan)).is_some())
+                .filter(|branch| geo_candidate(geo, &branch.bbox, branch.filters.as_ref(), Some(&block_plan), Some(&block_filter_ids)).is_some())
                 .collect();
             if candidates.len() > 32 {
                 return Ok(());
@@ -1354,7 +1552,7 @@ impl IndexEngine {
             let pages = self.load_geo_branch_pages(&geo.field, &root, &candidates, &mut tracking.branch_fetch).await?;
             for page in &pages {
                 for leaf in &page.leaves {
-                    if geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), Some(&block_plan)).is_some() {
+                    if geo_candidate(geo, &leaf.bbox, leaf.filters.as_ref(), Some(&block_plan), Some(&block_filter_ids)).is_some() {
                         candidate_points += leaf.count;
                         candidate_leaf_bytes += leaf.pointer.length;
                     }
@@ -1373,7 +1571,7 @@ impl IndexEngine {
             }
         }
         let mut doc_set: HashSet<i32> = HashSet::new();
-        let mut stream = LeafStream::tree(self, geo, root.clone(), false, tracking, Some(&block_plan), GEO_LEAF_PAGE_FIRST_BATCH_SIZE, None);
+        let mut stream = LeafStream::tree(self, geo, root.clone(), false, tracking, Some(&block_plan), Some(&block_filter_ids), GEO_LEAF_PAGE_FIRST_BATCH_SIZE, None);
         while let Some((candidate, leaf_page)) = stream.next().await? {
             for i in 0..leaf_page.count {
                 if candidate.geo_definite || geo.point_matches_e7(leaf_page.lats_e7[i] as i64, leaf_page.lons_e7[i] as i64) {
@@ -1456,18 +1654,28 @@ impl IndexEngine {
                     }
                 }
             }
-            let dist = match geo.near {
-                Some(near) => haversine_meters_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64),
+            let dist_a = match geo.near {
+                Some(near) => haversine_a_e7(near.lat_e7 as f64, near.lon_e7 as f64, lat_e7 as f64, lon_e7 as f64),
                 None => 0.0,
             };
-            matched.push((doc, dist));
+            matched.push((doc, dist_a));
         }
-        matched.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
-        let rows: Vec<Row> = super::text::page_slice(&matched, offset, size).iter().map(|(doc, _)| (*doc, 0.0)).collect();
+        let total_matched = matched.len();
+        let k_select = (k.ceil().max(0.0) as usize).min(total_matched);
+        let cmp = |a: &(i32, f64), b: &(i32, f64)| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0));
+        if k_select > 0 && k_select < total_matched {
+            matched.select_nth_unstable_by(k_select, cmp);
+            matched[..k_select].sort_by(cmp);
+        } else {
+            matched.sort_by(cmp);
+        }
+        let (from, to) = super::federation::slice_bounds(total_matched, offset, offset + size as f64);
+        let slice = &matched[from..to];
+        let rows: Vec<Row> = slice.iter().map(|(doc, _)| (*doc, 0.0)).collect();
         let mut context = ResultContext::new(false, PreferDocPages::Yes);
         let mut results = self.rows_to_results(&rows, &mut context).await?;
         if geo.near.is_some() {
-            let by_doc: HashMap<i32, f64> = matched.iter().copied().collect();
+            let by_doc: HashMap<i32, f64> = slice.iter().map(|&(doc, a)| (doc, haversine_a_to_meters(a))).collect();
             for result in results.iter_mut() {
                 let Some(object) = result.as_object_mut() else { continue };
                 let index = object.get("index").and_then(Value::as_i64).map(|i| i as i32);
@@ -1488,7 +1696,7 @@ impl IndexEngine {
         stats.insert("geoTraversalBytesEstimated".into(), num(js_round(expected_traversal_bytes)));
         PayloadStats::from_context(&context).write(&mut stats);
         Ok(Some(json!({
-            "total": matched.len(),
+            "total": total_matched,
             "results": results,
             "page": num(page),
             "size": size,

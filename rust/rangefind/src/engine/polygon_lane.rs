@@ -7,18 +7,18 @@
 //! - Exact `geoContains` and `geoIntersects` semantics matching
 //!   `CarnetForet/shared/contracts/TERRITOIRES.md`
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
 
 use crate::error::{Error, Result};
 use crate::geo::polygons::{
-    bbox_contains_point_with_margin, bbox_intersects_f64, bbox_intersects_i32, bbox_to_deg,
-    classify_polygon_feature, decode_polygon_branch, decode_polygon_leaf, decode_polygon_root,
-    feature_geometry_json, layer_mask_from_id, layer_mask_overlaps, PolygonBranchPage,
+    bbox_contains_point_with_margin, bbox_intersects_i32, bbox_to_deg, classify_polygon_feature,
+    decode_polygon_branch, decode_polygon_leaf_with_lod, decode_polygon_root, feature_geometry_json,
+    feature_intersects_bbox, layer_mask_from_id, split_antimeridian_bbox_i32, PolygonBranchPage,
     PolygonChildEntry, PolygonChildKind, PolygonLeafPage, PolygonTreeRoot,
     GEO_POLY_DEFAULT_MARGIN_METERS, METERS_PER_DEGREE,
 };
@@ -29,7 +29,10 @@ use crate::util::json::to_number;
 
 use super::io::{group_item_bytes, inflate_object, Io};
 
-const POLYGON_RANGE_PLAN: RangePlan = RangePlan::new(64.0 * 1024.0, 64.0 * 1024.0, f64::INFINITY);
+const POLYGON_RANGE_PLAN: RangePlan = RangePlan::new(64.0 * 1024.0, 64.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PageCacheKey(u32, u64, u32);
 
 pub struct PolygonLane {
     pub manifest: Value,
@@ -41,8 +44,9 @@ pub struct PolygonLane {
     lod_tolerance_degrees: f64,
     root_pointer: Pointer,
     root_slot: PromiseSlot<Rc<PolygonTreeRoot>>,
-    branches: PromiseCache<String, Rc<PolygonBranchPage>>,
-    leaves: PromiseCache<String, Rc<PolygonLeafPage>>,
+    pack_ids: RefCell<HashMap<Rc<str>, u32>>,
+    branches: PromiseCache<PageCacheKey, Rc<PolygonBranchPage>>,
+    leaves: PromiseCache<PageCacheKey, Rc<PolygonLeafPage>>,
 }
 
 #[derive(Default)]
@@ -81,10 +85,21 @@ impl TraversalStats {
 }
 
 struct LayerFilter {
-    lo: u32,
-    hi: u32,
-    ids: HashSet<usize>,
+    mask: u64,
     empty: bool,
+}
+
+impl LayerFilter {
+    #[inline]
+    fn contains(&self, layer_id: usize) -> bool {
+        layer_id < 64 && (self.mask & (1u64 << layer_id)) != 0
+    }
+
+    #[inline]
+    fn overlaps(&self, lo: u32, hi: u32) -> bool {
+        let entry_mask = (lo as u64) | ((hi as u64) << 32);
+        (entry_mask & self.mask) != 0
+    }
 }
 
 struct KindFilter {
@@ -114,29 +129,20 @@ fn pointer_from_json(value: &Value) -> Result<Pointer> {
     Ok(Pointer { pack: Rc::from(pack), offset, length, logical_length, checksum, checksum_row: None })
 }
 
-fn pointer_cache_key(pointer: &Pointer) -> String {
-    format!("{}:{}:{}", pointer.pack, pointer.offset, pointer.length)
-}
-
 fn build_layer_filter(root: &PolygonTreeRoot, layers: Option<&Value>) -> Option<LayerFilter> {
     let items = layers?.as_array()?;
     if items.is_empty() {
         return None;
     }
-    let mut lo = 0u32;
-    let mut hi = 0u32;
-    let mut ids = HashSet::new();
+    let mut mask = 0u64;
     for item in items {
         let Some(name) = item.as_str() else { continue };
         if let Some(&id) = root.layer_index.get(name) {
-            ids.insert(id);
             let (m_lo, m_hi) = layer_mask_from_id(id);
-            lo |= m_lo;
-            hi |= m_hi;
+            mask |= (m_lo as u64) | ((m_hi as u64) << 32);
         }
     }
-    let empty = ids.is_empty();
-    Some(LayerFilter { lo, hi, ids, empty })
+    Some(LayerFilter { mask, empty: mask == 0 })
 }
 
 fn build_kind_filter(root: &PolygonTreeRoot, kinds: Option<&Value>) -> Option<KindFilter> {
@@ -209,9 +215,19 @@ impl PolygonLane {
             lod_tolerance_degrees,
             root_pointer,
             root_slot: PromiseSlot::default(),
+            pack_ids: RefCell::new(HashMap::new()),
             branches: PromiseCache::budgeted(budget, "geoPolygonBranches"),
             leaves: PromiseCache::budgeted(budget, "geoPolygonLeaves"),
         }))
+    }
+
+    fn cache_key(&self, pointer: &Pointer) -> Result<PageCacheKey> {
+        let len = u32::try_from(pointer.length)
+            .map_err(|_| Error::new("Rangefind geo polygon page length exceeds 4 GiB."))?;
+        let mut ids = self.pack_ids.borrow_mut();
+        let next = ids.len() as u32;
+        let pack_id = *ids.entry(pointer.pack.clone()).or_insert(next);
+        Ok(PageCacheKey(pack_id, pointer.offset, len))
     }
 
     fn pack_url(&self, pack: &str) -> String {
@@ -252,7 +268,7 @@ impl PolygonLane {
 
     async fn load_pages<V, D>(
         &self,
-        cache: &PromiseCache<String, V>,
+        cache: &PromiseCache<PageCacheKey, V>,
         entries: &[PolygonChildEntry],
         label_prefix: &str,
         decode: D,
@@ -263,24 +279,24 @@ impl PolygonLane {
         D: Fn(&PolygonChildEntry, &[u8]) -> Result<V>,
     {
         let mut observed: Vec<Promise<V>> = Vec::with_capacity(entries.len());
-        let mut pending: Vec<(Pointer, (String, PolygonChildEntry, Promise<V>))> = Vec::new();
+        let mut pending: Vec<(Pointer, (PageCacheKey, PolygonChildEntry, Promise<V>))> = Vec::new();
         let mut guard = ReservationGuard::new(cache);
         let mut seen = HashSet::new();
         for entry in entries {
-            let key = pointer_cache_key(&entry.pointer);
+            let key = self.cache_key(&entry.pointer)?;
             if let Some(existing) = cache.get(&key) {
                 stats.cache_hits += 1;
                 observed.push(existing);
                 continue;
             }
-            if !seen.insert(key.clone()) {
+            if !seen.insert(key) {
                 if let Some(existing) = cache.get(&key) {
                     observed.push(existing);
                 }
                 continue;
             }
-            let promise = cache.reserve(key.clone());
-            guard.push(key.clone(), promise.clone());
+            let promise = cache.reserve(key);
+            guard.push(key, promise.clone());
             observed.push(promise.clone());
             pending.push((entry.pointer.clone(), (key, entry.clone(), promise)));
         }
@@ -329,7 +345,7 @@ impl PolygonLane {
     async fn collect_candidate_leaves(
         &self,
         root: &PolygonTreeRoot,
-        query_bbox_q: [i32; 4],
+        query_bboxes_q: &[[i32; 4]],
         layer_filter: Option<&LayerFilter>,
         stats: &mut TraversalStats,
     ) -> Result<Vec<PolygonChildEntry>> {
@@ -339,7 +355,7 @@ impl PolygonLane {
         loop {
             let mut next_branches = Vec::new();
             for entry in current_entries {
-                if !bbox_intersects_i32(entry.bbox, query_bbox_q) {
+                if !query_bboxes_q.iter().any(|qb| bbox_intersects_i32(entry.bbox, *qb)) {
                     match current_kind {
                         PolygonChildKind::Branch => stats.branches_pruned += 1,
                         PolygonChildKind::Leaf => stats.leaves_pruned += 1,
@@ -347,7 +363,7 @@ impl PolygonLane {
                     continue;
                 }
                 if let Some(filter) = layer_filter {
-                    if !layer_mask_overlaps(entry.layer_mask_lo, entry.layer_mask_hi, filter.lo, filter.hi) {
+                    if !filter.overlaps(entry.layer_mask_lo, entry.layer_mask_hi) {
                         match current_kind {
                             PolygonChildKind::Branch => {
                                 stats.branches_pruned += 1;
@@ -429,14 +445,23 @@ impl PolygonLane {
         let scale = root.scale;
         let scale_f = scale as f64;
         let margin_lat = margin_meters / METERS_PER_DEGREE;
-        let margin_lon = margin_lat / (lat * std::f64::consts::PI / 180.0).cos().max(0.1);
-        let query_bbox_q = [
-            ((lon - margin_lon) * scale_f).floor() as i32,
-            ((lat - margin_lat) * scale_f).floor() as i32,
-            ((lon + margin_lon) * scale_f).ceil() as i32,
-            ((lat + margin_lat) * scale_f).ceil() as i32,
-        ];
-        let candidate_leaves = self.collect_candidate_leaves(&root, query_bbox_q, layer_filter.as_ref(), &mut stats).await?;
+        let margin_lon = margin_lat / (lat * std::f64::consts::PI / 180.0).cos().abs().max(0.1);
+        let min_lon_deg = lon - margin_lon;
+        let max_lon_deg = lon + margin_lon;
+        let min_lat_q = ((lat - margin_lat).max(-90.0) * scale_f).floor() as i32;
+        let max_lat_q = ((lat + margin_lat).min(90.0) * scale_f).ceil() as i32;
+        let mut query_bboxes_q = Vec::with_capacity(2);
+        let max_lon_q = (180.0 * scale_f).round() as i32;
+        if min_lon_deg < -180.0 {
+            query_bboxes_q.push([-max_lon_q, min_lat_q, (max_lon_deg * scale_f).ceil() as i32, max_lat_q]);
+            query_bboxes_q.push([((min_lon_deg + 360.0) * scale_f).floor() as i32, min_lat_q, max_lon_q, max_lat_q]);
+        } else if max_lon_deg > 180.0 {
+            query_bboxes_q.push([(min_lon_deg * scale_f).floor() as i32, min_lat_q, max_lon_q, max_lat_q]);
+            query_bboxes_q.push([-max_lon_q, min_lat_q, ((max_lon_deg - 360.0) * scale_f).ceil() as i32, max_lat_q]);
+        } else {
+            query_bboxes_q.push([(min_lon_deg * scale_f).floor() as i32, min_lat_q, (max_lon_deg * scale_f).ceil() as i32, max_lat_q]);
+        }
+        let candidate_leaves = self.collect_candidate_leaves(&root, &query_bboxes_q, layer_filter.as_ref(), &mut stats).await?;
         if candidate_leaves.is_empty() {
             return Ok(json!({ "matches": [], "total": 0, "stats": stats.to_json() }));
         }
@@ -446,16 +471,26 @@ impl PolygonLane {
                 &self.leaves,
                 &candidate_leaves,
                 "geo polygon leaf",
-                |_entry, raw| Ok(Rc::new(decode_polygon_leaf(raw)?)),
+                |_entry, raw| Ok(Rc::new(decode_polygon_leaf_with_lod(raw, include_geometry)?)),
                 &mut stats,
             )
             .await?;
 
-        let mut matched: Vec<(usize, usize, f64, String, Value)> = Vec::new();
+        struct MatchedContains {
+            leaf: Rc<PolygonLeafPage>,
+            idx: usize,
+            layer_id: usize,
+            kind_id: usize,
+            distance: f64,
+            edge_distance: f64,
+            state: &'static str,
+            bbox_deg: [f64; 4],
+        }
+        let mut matched: Vec<MatchedContains> = Vec::new();
         for leaf in leaves {
-            for feature in &leaf.features {
+            for (idx, feature) in leaf.features.iter().enumerate() {
                 if let Some(filter) = &layer_filter {
-                    if !filter.ids.contains(&feature.layer_id) {
+                    if !filter.contains(feature.layer_id) {
                         continue;
                     }
                 }
@@ -475,30 +510,47 @@ impl PolygonLane {
                 let Some(result) = classify_polygon_feature(feature, lon, lat, scale, margin_meters) else {
                     continue;
                 };
+                matched.push(MatchedContains {
+                    leaf: leaf.clone(),
+                    idx,
+                    layer_id: feature.layer_id,
+                    kind_id: feature.kind_id,
+                    distance: result.distance_meters,
+                    edge_distance: result.edge_distance_meters,
+                    state: result.state,
+                    bbox_deg,
+                });
+            }
+        }
+        match sort_mode {
+            "layer" => matched.sort_by(|a, b| a.layer_id.cmp(&b.layer_id).then(a.kind_id.cmp(&b.kind_id)).then(a.leaf.features[a.idx].id.cmp(&b.leaf.features[b.idx].id))),
+            "distance" => matched.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap_or(Ordering::Equal).then(a.kind_id.cmp(&b.kind_id)).then(a.leaf.features[a.idx].id.cmp(&b.leaf.features[b.idx].id))),
+            _ => matched.sort_by(|a, b| a.kind_id.cmp(&b.kind_id).then(a.leaf.features[a.idx].id.cmp(&b.leaf.features[b.idx].id))),
+        }
+        stats.features_matched = matched.len();
+        let total = matched.len();
+        let out: Vec<Value> = matched
+            .into_iter()
+            .take(limit)
+            .map(|item| {
+                let feature = &item.leaf.features[item.idx];
                 let mut obj = Map::new();
                 obj.insert("id".into(), json!(feature.id));
                 obj.insert("layer".into(), json!(root.layers.get(feature.layer_id).map(String::as_str).unwrap_or("")));
                 obj.insert("kind".into(), json!(root.kinds.get(feature.kind_id).map(String::as_str).unwrap_or("")));
                 obj.insert("name".into(), json!(feature.name));
-                obj.insert("state".into(), json!(result.state));
-                obj.insert("distanceMeters".into(), json!(result.distance_meters));
-                obj.insert("bbox".into(), json!(bbox_deg));
+                obj.insert("state".into(), json!(item.state));
+                obj.insert("distanceMeters".into(), json!(item.distance));
+                obj.insert("edgeDistanceMeters".into(), json!(item.edge_distance));
+                obj.insert("bbox".into(), json!(item.bbox_deg));
                 obj.insert("meta".into(), feature.meta.clone());
                 if include_geometry {
                     let (polygons, lines) = feature_geometry_json(feature, scale, 0.0, self.lod_tolerance_degrees);
                     obj.insert("geometry".into(), json!({ "polygons": polygons, "lines": lines }));
                 }
-                matched.push((feature.layer_id, feature.kind_id, result.distance_meters, feature.id.clone(), Value::Object(obj)));
-            }
-        }
-        match sort_mode {
-            "layer" => matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3))),
-            "distance" => matched.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(Ordering::Equal).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3))),
-            _ => matched.sort_by(|a, b| a.1.cmp(&b.1).then(a.3.cmp(&b.3))),
-        }
-        stats.features_matched = matched.len();
-        let total = matched.len();
-        let out: Vec<Value> = matched.into_iter().take(limit).map(|item| item.4).collect();
+                Value::Object(obj)
+            })
+            .collect();
         Ok(json!({ "matches": out, "total": total, "stats": stats.to_json() }))
     }
 
@@ -531,13 +583,18 @@ impl PolygonLane {
 
         let scale = root.scale;
         let scale_f = scale as f64;
-        let query_bbox_q = [
+        let raw_q = [
             (query_bbox_deg[0] * scale_f).floor() as i32,
             (query_bbox_deg[1] * scale_f).floor() as i32,
             (query_bbox_deg[2] * scale_f).ceil() as i32,
             (query_bbox_deg[3] * scale_f).ceil() as i32,
         ];
-        let candidate_leaves = self.collect_candidate_leaves(&root, query_bbox_q, layer_filter.as_ref(), &mut stats).await?;
+        let (qb1, qb2) = split_antimeridian_bbox_i32(raw_q, scale);
+        let mut query_bboxes_q = vec![qb1];
+        if let Some(second) = qb2 {
+            query_bboxes_q.push(second);
+        }
+        let candidate_leaves = self.collect_candidate_leaves(&root, &query_bboxes_q, layer_filter.as_ref(), &mut stats).await?;
         if candidate_leaves.is_empty() {
             return Ok(json!({ "features": [], "truncated": false, "total": 0, "stats": stats.to_json() }));
         }
@@ -547,16 +604,24 @@ impl PolygonLane {
                 &self.leaves,
                 &candidate_leaves,
                 "geo polygon leaf",
-                |_entry, raw| Ok(Rc::new(decode_polygon_leaf(raw)?)),
+                |_entry, raw| Ok(Rc::new(decode_polygon_leaf_with_lod(raw, true)?)),
                 &mut stats,
             )
             .await?;
 
-        let mut matched: Vec<(usize, usize, String, Value)> = Vec::new();
+        // Filter, sort, and slice BEFORE calling feature_geometry_json!
+        struct MatchedIntersects {
+            leaf: Rc<PolygonLeafPage>,
+            idx: usize,
+            layer_id: usize,
+            kind_id: usize,
+            bbox_deg: [f64; 4],
+        }
+        let mut matched: Vec<MatchedIntersects> = Vec::new();
         for leaf in leaves {
-            for feature in &leaf.features {
+            for (idx, feature) in leaf.features.iter().enumerate() {
                 if let Some(filter) = &layer_filter {
-                    if !filter.ids.contains(&feature.layer_id) {
+                    if !filter.contains(feature.layer_id) {
                         continue;
                     }
                 }
@@ -565,32 +630,45 @@ impl PolygonLane {
                         continue;
                     }
                 }
-                let bbox_deg = bbox_to_deg(feature.bbox, scale);
                 stats.features_tested += 1;
-                if !bbox_intersects_f64(bbox_deg, query_bbox_deg) {
+                if !feature_intersects_bbox(feature, scale, query_bbox_deg) {
                     continue;
                 }
+                let bbox_deg = bbox_to_deg(feature.bbox, scale);
+                matched.push(MatchedIntersects {
+                    leaf: leaf.clone(),
+                    idx,
+                    layer_id: feature.layer_id,
+                    kind_id: feature.kind_id,
+                    bbox_deg,
+                });
+            }
+        }
+        match sort_mode {
+            "layer" => matched.sort_by(|a, b| a.layer_id.cmp(&b.layer_id).then(a.kind_id.cmp(&b.kind_id)).then(a.leaf.features[a.idx].id.cmp(&b.leaf.features[b.idx].id))),
+            _ => matched.sort_by(|a, b| a.kind_id.cmp(&b.kind_id).then(a.leaf.features[a.idx].id.cmp(&b.leaf.features[b.idx].id))),
+        }
+        stats.features_matched = matched.len();
+        let total = matched.len();
+        let truncated = total > limit;
+        let out: Vec<Value> = matched
+            .into_iter()
+            .take(limit)
+            .map(|item| {
+                let feature = &item.leaf.features[item.idx];
                 let (polygons, lines) = feature_geometry_json(feature, scale, tolerance_degrees, self.lod_tolerance_degrees);
                 let mut obj = Map::new();
                 obj.insert("id".into(), json!(feature.id));
                 obj.insert("layer".into(), json!(root.layers.get(feature.layer_id).map(String::as_str).unwrap_or("")));
                 obj.insert("kind".into(), json!(root.kinds.get(feature.kind_id).map(String::as_str).unwrap_or("")));
                 obj.insert("name".into(), json!(feature.name));
-                obj.insert("bbox".into(), json!(bbox_deg));
+                obj.insert("bbox".into(), json!(item.bbox_deg));
                 obj.insert("meta".into(), feature.meta.clone());
                 obj.insert("polygons".into(), polygons);
                 obj.insert("lines".into(), lines);
-                matched.push((feature.layer_id, feature.kind_id, feature.id.clone(), Value::Object(obj)));
-            }
-        }
-        match sort_mode {
-            "layer" => matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))),
-            _ => matched.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2))),
-        }
-        stats.features_matched = matched.len();
-        let total = matched.len();
-        let truncated = total > limit;
-        let out: Vec<Value> = matched.into_iter().take(limit).map(|item| item.3).collect();
+                Value::Object(obj)
+            })
+            .collect();
         Ok(json!({ "features": out, "truncated": truncated, "total": total, "stats": stats.to_json() }))
     }
 

@@ -23,6 +23,8 @@ pub const DEFAULT_REVERSE_LOCALITY_RADIUS_METERS: f64 = 30000.0;
 pub const MAX_REVERSE_GEOCODE_RESULTS: f64 = 25.0;
 pub const NEARBY_SUFFIXES: &[&str] =
     &["near me", "nearby", "around me", "close by", "close to me", "pres de moi", "autour de moi", "a proximite", "proche", "proches"];
+pub const NEARBY_PREFIXES: &[&str] =
+    &["nearby", "nearest", "closest", "near me", "around me", "pres de moi", "proche"];
 pub const NEARBY_CATEGORY_RADII_METERS: [f64; 2] = [10000.0, 50000.0];
 pub const NEAR_TEXT_RADIUS_METERS: f64 = 50000.0;
 pub const WEAK_LOCALITY_ANCHOR_METERS: f64 = 100000.0;
@@ -85,7 +87,7 @@ pub fn set_stats(response: Value, entries: Vec<(&str, Value)>) -> Value {
 pub fn without(base: &Value, keys: &[&str]) -> Value {
     let mut out = spread(base);
     for key in keys {
-        out.shift_remove(*key);
+        out.remove(*key);
     }
     Value::Object(out)
 }
@@ -209,11 +211,7 @@ pub fn coordinate_response(coordinate: LatLon, params: &Value, stats: &Obj, lane
 }
 
 pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    let rad = std::f64::consts::PI / 180.0;
-    let d_lat = (lat2 - lat1) * rad;
-    let d_lon = (lon2 - lon1) * rad;
-    let a = (d_lat / 2.0).sin().powi(2) + (lat1 * rad).cos() * (lat2 * rad).cos() * (d_lon / 2.0).sin().powi(2);
-    6371000.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())
+    crate::geo::tree::haversine_meters(lat1, lon1, lat2, lon2)
 }
 
 /// `nearAnchor(params)`.
@@ -422,34 +420,64 @@ impl QueryIntent {
     }
 }
 
+/// Longest-match multi-word category intent parser (1–3 tokens at head or
+/// tail), with fuzzy fallback when exact lookup fails.
 pub fn parse_osm_query_intent(value: &str, lexicon: &CategoryLexicon) -> Option<QueryIntent> {
     let surface = trim(value);
     let tokens = split_ws(surface);
     if tokens.len() < 2 {
         return None;
     }
-    let first = lookup_category(lexicon, tokens[0]).or_else(|| lookup_category_fuzzy(lexicon, tokens[0]));
-    if let Some(category) = first {
-        let mut locality_tokens: Vec<&str> = tokens[1..].to_vec();
-        let mut connector = false;
-        while let Some(first) = locality_tokens.first() {
-            if !LOCALITY_CONNECTORS.contains(&fold(first).as_str()) {
-                break;
+    let try_head = |allow_fuzzy: bool| -> Option<QueryIntent> {
+        let max_len = 3.min(tokens.len() - 1);
+        for cat_len in (1..=max_len).rev() {
+            let phrase = tokens[..cat_len].join(" ");
+            let matched = lookup_category(lexicon, &phrase)
+                .or_else(|| if allow_fuzzy && cat_len == 1 { lookup_category_fuzzy(lexicon, tokens[0]) } else { None });
+            if let Some(category) = matched {
+                let mut locality_tokens: Vec<&str> = tokens[cat_len..].to_vec();
+                let mut connector = false;
+                while let Some(first) = locality_tokens.first() {
+                    if !LOCALITY_CONNECTORS.contains(&fold(first).as_str()) {
+                        break;
+                    }
+                    locality_tokens.remove(0);
+                    connector = true;
+                }
+                if locality_tokens.is_empty() {
+                    continue;
+                }
+                return Some(QueryIntent {
+                    category,
+                    locality: locality_tokens.join(" "),
+                    order: "category-locality",
+                    connector: Some(connector),
+                });
             }
-            locality_tokens.remove(0);
-            connector = true;
         }
-        if locality_tokens.is_empty() {
-            return None;
+        None
+    };
+    let try_tail = |allow_fuzzy: bool| -> Option<QueryIntent> {
+        let max_len = 3.min(tokens.len() - 1);
+        for cat_len in (1..=max_len).rev() {
+            let split = tokens.len() - cat_len;
+            let phrase = tokens[split..].join(" ");
+            let matched = lookup_category(lexicon, &phrase)
+                .or_else(|| if allow_fuzzy && cat_len == 1 { lookup_category_fuzzy(lexicon, tokens[split]) } else { None });
+            if let Some(category) = matched {
+                let locality = tokens[..split].join(" ");
+                if !locality.is_empty() {
+                    return Some(QueryIntent { category, locality, order: "locality-category", connector: None });
+                }
+            }
         }
-        return Some(QueryIntent { category, locality: locality_tokens.join(" "), order: "category-locality", connector: Some(connector) });
-    }
-    let last_token = tokens[tokens.len() - 1];
-    let last = lookup_category(lexicon, last_token).or_else(|| lookup_category_fuzzy(lexicon, last_token))?;
-    Some(QueryIntent { category: last, locality: tokens[..tokens.len() - 1].join(" "), order: "locality-category", connector: None })
+        None
+    };
+    try_head(false).or_else(|| try_tail(false)).or_else(|| try_head(true)).or_else(|| try_tail(true))
 }
 
-/// `parseNearbyCategoryIntent(value, lexicon)`.
+/// Nearby category intent parser: supports suffix (`"cafe near me"`), prefix
+/// (`"nearby pharmacy"`, `"nearest cafe"`), and fuzzy fallback (`"restaraunt near me"`).
 pub fn parse_nearby_category_intent(value: &str, lexicon: &CategoryLexicon) -> Option<CategoryIntent> {
     let mut normalized = fold(value);
     if normalized.is_empty() {
@@ -459,9 +487,18 @@ pub fn parse_nearby_category_intent(value: &str, lexicon: &CategoryLexicon) -> O
         if normalized == *suffix {
             return None;
         }
-        if normalized.ends_with(&format!(" {suffix}")) {
-            normalized = trim(&normalized[..normalized.len() - suffix.len() - 1]).to_string();
-            break;
+        if let Some(stem) = normalized.strip_suffix(suffix).and_then(|s| s.strip_suffix(' ')) {
+            normalized = trim(stem).to_string();
+            return lookup_category(lexicon, &normalized).or_else(|| lookup_category_fuzzy(lexicon, &normalized));
+        }
+    }
+    for prefix in NEARBY_PREFIXES {
+        if normalized == *prefix {
+            return None;
+        }
+        if let Some(rest) = normalized.strip_prefix(prefix).and_then(|s| s.strip_prefix(' ')) {
+            normalized = trim(rest).to_string();
+            return lookup_category(lexicon, &normalized).or_else(|| lookup_category_fuzzy(lexicon, &normalized));
         }
     }
     lookup_category(lexicon, &normalized)
@@ -896,7 +933,6 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
         return with(response, vec![("suggestions", Value::Array(unique_suggestions(suggestions, size)))]);
     }
     struct Group {
-        key: String,
         text: String,
         weight: f64,
         count: f64,
@@ -904,19 +940,18 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
         shards: Vec<Value>,
     }
     let mut grouped: Vec<Group> = Vec::new();
+    let mut group_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut passthrough: Vec<Value> = Vec::new();
     for item in &suggestions {
         let Some(surface) = street_locality_surface(&js_string_or_empty(field(item, "text"))) else {
             passthrough.push(item.clone());
             continue;
         };
-        let position = match grouped.iter().position(|group| group.key == surface.key) {
-            Some(position) => position,
-            None => {
-                grouped.push(Group { key: surface.key.clone(), text: surface.text, weight: 0.0, count: 0.0, matches: 0, shards: Vec::new() });
-                grouped.len() - 1
-            }
-        };
+        let position = *group_index.entry(surface.key.clone()).or_insert_with(|| {
+            let idx = grouped.len();
+            grouped.push(Group { text: surface.text, weight: 0.0, count: 0.0, matches: 0, shards: Vec::new() });
+            idx
+        });
         let group = &mut grouped[position];
         group.weight += number_or(field(item, "weight"), 0.0);
         group.count += number_or(field(item, "count"), 1.0);
@@ -946,7 +981,7 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
             Value::Object(out)
         })
         .collect();
-    let collapsed_keys: Vec<String> = streets.iter().map(|item| fold_value(field(item, "text"))).collect();
+    let collapsed_keys: std::collections::HashSet<String> = streets.iter().map(|item| fold_value(field(item, "text"))).collect();
     let mut remaining = passthrough;
     for item in &suggestions {
         if let Some(surface) = street_locality_surface(&js_string_or_empty(field(item, "text"))) {
@@ -957,17 +992,17 @@ pub fn collapse_street_suggestions(response: &Value, params: &Value) -> Value {
     }
     let street_count = streets.len();
     let mut merged: Vec<Value> = streets.into_iter().chain(remaining).collect();
+    // Rank by weight first so high-weight exact place/city suggestions are not
+    // buried behind collapsed streets; break ties in favor of street groups.
     merged.sort_by(|left, right| {
-        let street = |item: &Value| (field(item, "type") == Some(&json!("street"))) as i32 as f64;
-        let delta = street(right) - street(left);
-        if delta != 0.0 {
-            return if delta < 0.0 { Ordering::Less } else { Ordering::Greater };
-        }
         let delta = number_or(field(right, "weight"), 0.0) - number_or(field(left, "weight"), 0.0);
         if delta != 0.0 && !delta.is_nan() {
             return if delta < 0.0 { Ordering::Less } else { Ordering::Greater };
         }
-        cmp16(&js_string(field(left, "text")), &js_string(field(right, "text")))
+        let street = |item: &Value| (field(item, "type") == Some(&json!("street"))) as i32;
+        street(right)
+            .cmp(&street(left))
+            .then_with(|| cmp16(&js_string(field(left, "text")), &js_string(field(right, "text"))))
     });
     let out = with(response, vec![("suggestions", Value::Array(unique_suggestions(merged, size)))]);
     with_stats(&out, vec![("osmStreetSuggestionsCollapsed", num(street_count as f64))])
@@ -1006,10 +1041,18 @@ fn suggestion_words(value: &str) -> Vec<SuggestionWord> {
             }
             let word = words.last_mut().unwrap();
             last_start = word.starts.len();
-            for unit in fold(&ch.to_string()).encode_utf16() {
-                word.key.push(unit);
+            if ch.is_ascii() {
+                word.key.push(ch.to_ascii_lowercase() as u16);
                 word.starts.push(offset);
                 word.ends.push(offset + length);
+            } else {
+                let mut buf = [0u8; 4];
+                let folded_ch = fold(ch.encode_utf8(&mut buf));
+                for unit in folded_ch.encode_utf16() {
+                    word.key.push(unit);
+                    word.starts.push(offset);
+                    word.ends.push(offset + length);
+                }
             }
         } else if open && ch.general_category_group() == GeneralCategoryGroup::Mark {
             let word = words.last_mut().unwrap();
@@ -1214,5 +1257,22 @@ mod facet_tests {
             let evaluated = evaluate_osm_constraints(&json!({"details":details}), &parsed.constraints, &ConstraintOptions::default()).unwrap();
             assert_eq!(evaluated.matches, expected);
         }
+    }
+
+    #[test]
+    fn multi_word_prefix_nearby_and_fuzzy_category_intents() {
+        let lexicon = crate::osm::category_lexicon::default_category_lexicon();
+        let gas = parse_osm_query_intent("gas station montreal", lexicon).unwrap();
+        assert_eq!(gas.category.type_, "fuel");
+        assert_eq!(gas.locality, "montreal");
+        let coffee = parse_osm_query_intent("coffee shop laval", lexicon).unwrap();
+        assert_eq!(coffee.category.type_, "cafe");
+        assert_eq!(coffee.locality, "laval");
+        let nearby = parse_nearby_category_intent("nearby pharmacy", lexicon).unwrap();
+        assert_eq!(nearby.type_, "pharmacy");
+        let nearest = parse_nearby_category_intent("nearest cafe", lexicon).unwrap();
+        assert_eq!(nearest.type_, "cafe");
+        let fuzzy = parse_nearby_category_intent("restaraunt near me", lexicon).unwrap();
+        assert_eq!(fuzzy.type_, "restaurant");
     }
 }

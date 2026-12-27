@@ -38,8 +38,23 @@ pub struct GeoCellRoute {
     pub members: Vec<GeoCellMember>,
 }
 
+/// Packed integer key for a category-cell block `(zoom, y, x, group)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GeoCellBlockKey {
+    pub zoom: u8,
+    pub y: u32,
+    pub x: u32,
+    pub group: i64,
+}
+
+/// Pack `(zoom, x, y, code)` into a `u128` for allocation-free lookups.
+#[inline]
+pub fn pack_route_key(zoom: u64, x: u64, y: u64, code: u64) -> u128 {
+    ((zoom & 0xff) as u128) << 112 | ((y & 0xffffff) as u128) << 88 | ((x & 0xffffff) as u128) << 64 | (code as u128)
+}
+
 /// `decodeGeoCellBlock` result. `routes` keeps the JS `Map` order; use
-/// [`GeoCellBlock::route`] for `routes.get(key)`.
+/// [`GeoCellBlock::route`] or [`GeoCellBlock::route_packed`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeoCellBlock {
     pub format: &'static str,
@@ -48,12 +63,19 @@ pub struct GeoCellBlock {
     pub block_y: u64,
     pub routes: Vec<GeoCellRoute>,
     by_key: HashMap<String, usize>,
+    by_packed_key: HashMap<u128, usize>,
 }
 
 impl GeoCellBlock {
     /// `block.routes.get(key)`
     pub fn route(&self, key: &str) -> Option<&GeoCellRoute> {
         self.by_key.get(key).map(|&index| &self.routes[index])
+    }
+
+    /// Allocation-free lookup using packed `(zoom, x, y, code)`.
+    #[inline]
+    pub fn route_packed(&self, zoom: u64, x: u64, y: u64, code: u64) -> Option<&GeoCellRoute> {
+        self.by_packed_key.get(&pack_route_key(zoom, x, y, code)).map(|&index| &self.routes[index])
     }
 }
 
@@ -244,6 +266,7 @@ pub fn decode_geo_cell_block(bytes: &[u8]) -> Result<GeoCellBlock> {
     let count = reader.varint();
     let mut routes: Vec<GeoCellRoute> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut by_packed_key: HashMap<u128, usize> = HashMap::new();
     for _ in 0..count {
         let zoom = reader.varint();
         let x = reader.varint();
@@ -273,11 +296,14 @@ pub fn decode_geo_cell_block(bytes: &[u8]) -> Result<GeoCellBlock> {
                 }
             }
         }
+        let packed = pack_route_key(zoom, x, y, code);
         let key = geo_cell_route_key(zoom, x, y, code);
         match by_key.get(&key) {
             Some(&position) => routes[position].members = members,
             None => {
-                by_key.insert(key.clone(), routes.len());
+                let pos = routes.len();
+                by_packed_key.insert(packed, pos);
+                by_key.insert(key.clone(), pos);
                 routes.push(GeoCellRoute { key, members });
             }
         }
@@ -285,7 +311,7 @@ pub fn decode_geo_cell_block(bytes: &[u8]) -> Result<GeoCellBlock> {
     if reader.pos != bytes.len() {
         return Err(Error::new("Rangefind geo category-cell block has trailing bytes."));
     }
-    Ok(GeoCellBlock { format: GEO_CATEGORY_CELL_FORMAT, block_zoom, block_x, block_y, routes, by_key })
+    Ok(GeoCellBlock { format: GEO_CATEGORY_CELL_FORMAT, block_zoom, block_x, block_y, routes, by_key, by_packed_key })
 }
 
 #[cfg(test)]

@@ -105,6 +105,7 @@ pub(crate) fn trim_collapse(value: &str) -> String {
 }
 
 /// `value.match(/[a-z0-9]+/gu) || []`.
+#[allow(dead_code)]
 pub(crate) fn ascii_alnum_runs(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();

@@ -217,7 +217,7 @@ fn primitives_match_v8() {
     assert_eq!(mismatches[7], 0, "{}", report[7]);
     assert_eq!(mismatches[8], 0, "{}", report[8]);
     // Transcendentals may differ in the last ulp or two (platform libm vs
-    // V8's fdlibm port), never by more.
+    // V8), never by more.
     for (index, name) in names.iter().enumerate().take(7) {
         assert!(worst[index] <= 5e-16, "{name}: {}", report[index]);
     }

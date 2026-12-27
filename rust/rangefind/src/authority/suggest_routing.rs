@@ -114,8 +114,8 @@ pub fn remap_suggest_routing_item(
     is_known: &dyn Fn(&str) -> bool,
 ) -> Map<String, Value> {
     let mut rest = item.clone();
-    let ordinals = rest.shift_remove("ordinals").unwrap_or(Value::Null);
-    let doc_ordinal = rest.shift_remove("docOrdinal").unwrap_or(Value::Null);
+    let ordinals = rest.remove("ordinals").unwrap_or(Value::Null);
+    let doc_ordinal = rest.remove("docOrdinal").unwrap_or(Value::Null);
     let ids = suggest_routing_shards(shard_ids, is_known, &ordinals);
     if !rest.get("doc").unwrap_or(&NULL).is_null() {
         let doc_shard = if doc_ordinal.is_null() { None } else { shard_id_at(shard_ids, &doc_ordinal) };
@@ -124,7 +124,7 @@ pub fn remap_suggest_routing_item(
                 rest.insert("docShard".into(), Value::String(shard.to_string()));
             }
             _ => {
-                rest.shift_remove("doc");
+                rest.remove("doc");
             }
         }
     }

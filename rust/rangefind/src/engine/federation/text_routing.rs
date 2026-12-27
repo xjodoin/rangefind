@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ use crate::util::json::{path, truthy};
 use crate::util::jsstr::cmp16;
 
 use super::super::index::min_should_match_for;
-use super::super::io::{inflate, Io};
+use super::super::io::{inflate_object, Io};
 use super::js_string;
 
 pub const TEXT_ROUTING_PREFIX_MIN_LENGTH: usize = 3;
@@ -30,6 +30,7 @@ pub struct TextRoutingState {
     block: Value,
     base_url: String,
     io: Rc<Io>,
+    verify_checksums: bool,
     shard_index_by_ordinal: Vec<i64>,
     always_selected: Vec<usize>,
     pack_table: Vec<String>,
@@ -59,7 +60,14 @@ struct PrefixScan {
 
 impl TextRoutingState {
     /// `shard_index_of(id)` is `shardIdIndex.get(id)`.
-    pub fn new(block: &Value, base_url: &str, io: Rc<Io>, shard_ids: &[String], shard_index_of: &dyn Fn(&str) -> Option<usize>) -> Self {
+    pub fn new(
+        block: &Value,
+        base_url: &str,
+        io: Rc<Io>,
+        verify_checksums: bool,
+        shard_ids: &[String],
+        shard_index_of: &dyn Fn(&str) -> Option<usize>,
+    ) -> Self {
         let ordinal_ids: Vec<String> = block.get("shard_ids").and_then(Value::as_array).map(|ids| ids.iter().map(js_string).collect()).unwrap_or_default();
         let routed: HashSet<&str> = ordinal_ids.iter().map(String::as_str).collect();
         let shard_index_by_ordinal = ordinal_ids.iter().map(|id| shard_index_of(id).map(|index| index as i64).unwrap_or(-1)).collect();
@@ -81,6 +89,7 @@ impl TextRoutingState {
             block: block.clone(),
             base_url: base_url.to_string(),
             io,
+            verify_checksums,
             shard_index_by_ordinal,
             always_selected,
             pack_table,
@@ -134,7 +143,7 @@ impl TextRoutingState {
             .get_or_load(key, async {
                 let url = resolve_url(&self.base_url, &format!("text-routing/packs/{}", entry.pack));
                 let compressed = self.io.fetch_range(&url, entry.offset, entry.length).await?;
-                let bytes = inflate(&compressed)?;
+                let bytes = inflate_object(&compressed, entry, &format!("text routing segment {}", entry.pack), self.verify_checksums)?;
                 Ok(Rc::new(parse_text_routing_segment(&bytes)?))
             })
             .await
@@ -171,12 +180,13 @@ impl TextRoutingState {
         }
         let mut page_index = floor_directory_page_index(&root, prefix).max(0) as usize;
         let upper = format!("{prefix}\u{ffff}");
-        let mut selected: Vec<usize> = Vec::new();
-        let add = |selected: &mut Vec<usize>, index: usize| {
-            if !selected.contains(&index) {
-                selected.push(index);
-            }
-        };
+        let segment_limit = self
+            .block
+            .get("prefix_segment_limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or_else(|| (prefix.chars().count() * 8).clamp(TEXT_ROUTING_PREFIX_SEGMENT_LIMIT, 64));
+        let mut selected: HashSet<usize> = HashSet::new();
         let mut segments = 0usize;
         while page_index < root.pages.len() {
             let summary = &root.pages[page_index];
@@ -188,9 +198,9 @@ impl TextRoutingState {
             while key_index < page.keys.len() {
                 let key = &page.keys[key_index];
                 if key.cmp_js(&upper) == Ordering::Greater {
-                    return Ok(PrefixScan { indexes: selected, complete: true, segments });
+                    return Ok(PrefixScan { indexes: selected.into_iter().collect(), complete: true, segments });
                 }
-                if segments >= TEXT_ROUTING_PREFIX_SEGMENT_LIMIT {
+                if segments >= segment_limit {
                     return Ok(PrefixScan { indexes: Vec::new(), complete: false, segments });
                 }
                 segments += 1;
@@ -201,14 +211,14 @@ impl TextRoutingState {
                         continue;
                     }
                     if term.cmp_js(&upper) == Ordering::Greater {
-                        return Ok(PrefixScan { indexes: selected, complete: true, segments });
+                        return Ok(PrefixScan { indexes: selected.into_iter().collect(), complete: true, segments });
                     }
                     if term.units.is_some() || !term.text.starts_with(prefix) {
                         continue;
                     }
                     for ordinal in ordinals {
                         if let Some(index) = self.shard_index_by_ordinal.get(*ordinal as usize).copied().filter(|index| *index >= 0) {
-                            add(&mut selected, index as usize);
+                            selected.insert(index as usize);
                         }
                     }
                 }
@@ -216,7 +226,7 @@ impl TextRoutingState {
             }
             page_index += 1;
         }
-        Ok(PrefixScan { indexes: selected, complete: true, segments })
+        Ok(PrefixScan { indexes: selected.into_iter().collect(), complete: true, segments })
     }
 
     /// `selectShards(q)`: a shard qualifies when it supports
@@ -227,11 +237,14 @@ impl TextRoutingState {
         for alt in &plan.alt_plans {
             plans.push(&alt.base_terms);
         }
-        let mut unique_terms: Vec<&String> = Vec::new();
+        let mut unique_terms: Vec<&str> = Vec::new();
+        let mut term_slot: HashMap<&str, usize> = HashMap::new();
         for terms in &plans {
             for term in terms.iter() {
-                if !unique_terms.contains(&term) {
-                    unique_terms.push(term);
+                if !term_slot.contains_key(term.as_str()) {
+                    let slot = unique_terms.len();
+                    term_slot.insert(term.as_str(), slot);
+                    unique_terms.push(term.as_str());
                 }
             }
         }
@@ -241,24 +254,19 @@ impl TextRoutingState {
         let by_term = try_join_all(unique_terms.iter().map(|term| self.shard_indexes_for_term(term))).await?;
         let mut selected: HashSet<usize> = self.always_selected.iter().copied().collect();
         for terms in &plans {
-            let mut plan_terms: Vec<&String> = Vec::new();
+            let mut plan_seen: HashSet<&str> = HashSet::new();
             for term in terms.iter() {
-                if !plan_terms.contains(&term) {
-                    plan_terms.push(term);
-                }
+                plan_seen.insert(term.as_str());
             }
-            if plan_terms.is_empty() {
+            if plan_seen.is_empty() {
                 continue;
             }
-            let need = plan_terms.len().min(min_should_match_for(terms.len()).max(1));
-            let mut support: Vec<(usize, usize)> = Vec::new();
-            for term in &plan_terms {
-                let slot = unique_terms.iter().position(|item| item == term).unwrap();
-                for index in &by_term[slot] {
-                    match support.iter_mut().find(|(i, _)| i == index) {
-                        Some((_, count)) => *count += 1,
-                        None => support.push((*index, 1)),
-                    }
+            let need = plan_seen.len().min(min_should_match_for(terms.len()).max(1));
+            let mut support: HashMap<usize, usize> = HashMap::new();
+            for term in plan_seen {
+                let slot = term_slot[term];
+                for &index in &by_term[slot] {
+                    *support.entry(index).or_insert(0) += 1;
                 }
             }
             for (index, count) in support {

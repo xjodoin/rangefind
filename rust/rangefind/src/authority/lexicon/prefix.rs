@@ -44,7 +44,7 @@ impl Transducer {
         let len = (header >> 2) as usize;
         let flag = header & 3;
         let depth = path.len();
-        if self.nodes.len() >= 1024 || input.eof() || flag == 3 || len == 0 || len > 32 - depth {
+        if self.nodes.len() >= 1024 || input.eof() || flag == 3 || len == 0 || len > 96usize.saturating_sub(depth) || depth >= 96 {
             return Err(invalid());
         }
         let label = input.take(len);

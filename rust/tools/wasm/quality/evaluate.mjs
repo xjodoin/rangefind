@@ -169,47 +169,49 @@ export function evaluateExpectations(response, expect = {}) {
     addCheck(checks, "firstDistanceMax", Number.isFinite(actual) && actual <= expect.firstDistanceMax, actual);
   }
   if (expect.distanceAscending) {
-    const actual = rows.slice(0, expect.checkTop || 8)
-      .map(row => Number(row.distanceMeters))
-      .filter(Number.isFinite);
-    const ordered = actual.length >= 2 && actual.every((value, index) => index === 0 || value >= actual[index - 1]);
+    const actual = rows.slice(0, expect.checkTop || 8).map(row => Number(row.distanceMeters));
+    const ordered = actual.length >= 2
+      && actual.every(Number.isFinite)
+      && actual.every((value, index) => index === 0 || value >= actual[index - 1]);
     addCheck(checks, "distanceAscending", ordered, actual);
   }
   if (expect.allDistancesMax != null) {
-    const actual = rows.slice(0, expect.checkTop || 18)
-      .map(row => Number(row.distanceMeters))
-      .filter(Number.isFinite);
+    const actual = rows.slice(0, expect.checkTop || 18).map(row => Number(row.distanceMeters));
     addCheck(
       checks,
       "allDistancesMax",
-      actual.length > 0 && actual.every(value => value <= expect.allDistancesMax),
+      actual.length > 0 && actual.every(value => Number.isFinite(value) && value <= expect.allDistancesMax),
       actual
     );
   }
   if (expect.allRouteDistancesMax != null) {
-    const actual = rows.slice(0, expect.checkTop || 18)
-      .map(row => Number(row.routeDistanceMeters))
-      .filter(Number.isFinite);
+    const actual = rows.slice(0, expect.checkTop || 18).map(row => Number(row.routeDistanceMeters));
     addCheck(
       checks,
       "allRouteDistancesMax",
-      actual.length > 0 && actual.every(value => value <= expect.allRouteDistancesMax),
+      actual.length > 0 && actual.every(value => Number.isFinite(value) && value <= expect.allRouteDistancesMax),
       actual
     );
   }
   if (expect.routeProgressAscending) {
-    const actual = rows.slice(0, expect.checkTop || 18)
-      .map(row => Number(row.routeProgressMeters))
-      .filter(Number.isFinite);
-    addCheck(checks, "routeProgressAscending", actual.length > 0
-      && actual.every((value, index) => index === 0 || value >= actual[index - 1]), actual);
+    const actual = rows.slice(0, expect.checkTop || 18).map(row => Number(row.routeProgressMeters));
+    addCheck(
+      checks,
+      "routeProgressAscending",
+      actual.length > 0 && actual.every(Number.isFinite)
+        && actual.every((value, index) => index === 0 || value >= actual[index - 1]),
+      actual
+    );
   }
   if (expect.routeRankAscending) {
-    const actual = rows.slice(0, expect.checkTop || 18)
-      .map(row => Number(row.routeRank))
-      .filter(Number.isFinite);
-    addCheck(checks, "routeRankAscending", actual.length > 0
-      && actual.every((value, index) => index === 0 || value >= actual[index - 1]), actual);
+    const actual = rows.slice(0, expect.checkTop || 18).map(row => Number(row.routeRank));
+    addCheck(
+      checks,
+      "routeRankAscending",
+      actual.length > 0 && actual.every(Number.isFinite)
+        && actual.every((value, index) => index === 0 || value >= actual[index - 1]),
+      actual
+    );
   }
   if (expect.topHasRejoinPoint) {
     const actual = top?.rejoinPoint;

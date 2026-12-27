@@ -4,7 +4,7 @@
 //! imports from them goes through here.
 
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -29,13 +29,9 @@ pub fn build_category_lexicon(type_values: Option<&Value>) -> CategoryLexicon {
     lexicon::build_category_lexicon(type_values.unwrap_or(&Value::Null))
 }
 
-thread_local! {
-    static DEFAULT_LEXICON: Rc<CategoryLexicon> = Rc::new(lexicon::default_category_lexicon().clone());
-}
-
-/// `defaultCategoryLexicon()`.
-pub fn default_category_lexicon() -> Rc<CategoryLexicon> {
-    DEFAULT_LEXICON.with(Rc::clone)
+/// Shared `Arc<CategoryLexicon>` (zero per-call cloning).
+pub fn default_category_lexicon() -> Arc<CategoryLexicon> {
+    lexicon::default_category_lexicon_arc()
 }
 
 /// `parseOsmConstraints(query, explicit)`.

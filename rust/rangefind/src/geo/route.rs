@@ -6,12 +6,11 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::tree::{boxes_for_radius_e7, haversine_meters, lat_to_e7_f64, lon_to_e7_f64, GeoBox};
+use super::tree::{boxes_for_radius_e7, haversine_meters, lat_to_e7_f64, lon_to_e7_f64, GeoBox, EARTH_RADIUS_METERS};
 use super::{js_max, js_min, js_round};
 use crate::error::{Error, Result};
 use crate::util::json::to_number;
 
-const EARTH_RADIUS_METERS: f64 = 6371008.7714;
 const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
 
 const COORDINATE_ERROR: &str =
@@ -31,6 +30,27 @@ pub struct RouteSegment {
     pub start_meters: f64,
     pub length_meters: f64,
     pub bearing_degrees: f64,
+    cos_lat: f64,
+    dx: f64,
+    dy: f64,
+    inv_len_sq: f64,
+    end_delta_lon: f64,
+    min_lat: f64,
+    max_lat: f64,
+    min_lon: f64,
+    max_lon: f64,
+    wraps_lon: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RouteGrid {
+    min_lat: f64,
+    min_lon: f64,
+    cell_lat: f64,
+    cell_lon: f64,
+    rows: usize,
+    cols: usize,
+    cells: Vec<Vec<usize>>,
 }
 
 /// `prepareRoute` result.
@@ -42,6 +62,7 @@ pub struct PreparedRoute {
     pub corridor_meters: f64,
     /// Overlapping radius boxes along the route (deduplicated, in order).
     pub boxes: Vec<GeoBox>,
+    grid: Option<RouteGrid>,
 }
 
 /// `matchPointToRoute` result (and, rounded, `routeMatchPublic`).
@@ -120,13 +141,12 @@ fn raw_coordinate(raw: &Value) -> Result<RoutePoint> {
 
 const POWERS_OF_TEN: [f64; 8] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0];
 
-/// `decodePolyline(value, precision)`; `precision` is `Number(precision)`
-/// (NaN or 0 → 5, then floored and clamped to `0..=7`).
+/// `decodePolyline(value, precision)` scanning ASCII bytes directly (zero `Vec<u16>`).
 pub fn decode_polyline(value: &str, precision: f64) -> Result<Vec<RoutePoint>> {
-    let encoded: Vec<u16> = value.encode_utf16().collect();
+    let encoded = value.as_bytes();
     let digits = if precision.is_nan() || precision == 0.0 { 5.0 } else { precision };
     let factor = POWERS_OF_TEN[js_max(0.0, js_min(7.0, digits.floor())) as usize];
-    let mut points = Vec::new();
+    let mut points = Vec::with_capacity((encoded.len() / 4).max(4));
     let mut index = 0usize;
     let mut lat: i64 = 0;
     let mut lon: i64 = 0;
@@ -134,7 +154,11 @@ pub fn decode_polyline(value: &str, precision: f64) -> Result<Vec<RoutePoint>> {
         let mut result: i32 = 0;
         let mut shift: u32 = 0;
         while *index < encoded.len() {
-            let byte = encoded[*index] as i32 - 63;
+            let b = encoded[*index];
+            if b >= 128 {
+                return Err(Error::new("Rangefind: route is not a valid encoded polyline."));
+            }
+            let byte = b as i32 - 63;
             *index += 1;
             if !(0..=63).contains(&byte) {
                 return Err(Error::new("Rangefind: route is not a valid encoded polyline."));
@@ -281,6 +305,20 @@ pub fn prepare_route(route: &Value, options: &Value) -> Result<PreparedRoute> {
         if length_meters <= 0.0 {
             continue;
         }
+        let mut end_delta_lon = end.lon - start.lon;
+        if end_delta_lon > 180.0 {
+            end_delta_lon -= 360.0;
+        }
+        if end_delta_lon < -180.0 {
+            end_delta_lon += 360.0;
+        }
+        let wraps_lon = (end.lon - start.lon).abs() > 180.0;
+        let mid_lat = (start.lat + end.lat) * 0.5 * DEG_TO_RAD;
+        let cos_lat = mid_lat.cos();
+        let dx = end_delta_lon * DEG_TO_RAD * cos_lat * EARTH_RADIUS_METERS;
+        let dy = (end.lat - start.lat) * DEG_TO_RAD * EARTH_RADIUS_METERS;
+        let len_sq = dx * dx + dy * dy;
+        let inv_len_sq = if len_sq != 0.0 && len_sq.is_finite() { 1.0 / len_sq } else { 0.0 };
         segments.push(RouteSegment {
             index: segments.len(),
             start,
@@ -288,20 +326,23 @@ pub fn prepare_route(route: &Value, options: &Value) -> Result<PreparedRoute> {
             start_meters: total_meters,
             length_meters,
             bearing_degrees: initial_bearing(&start, &end),
+            cos_lat,
+            dx,
+            dy,
+            inv_len_sq,
+            end_delta_lon,
+            min_lat: start.lat.min(end.lat),
+            max_lat: start.lat.max(end.lat),
+            min_lon: start.lon.min(end.lon),
+            max_lon: start.lon.max(end.lon),
+            wraps_lon,
         });
         let steps = js_max(1.0, (length_meters / js_max(1000.0, corridor_meters * 1.25)).ceil());
         let mut step = 0.0;
         while step <= steps {
             let ratio = step / steps;
             let lat = start.lat + (end.lat - start.lat) * ratio;
-            let mut lon_delta = end.lon - start.lon;
-            if lon_delta > 180.0 {
-                lon_delta -= 360.0;
-            }
-            if lon_delta < -180.0 {
-                lon_delta += 360.0;
-            }
-            let mut lon = start.lon + lon_delta * ratio;
+            let mut lon = start.lon + end_delta_lon * ratio;
             if lon > 180.0 {
                 lon -= 360.0;
             }
@@ -320,76 +361,147 @@ pub fn prepare_route(route: &Value, options: &Value) -> Result<PreparedRoute> {
     if segments.is_empty() {
         return Err(Error::new("Rangefind: a route requires at least one non-zero segment."));
     }
-    Ok(PreparedRoute { points, segments, total_meters, corridor_meters, boxes: unique_boxes(boxes) })
+    let grid = build_route_grid(&segments, corridor_meters);
+    Ok(PreparedRoute { points, segments, total_meters, corridor_meters, boxes: unique_boxes(boxes), grid })
 }
 
-/// `matchPointToRoute(prepared, lat, lon)`: the closest route position
-/// (`None` only for a route without segments).
-pub fn match_point_to_route(prepared: &PreparedRoute, lat: f64, lon: f64) -> Result<Option<RouteMatch>> {
-    let point = finite_coordinate(lat, lon)?;
-    let mut best: Option<RouteMatch> = None;
-    for segment in &prepared.segments {
-        let reference_lat = (segment.start.lat + segment.end.lat + point.lat) / 3.0 * DEG_TO_RAD;
-        let mut end_delta_lon = segment.end.lon - segment.start.lon;
-        if end_delta_lon > 180.0 {
-            end_delta_lon -= 360.0;
+fn build_route_grid(segments: &[RouteSegment], corridor_meters: f64) -> Option<RouteGrid> {
+    if segments.len() <= 32 || segments.iter().any(|s| s.wraps_lon) {
+        return None;
+    }
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    for s in segments {
+        min_lat = min_lat.min(s.min_lat);
+        max_lat = max_lat.max(s.max_lat);
+        min_lon = min_lon.min(s.min_lon);
+        max_lon = max_lon.max(s.max_lon);
+    }
+    let pad_lat = (corridor_meters / (EARTH_RADIUS_METERS * DEG_TO_RAD)) * 1.1;
+    let mid_cos = (((min_lat + max_lat) * 0.5) * DEG_TO_RAD).cos().abs().max(0.1);
+    let pad_lon = pad_lat / mid_cos;
+    min_lat -= pad_lat;
+    max_lat += pad_lat;
+    min_lon -= pad_lon;
+    max_lon += pad_lon;
+    let side = (segments.len() as f64).sqrt().ceil().clamp(4.0, 24.0) as usize;
+    let span_lat = (max_lat - min_lat).max(1e-6);
+    let span_lon = (max_lon - min_lon).max(1e-6);
+    let cell_lat = span_lat / side as f64;
+    let cell_lon = span_lon / side as f64;
+    let mut cells = vec![Vec::new(); side * side];
+    for s in segments {
+        let r0 = (((s.min_lat - pad_lat - min_lat) / cell_lat).floor() as isize).clamp(0, side as isize - 1) as usize;
+        let r1 = (((s.max_lat + pad_lat - min_lat) / cell_lat).floor() as isize).clamp(0, side as isize - 1) as usize;
+        let c0 = (((s.min_lon - pad_lon - min_lon) / cell_lon).floor() as isize).clamp(0, side as isize - 1) as usize;
+        let c1 = (((s.max_lon + pad_lon - min_lon) / cell_lon).floor() as isize).clamp(0, side as isize - 1) as usize;
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                cells[r * side + c].push(s.index);
+            }
         }
-        if end_delta_lon < -180.0 {
-            end_delta_lon += 360.0;
+    }
+    Some(RouteGrid { min_lat, min_lon, cell_lat, cell_lon, rows: side, cols: side, cells })
+}
+
+#[inline]
+fn eval_segment(prepared: &PreparedRoute, segment: &RouteSegment, point: RoutePoint, best: &mut Option<RouteMatch>) {
+    let mut point_delta_lon = point.lon - segment.start.lon;
+    if point_delta_lon > 180.0 {
+        point_delta_lon -= 360.0;
+    }
+    if point_delta_lon < -180.0 {
+        point_delta_lon += 360.0;
+    }
+    let px = point_delta_lon * DEG_TO_RAD * segment.cos_lat * EARTH_RADIUS_METERS;
+    let py = (point.lat - segment.start.lat) * DEG_TO_RAD * EARTH_RADIUS_METERS;
+    let ratio = if segment.inv_len_sq != 0.0 {
+        js_max(0.0, js_min(1.0, (px * segment.dx + py * segment.dy) * segment.inv_len_sq))
+    } else {
+        0.0
+    };
+    let mut route_lon = segment.start.lon + segment.end_delta_lon * ratio;
+    if route_lon > 180.0 {
+        route_lon -= 360.0;
+    }
+    if route_lon < -180.0 {
+        route_lon += 360.0;
+    }
+    let route_lat = segment.start.lat + (segment.end.lat - segment.start.lat) * ratio;
+    let distance_meters = haversine_meters(point.lat, point.lon, route_lat, route_lon);
+    let progress_meters = segment.start_meters + segment.length_meters * ratio;
+    let better = match best {
+        None => true,
+        Some(current) => {
+            distance_meters < current.distance_meters
+                || (distance_meters == current.distance_meters && progress_meters < current.progress_meters)
         }
-        let mut point_delta_lon = point.lon - segment.start.lon;
-        if point_delta_lon > 180.0 {
-            point_delta_lon -= 360.0;
-        }
-        if point_delta_lon < -180.0 {
-            point_delta_lon += 360.0;
-        }
-        let ax = 0.0;
-        let ay = 0.0;
-        let bx = end_delta_lon * DEG_TO_RAD * reference_lat.cos() * EARTH_RADIUS_METERS;
-        let by = (segment.end.lat - segment.start.lat) * DEG_TO_RAD * EARTH_RADIUS_METERS;
-        let px = point_delta_lon * DEG_TO_RAD * reference_lat.cos() * EARTH_RADIUS_METERS;
-        let py = (point.lat - segment.start.lat) * DEG_TO_RAD * EARTH_RADIUS_METERS;
-        // `x ** 2` is exactly `x * x` in V8.
-        let denominator = (bx - ax) * (bx - ax) + (by - ay) * (by - ay);
-        let ratio = if denominator != 0.0 && !denominator.is_nan() {
-            js_max(0.0, js_min(1.0, ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / denominator))
+    };
+    if better {
+        let progress_ratio = if prepared.total_meters != 0.0 && !prepared.total_meters.is_nan() {
+            progress_meters / prepared.total_meters
         } else {
             0.0
         };
-        let mut route_lon = segment.start.lon + end_delta_lon * ratio;
-        if route_lon > 180.0 {
-            route_lon -= 360.0;
-        }
-        if route_lon < -180.0 {
-            route_lon += 360.0;
-        }
-        let route_lat = segment.start.lat + (segment.end.lat - segment.start.lat) * ratio;
-        let distance_meters = haversine_meters(point.lat, point.lon, route_lat, route_lon);
-        let progress_meters = segment.start_meters + segment.length_meters * ratio;
-        let better = match &best {
-            None => true,
-            Some(current) => {
-                distance_meters < current.distance_meters
-                    || (distance_meters == current.distance_meters && progress_meters < current.progress_meters)
+        *best = Some(RouteMatch {
+            distance_meters,
+            progress_meters,
+            progress_ratio,
+            segment_index: segment.index,
+            segment_progress: ratio,
+            bearing_degrees: segment.bearing_degrees,
+            rejoin_point: RoutePoint { lat: route_lat, lon: route_lon },
+        });
+    }
+}
+
+/// `matchPointToRoute(prepared, lat, lon)`: grid-accelerated and bbox-pruned
+/// closest route position using precomputed segment projections.
+pub fn match_point_to_route(prepared: &PreparedRoute, lat: f64, lon: f64) -> Result<Option<RouteMatch>> {
+    let point = finite_coordinate(lat, lon)?;
+    let mut best: Option<RouteMatch> = None;
+    let deg_per_m = 1.0 / (EARTH_RADIUS_METERS * DEG_TO_RAD);
+    let point_cos = (point.lat * DEG_TO_RAD).cos().abs().max(0.05);
+    // Check the route grid cell first when available so distant segments are skipped.
+    if let Some(grid) = &prepared.grid {
+        let r = ((point.lat - grid.min_lat) / grid.cell_lat).floor() as isize;
+        let c = ((point.lon - grid.min_lon) / grid.cell_lon).floor() as isize;
+        if r >= 0 && r < grid.rows as isize && c >= 0 && c < grid.cols as isize {
+            for &seg_idx in &grid.cells[r as usize * grid.cols + c as usize] {
+                let segment = &prepared.segments[seg_idx];
+                if let Some(current) = &best {
+                    let pad_lat = current.distance_meters * deg_per_m * 1.05;
+                    if point.lat < segment.min_lat - pad_lat || point.lat > segment.max_lat + pad_lat {
+                        continue;
+                    }
+                    let pad_lon = pad_lat / point_cos;
+                    if point.lon < segment.min_lon - pad_lon || point.lon > segment.max_lon + pad_lon {
+                        continue;
+                    }
+                }
+                eval_segment(prepared, segment, point, &mut best);
             }
-        };
-        if better {
-            let progress_ratio = if prepared.total_meters != 0.0 && !prepared.total_meters.is_nan() {
-                progress_meters / prepared.total_meters
-            } else {
-                0.0
-            };
-            best = Some(RouteMatch {
-                distance_meters,
-                progress_meters,
-                progress_ratio,
-                segment_index: segment.index,
-                segment_progress: ratio,
-                bearing_degrees: segment.bearing_degrees,
-                rejoin_point: RoutePoint { lat: route_lat, lon: route_lon },
-            });
+            if best.as_ref().is_some_and(|m| m.distance_meters <= prepared.corridor_meters) {
+                return Ok(best);
+            }
         }
+    }
+    for segment in &prepared.segments {
+        if let Some(current) = &best {
+            let pad_lat = current.distance_meters * deg_per_m * 1.05;
+            if point.lat < segment.min_lat - pad_lat || point.lat > segment.max_lat + pad_lat {
+                continue;
+            }
+            if !segment.wraps_lon {
+                let pad_lon = pad_lat / point_cos;
+                if point.lon < segment.min_lon - pad_lon || point.lon > segment.max_lon + pad_lon {
+                    continue;
+                }
+            }
+        }
+        eval_segment(prepared, segment, point, &mut best);
     }
     Ok(best)
 }

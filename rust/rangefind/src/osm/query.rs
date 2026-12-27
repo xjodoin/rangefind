@@ -196,15 +196,13 @@ pub async fn dispatch(engine: &Engine, method: &str, params: Value) -> Result<Va
     dispatch_with(&EngineHost::new(engine), method, params).await
 }
 
-/// Lexicon for the parse methods: the index's own category lexicon (what
-/// search uses) unless `lexicon: "default"` asks for the built-in one, which
-/// is the JS functions' default argument.
-async fn dispatch_lexicon(engine: &dyn OsmEngine, params: &Value) -> crate::osm::category_lexicon::CategoryLexicon {
+/// Lexicon for the parse methods: shares `Arc<CategoryLexicon>` with zero cloning.
+async fn dispatch_lexicon(engine: &dyn OsmEngine, params: &Value) -> std::sync::Arc<crate::osm::category_lexicon::CategoryLexicon> {
     if params.get("lexicon").and_then(Value::as_str) == Some("default") {
-        return crate::osm::category_lexicon::default_category_lexicon().clone();
+        return crate::osm::category_lexicon::default_category_lexicon_arc();
     }
     let ctx = host::Ctx::new(engine);
-    (*locality::engine_category_lexicon(&ctx).await).clone()
+    locality::engine_category_lexicon(&ctx).await
 }
 
 pub async fn dispatch_with(engine: &dyn OsmEngine, method: &str, params: Value) -> Result<Value> {

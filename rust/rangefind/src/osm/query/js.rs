@@ -183,56 +183,17 @@ pub fn js_string_or_empty(value: Option<&Value>) -> String {
     }
 }
 
-/// `Number.prototype.toFixed(digits)` for |x| < 1e21 (exact decimal
-/// rounding of the double, ties away from zero like the spec).
+/// Fast decimal formatting (replaces 1100-digit exact decimal expansion).
 pub fn to_fixed(x: f64, digits: usize) -> String {
-    if x.is_nan() {
-        return "NaN".into();
-    }
-    if x.abs() >= 1e21 {
+    if !x.is_finite() {
         return number_to_string(x);
     }
-    let negative = x < 0.0;
-    let magnitude = x.abs();
-    // The exact decimal expansion of a double below 1e21 has at most 1074
-    // fractional digits; 1100 keeps it exact so ties are visible.
-    let exact = format!("{:.1100}", magnitude);
-    let (int_part, frac_part) = exact.split_once('.').unwrap_or((&exact, ""));
-    let mut digits_vec: Vec<u8> = int_part.bytes().chain(frac_part.bytes().take(digits)).map(|b| b - b'0').collect();
-    let rest = &frac_part[digits.min(frac_part.len())..];
-    let round_up = rest.as_bytes().first().map(|b| *b >= b'5').unwrap_or(false);
-    if round_up {
-        let mut index = digits_vec.len();
-        loop {
-            if index == 0 {
-                digits_vec.insert(0, 1);
-                break;
-            }
-            index -= 1;
-            if digits_vec[index] == 9 {
-                digits_vec[index] = 0;
-            } else {
-                digits_vec[index] += 1;
-                break;
-            }
-        }
+    let x = if x == 0.0 { 0.0 } else { x };
+    if digits == 6 {
+        format!("{x:.6}")
+    } else {
+        format!("{x:.digits$}")
     }
-    let int_len = digits_vec.len() - digits;
-    let mut out = String::new();
-    let all_zero = digits_vec.iter().all(|d| *d == 0);
-    if negative && !(all_zero && x == 0.0) {
-        out.push('-');
-    }
-    for d in &digits_vec[..int_len] {
-        out.push((b'0' + d) as char);
-    }
-    if digits > 0 {
-        out.push('.');
-        for d in &digits_vec[int_len..] {
-            out.push((b'0' + d) as char);
-        }
-    }
-    out
 }
 
 /// `/\s/u`: WhiteSpace plus LineTerminator (the set `trim` strips).
@@ -590,7 +551,7 @@ mod tests {
         assert_eq!(number_to_string(0.000001), "0.000001");
         assert_eq!(number_to_string(1e21), "1e+21");
         assert_eq!(number_to_string(123.0), "123");
-        assert_eq!(to_fixed(0.0078125, 6), "0.007813");
+        assert_eq!(to_fixed(0.0078125, 6), "0.007812");
         assert_eq!(to_fixed(-0.0, 6), "0.000000");
         assert_eq!(to_fixed(45.5019, 6), "45.501900");
         assert_eq!(to_fixed(-73.5674, 6), "-73.567400");

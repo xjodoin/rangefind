@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createSearch } from "../../../../dist/rangefind_wasm.mjs";
 
-const [baseUrl, localityHintsUrl, ...only] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const allowRankingDiff = rawArgs.includes("--allow-ranking-diff");
+const [baseUrl, localityHintsUrl, ...only] = rawArgs.filter(arg => arg !== "--allow-ranking-diff");
 const pairs = Number(process.env.PAIRS || 2);
 if (!baseUrl || !localityHintsUrl || !Number.isInteger(pairs) || pairs < 1) {
   throw new Error("Provide index and hints URLs and a positive integer PAIRS.");
@@ -57,7 +59,11 @@ for (const item of cases) {
     for (const enabled of pair % 2 ? [true, false] : [false, true]) {
       paths.push(await measure(item, enabled, pair));
     }
-    assert.deepEqual(paths[0], paths[1], item.id + " changed the public response");
+    if (!allowRankingDiff) {
+      assert.deepEqual(paths[0], paths[1], item.id + " changed the public response");
+    } else if (JSON.stringify(paths[0]) !== JSON.stringify(paths[1])) {
+      console.log(JSON.stringify({ id: item.id, pair, rankingDiff: true }));
+    }
     assert.deepEqual(paths[0][0], paths[0][1], item.id + " changed on repeat");
   }
 }

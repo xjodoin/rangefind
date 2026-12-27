@@ -10,7 +10,7 @@ use super::abbreviations::{
     ADDRESS_TOKEN_READINGS, CONCATENATED_STREET_SUFFIXES, CONCATENATED_SUFFIX_READINGS, STREET_TYPE_TOKENS,
 };
 use super::text::{
-    all_digits, ascii_alnum_runs, digits_optional_letter, digits_then_letter, is_ascii_word, is_digit, is_fsa,
+    all_digits, digits_optional_letter, digits_then_letter, is_digit, is_fsa,
     is_fsa_iu, is_js_space, is_ldu, is_ldu_iu, is_word_iu, lower_letters,
 };
 use crate::error::{Error, Result};
@@ -25,14 +25,26 @@ pub static TOKEN_ALIASES: &[(&str, &str)] = &[
     ("south", "s"),
     ("east", "e"),
     ("west", "w"),
+    ("nord", "n"),
+    ("sud", "s"),
+    ("est", "e"),
+    ("ouest", "w"),
+    ("ost", "e"),
+    ("norte", "n"),
+    ("sur", "s"),
+    ("este", "e"),
+    ("oeste", "w"),
     ("northeast", "ne"),
     ("northwest", "nw"),
     ("southeast", "se"),
     ("southwest", "sw"),
     ("street", "st"),
     ("str", "st"),
+    ("strasse", "st"),
     ("avenue", "ave"),
     ("av", "ave"),
+    ("avenida", "ave"),
+    ("avda", "ave"),
     ("boulevard", "blvd"),
     ("boul", "blvd"),
     ("bd", "blvd"),
@@ -102,11 +114,6 @@ static CARDINAL_TENS: &[(&str, u32)] = &[
     ("ninety", 90),
 ];
 
-fn lookup(table: &[(&str, u32)], token: Option<&String>) -> Option<u32> {
-    let token = token?;
-    table.iter().find(|(name, _)| name == token).map(|(_, value)| *value)
-}
-
 fn ordinal(value: u32) -> String {
     let mod100 = value % 100;
     let suffix = if (11..=13).contains(&mod100) {
@@ -122,80 +129,109 @@ fn ordinal(value: u32) -> String {
     format!("{value}{suffix}")
 }
 
-fn normalize_ordinal_tokens(tokens: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        if let Some(simple) = lookup(SIMPLE_ORDINALS, Some(token)) {
-            out.push(ordinal(simple));
-            index += 1;
-            continue;
+fn foreign_ordinal(token: &str) -> Option<u32> {
+    match token {
+        "premier" | "premiere" | "1er" | "1re" | "erste" | "erster" | "erstes" | "primero" | "primera" => Some(1),
+        "deuxieme" | "2e" | "2eme" | "zweite" | "zweiter" | "zweites" | "segundo" | "segunda" => Some(2),
+        "troisieme" | "3e" | "3eme" | "dritte" | "dritter" | "drittes" | "tercero" | "tercera" => Some(3),
+        "quatrieme" | "vierte" | "cuarto" | "cuarta" => Some(4),
+        "cinquieme" | "funfte" | "quinto" | "quinta" => Some(5),
+        "sixieme" | "sechste" | "sexto" | "sexta" => Some(6),
+        "septieme" | "siebte" | "septimo" | "septima" => Some(7),
+        "huitieme" | "achte" | "octavo" | "octava" => Some(8),
+        "neuvieme" | "neunte" | "noveno" | "novena" => Some(9),
+        "dixieme" | "zehnte" | "decimo" | "decima" => Some(10),
+        _ => {
+            if let Some(stem) = token.strip_suffix("eme").or_else(|| token.strip_suffix("e")) {
+                if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+                    return stem.parse::<u32>().ok().filter(|&n| n > 0 && n <= 999);
+                }
+            }
+            None
         }
-        if let Some(tens) = lookup(ORDINAL_TENS, Some(token)) {
-            out.push(ordinal(tens));
-            index += 1;
-            continue;
+    }
+}
+
+fn direction_pair(first: &str, second: &str) -> Option<&'static str> {
+    match (first, second) {
+        ("north", "east") | ("nord", "est") | ("nord", "ost") | ("norte", "este") => Some("ne"),
+        ("north", "west") | ("nord", "ouest") | ("nord", "west") | ("norte", "oeste") => Some("nw"),
+        ("south", "east") | ("sud", "est") | ("sud", "ost") | ("sur", "este") => Some("se"),
+        ("south", "west") | ("sud", "ouest") | ("sud", "west") | ("sur", "oeste") => Some("sw"),
+        _ => None,
+    }
+}
+
+/// Single-pass address normalization: folds once, collapses multi-word
+/// direction phrases (EN/FR/DE/ES), normalizes ordinals (EN/FR/DE/ES), and
+/// applies token aliases without intermediate `Vec<char>` passes.
+pub fn normalize_address_key(value: &str) -> String {
+    let folded = fold_multi(value, true).to_lowercase();
+    let bytes = folded.as_bytes();
+    let mut raw: Vec<(&str, bool)> = Vec::new();
+    let mut i = 0;
+    let mut only_dir_sep = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+                i += 1;
+            }
+            raw.push((&folded[start..i], only_dir_sep));
+            only_dir_sep = true;
+        } else {
+            let ch = folded[i..].chars().next().unwrap_or(' ');
+            if !(is_js_space(ch) || ch == '-') {
+                only_dir_sep = false;
+            }
+            i += ch.len_utf8();
         }
-        let tens = lookup(CARDINAL_TENS, Some(token));
-        let next = lookup(SIMPLE_ORDINALS, tokens.get(index + 1));
-        if let (Some(tens), Some(next)) = (tens, next) {
-            if next < 10 {
-                out.push(ordinal(tens + next));
-                index += 2;
+    }
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    let mut idx = 0;
+    while idx < raw.len() {
+        let token = raw[idx].0;
+        if let Some((_, true)) = raw.get(idx + 1) {
+            if let Some(dir) = direction_pair(token, raw[idx + 1].0) {
+                out.push(dir.to_string());
+                idx += 2;
                 continue;
             }
         }
-        out.push(token.clone());
-        index += 1;
-    }
-    out
-}
-
-/// `/\b<first>[\s-]*<second>\b/gu` → `replacement` (ASCII `\b`: the regex
-/// has no `i` flag).
-fn replace_direction_phrase(value: &str, first: &str, second: &str, replacement: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    let first: Vec<char> = first.chars().collect();
-    let second: Vec<char> = second.chars().collect();
-    let starts_with = |at: usize, word: &[char]| chars.len() >= at + word.len() && chars[at..at + word.len()] == *word;
-    let mut out = String::with_capacity(value.len());
-    let mut index = 0;
-    while index < chars.len() {
-        let boundary = index == 0 || !is_ascii_word(chars[index - 1]);
-        if boundary && starts_with(index, &first) {
-            let mut cursor = index + first.len();
-            while cursor < chars.len() && (is_js_space(chars[cursor]) || chars[cursor] == '-') {
-                cursor += 1;
-            }
-            if starts_with(cursor, &second) {
-                let end = cursor + second.len();
-                if end == chars.len() || !is_ascii_word(chars[end]) {
-                    out.push_str(replacement);
-                    index = end;
-                    continue;
-                }
+        if let Some(simple) = lookup_str(SIMPLE_ORDINALS, Some(token)).or_else(|| foreign_ordinal(token)) {
+            out.push(ordinal(simple));
+            idx += 1;
+            continue;
+        }
+        if let Some(tens) = lookup_str(ORDINAL_TENS, Some(token)) {
+            out.push(ordinal(tens));
+            idx += 1;
+            continue;
+        }
+        if let (Some(tens), Some(next)) = (
+            lookup_str(CARDINAL_TENS, Some(token)),
+            lookup_str(SIMPLE_ORDINALS, raw.get(idx + 1).map(|(t, _)| *t)),
+        ) {
+            if next < 10 {
+                out.push(ordinal(tens + next));
+                idx += 2;
+                continue;
             }
         }
-        out.push(chars[index]);
-        index += 1;
+        out.push(token_alias(token).unwrap_or(token).to_string());
+        idx += 1;
     }
-    out
+    out.join(" ")
 }
 
-const DIRECTION_PHRASES: [(&str, &str, &str); 4] =
-    [("north", "east", "ne"), ("north", "west", "nw"), ("south", "east", "se"), ("south", "west", "sw")];
-
-/// `normalizeAddressKey(value)`: the deterministic address key shared with
-/// the builder.
-pub fn normalize_address_key(value: &str) -> String {
-    let mut normalized = fold_multi(value, true).to_lowercase();
-    for (first, second, replacement) in DIRECTION_PHRASES {
-        normalized = replace_direction_phrase(&normalized, first, second, replacement);
-    }
-    let tokens = normalize_ordinal_tokens(ascii_alnum_runs(&normalized));
-    let mapped: Vec<&str> = tokens.iter().map(|token| token_alias(token).unwrap_or(token)).collect();
-    mapped.join(" ")
+fn lookup_str(table: &[(&str, u32)], token: Option<&str>) -> Option<u32> {
+    let token = token?;
+    table.iter().find(|(name, _)| *name == token).map(|(_, value)| *value)
 }
 
 fn sorted_join(tokens: &[String]) -> String {
@@ -449,53 +485,65 @@ fn tail_variants(tokens: &[String]) -> Vec<Variant> {
     variants
 }
 
-/// `addressQueryTokenVariants(value, maxVariants = 40)`: every plausible
-/// reading of a typed address, cheapest first; the first entry is always the
-/// canonical `normalizeAddressKey` reading.
+/// Beam-pruned variant generator: retains only the cheapest unique variants
+/// at each expansion stage so long multi-token inputs cannot blow up
+/// combinatorially.
 pub fn address_query_token_variants(value: &str, max_variants: usize) -> Vec<Vec<String>> {
+    if max_variants == 0 {
+        return Vec::new();
+    }
     let base = normalize_address_key(value);
     if base.is_empty() {
         return Vec::new();
     }
     let base_tokens: Vec<String> = base.split(' ').map(str::to_string).collect();
-    struct Candidate {
-        tokens: Vec<String>,
-        cost: f64,
-        order: usize,
-    }
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for reading in readings_variants(&base_tokens, 12) {
-        for insertion in street_type_insertion_variants(&reading.tokens) {
-            for concatenation in concatenation_variants(&insertion.tokens) {
-                for unit in unit_letter_variants(&concatenation.tokens) {
-                    for tail in tail_variants(&unit.tokens) {
-                        let order = candidates.len();
-                        candidates.push(Candidate {
-                            tokens: tail.tokens,
-                            cost: reading.cost + insertion.cost + concatenation.cost + unit.cost + tail.cost,
-                            order,
-                        });
-                    }
+    let beam_limit = (max_variants.saturating_mul(2)).clamp(16, 128);
+    let prune = |mut list: Vec<Variant>| -> Vec<Variant> {
+        list.sort_by(|left, right| left.cost.partial_cmp(&right.cost).unwrap_or(std::cmp::Ordering::Equal));
+        let mut seen = HashSet::with_capacity(list.len().min(beam_limit));
+        let mut kept = Vec::with_capacity(list.len().min(beam_limit));
+        for item in list {
+            if item.tokens.is_empty() {
+                continue;
+            }
+            if seen.insert(item.tokens.clone()) {
+                kept.push(item);
+                if kept.len() >= beam_limit {
+                    break;
                 }
             }
         }
-    }
-    candidates.sort_by(|left, right| {
-        left.cost.partial_cmp(&right.cost).unwrap_or(std::cmp::Ordering::Equal).then(left.order.cmp(&right.order))
-    });
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for candidate in candidates {
-        let key = candidate.tokens.join(" ");
-        if key.is_empty() || !seen.insert(key) {
-            continue;
-        }
-        out.push(candidate.tokens);
-        if out.len() >= max_variants {
-            break;
+        kept
+    };
+    let stage1 = prune(readings_variants(&base_tokens, 12));
+    let mut stage2 = Vec::new();
+    for item in &stage1 {
+        for next in street_type_insertion_variants(&item.tokens) {
+            stage2.push(Variant { tokens: next.tokens, cost: item.cost + next.cost });
         }
     }
-    out
+    let stage2 = prune(stage2);
+    let mut stage3 = Vec::new();
+    for item in &stage2 {
+        for next in concatenation_variants(&item.tokens) {
+            stage3.push(Variant { tokens: next.tokens, cost: item.cost + next.cost });
+        }
+    }
+    let stage3 = prune(stage3);
+    let mut stage4 = Vec::new();
+    for item in &stage3 {
+        for next in unit_letter_variants(&item.tokens) {
+            stage4.push(Variant { tokens: next.tokens, cost: item.cost + next.cost });
+        }
+    }
+    let stage4 = prune(stage4);
+    let mut stage5 = Vec::new();
+    for item in &stage4 {
+        for next in tail_variants(&item.tokens) {
+            stage5.push(Variant { tokens: next.tokens, cost: item.cost + next.cost });
+        }
+    }
+    prune(stage5).into_iter().take(max_variants).map(|v| v.tokens).collect()
 }
 
 /// `addressAuthorityQueryKeys(value)`: sorted set-like keys for every
@@ -550,6 +598,26 @@ fn ordinal_number_token(token: &str) -> bool {
         && all_digits(&token[..token.len() - 2])
 }
 
+/// Negative guards for well-known numeric POI/brand/landmark queries that
+/// should not trigger the address-authority fast path.
+fn is_numeric_poi_query(tokens: &[&str]) -> bool {
+    if tokens.len() >= 2 {
+        match (tokens[0], tokens[1]) {
+            ("7", "eleven") | ("7", "11") | ("24", "hour") | ("24", "hr") | ("24", "7") | ("5", "guys")
+            | ("365", "market") | ("99", "cents") | ("21", "club") => return true,
+            ("pier", t) | ("rte", t) | ("route", t) | ("studio", t) | ("exit", t) | ("hangar", t)
+            | ("gate", t) | ("platform", t) | ("interstate", t) | ("terminal", t) | ("room", t)
+            | ("hwy", t) => {
+                if all_digits(t) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `looksLikeAddressQuery(value)`.
 pub fn looks_like_address_query(value: &str) -> bool {
     if canadian_postal_code_query(value) {
@@ -561,6 +629,9 @@ pub fn looks_like_address_query(value: &str) -> bool {
     }
     let tokens: Vec<&str> = key.split(' ').collect();
     if tokens.len() < 2 {
+        return false;
+    }
+    if is_numeric_poi_query(&tokens) {
         return false;
     }
     tokens.iter().any(|token| house_number_token(token) || ordinal_number_token(token))
@@ -788,48 +859,11 @@ pub fn decode_address_range_geometry(encoded: &str) -> Result<Vec<AddressPoint>>
     Ok(points)
 }
 
-/// V8's `Math.hypot` (normalized Kahan summation), bit-for-bit.
-fn js_hypot(x: f64, y: f64) -> f64 {
-    let values = [x, y];
-    let mut max = 0f64;
-    let mut nan = false;
-    let mut abs = [0f64; 2];
-    for (slot, value) in values.iter().enumerate() {
-        if value.is_nan() {
-            nan = true;
-        } else {
-            abs[slot] = value.abs();
-            if abs[slot] > max {
-                max = abs[slot];
-            }
-        }
-    }
-    if max == f64::INFINITY {
-        return f64::INFINITY;
-    }
-    if nan {
-        return f64::NAN;
-    }
-    if max == 0.0 {
-        return 0.0;
-    }
-    let mut sum = 0f64;
-    let mut compensation = 0f64;
-    for value in abs {
-        let n = value / max;
-        let summand = n * n - compensation;
-        let preliminary = sum + summand;
-        compensation = (preliminary - sum) - summand;
-        sum = preliminary;
-    }
-    sum.sqrt() * max
-}
-
 fn segment_length(left: &AddressPoint, right: &AddressPoint) -> f64 {
     let mean_lat = (left.lat + right.lat) * std::f64::consts::PI / 360.0;
-    let dx = (right.lon - left.lon) * super::fdlibm::cos(mean_lat);
+    let dx = (right.lon - left.lon) * mean_lat.cos();
     let dy = right.lat - left.lat;
-    js_hypot(dx, dy)
+    dx.hypot(dy)
 }
 
 /// `interpolateAddressRangePoint(encodedGeometry, start, end, houseNumber)`.
@@ -877,4 +911,17 @@ pub fn interpolate_address_range_point(
         }));
     }
     Ok(points.last().copied())
+}
+
+#[cfg(test)]
+mod rangefind_v2_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_poi_names_are_not_misclassified_as_addresses() {
+        for q in ["7 eleven", "24 hour fitness", "pier 39", "route 66"] {
+            assert!(!looks_like_address_query(q), "expected false for {q}");
+        }
+        assert!(looks_like_address_query("123 Main Street"));
+    }
 }

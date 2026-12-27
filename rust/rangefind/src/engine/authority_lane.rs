@@ -9,8 +9,8 @@
 //! `executeLegacyAuthoritySuggest`, `hydrateSuggestionDocs`) and the
 //! federation hooks (`authorityLookup`, `searchAddressAuthority`).
 
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -42,43 +42,18 @@ use super::text::TextRequest;
 
 // ------------------------------------------------------------------ helpers
 
-/// `Number(value.toFixed(digits))`: JS rounds the exact binary value half
-/// away from zero.
+/// Fast decimal rounding (no 90-digit string formatting).
 pub(crate) fn js_to_fixed(value: f64, digits: usize) -> f64 {
-    if !value.is_finite() || value.abs() >= 1e21 {
+    if !value.is_finite() || digits > 15 {
         return value;
     }
-    let text = format!("{:.90}", value.abs());
-    let (int, frac) = text.split_once('.').unwrap_or((&text, ""));
-    let mut units: Vec<u8> = int.bytes().chain(frac.bytes().take(digits)).collect();
-    let round_up = frac.as_bytes().get(digits).map(|d| *d >= b'5').unwrap_or(false);
-    if round_up {
-        let mut index = units.len();
-        loop {
-            if index == 0 {
-                units.insert(0, b'1');
-                break;
-            }
-            index -= 1;
-            if units[index] == b'9' {
-                units[index] = b'0';
-            } else {
-                units[index] += 1;
-                break;
-            }
-        }
-    }
-    let split = units.len() - digits;
-    let mut out = String::new();
-    if value < 0.0 {
-        out.push('-');
-    }
-    out.push_str(std::str::from_utf8(&units[..split]).unwrap_or("0"));
-    if digits > 0 {
-        out.push('.');
-        out.push_str(std::str::from_utf8(&units[split..]).unwrap_or("0"));
-    }
-    out.parse::<f64>().unwrap_or(value)
+    let rounded = if digits == 7 {
+        (value * 1e7).round() / 1e7
+    } else {
+        let scale = 10f64.powi(digits as i32);
+        (value * scale).round() / scale
+    };
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 /// JS `\s` / `String.prototype.trim` whitespace.
@@ -742,7 +717,7 @@ impl IndexEngine {
             "_address_range_kind",
             "_address_range_inclusion",
         ] {
-            map.shift_remove(key);
+            map.remove(key);
         }
         Ok(Some(Value::Object(map)))
     }
@@ -1034,16 +1009,35 @@ impl IndexEngine {
         let mut authority_rows = 0usize;
         let mut authority_total: f64 = 0.0;
         let mut authority_complete = true;
+        let max_bm25 = rows.iter().map(|(_, s)| *s).fold(0.0f64, f64::max);
+        let mut max_log_auth = 0.0f64;
+        for hit in &entries {
+            for (_, score) in rows_of(&hit.entry) {
+                let log_s = (1.0 + score.max(0.0)).ln();
+                if log_s > max_log_auth {
+                    max_log_auth = log_s;
+                }
+            }
+        }
+        // Blend log-scaled normalized authority score against BM25 scale so
+        // authority values (often 2e6–5e6) boost rather than drown BM25.
+        let blend_weight = max_bm25.max(10.0) * 0.6;
         for hit in &entries {
             authority_total = authority_total.max(hit.entry.total as f64);
             authority_complete = authority_complete && hit.entry.complete;
             for (doc, score) in rows_of(&hit.entry) {
                 authority_rows += 1;
+                let norm_auth = if max_log_auth > 0.0 {
+                    (1.0 + score.max(0.0)).ln() / max_log_auth
+                } else {
+                    0.0
+                };
+                let boost = blend_weight * norm_auth;
                 match positions.get(&doc) {
-                    Some(&position) => rows[position].1 += score,
+                    Some(&position) => rows[position].1 += boost,
                     None => {
                         positions.insert(doc, rows.len());
-                        rows.push((doc, 0.0 + score));
+                        rows.push((doc, boost));
                     }
                 }
             }
@@ -1193,12 +1187,8 @@ impl IndexEngine {
     async fn execute_lexicon_suggest(&self, q: &str, prefix: &str, size: usize, root: &LexiconRoot) -> Result<Value> {
         if !root.root.hot.is_empty() {
             let hot_entry = root.root.hot_get(prefix);
-            let complete_missing_single = prefix.chars().count() == 1 && hot_entry.is_none();
-            if complete_missing_single || hot_entry.map(|entry| size as u64 <= entry.count).unwrap_or(false) {
-                let hot = match hot_entry {
-                    Some(entry) => self.load_authority_hot_list(prefix, &entry.file).await?,
-                    None => Rc::new(Vec::new()),
-                };
+            if hot_entry.map(|entry| size as u64 <= entry.count).unwrap_or(false) {
+                let hot = self.load_authority_hot_list(prefix, &hot_entry.unwrap().file).await?;
                 let suggestions: Vec<Value> = hot
                     .iter()
                     .take(size)
@@ -1649,17 +1639,33 @@ fn js_max(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The `kthRank()` closure of `executeLexiconSuggest`.
+/// Bounded min-heap selection for the k-th rank cutoff in
+/// `executeLexiconSuggest` (O(N log K) without full re-sorting).
 fn kth_rank(best: &mut HashMap<String, Rc<AutoCandidate>>, size: usize) -> f64 {
-    if best.len() < size {
+    if size == 0 || best.len() < size {
         return -1.0;
     }
-    let sorted = sorted_best(best);
-    if sorted.len() > size * 4 {
-        best.clear();
-        for item in sorted.iter().take(size * 2) {
-            best.insert(item.display.clone(), item.clone());
+    let mut heap: BinaryHeap<Reverse<u64>> = BinaryHeap::with_capacity(size + 1);
+    for item in best.values() {
+        let bits = item.rank.to_bits();
+        // Ranks are non-negative finite f64s so IEEE bit order matches value order.
+        if heap.len() < size {
+            heap.push(Reverse(bits));
+        } else if let Some(&Reverse(min_bits)) = heap.peek() {
+            if bits > min_bits {
+                heap.pop();
+                heap.push(Reverse(bits));
+            }
         }
     }
-    sorted[size - 1].rank
+    let cutoff = heap.peek().map(|Reverse(b)| f64::from_bits(*b)).unwrap_or(-1.0);
+    if best.len() > size * 4 {
+        let mut sorted = sorted_best(best);
+        sorted.truncate(size * 2);
+        best.clear();
+        for item in sorted {
+            best.insert(item.display.clone(), item);
+        }
+    }
+    cutoff
 }

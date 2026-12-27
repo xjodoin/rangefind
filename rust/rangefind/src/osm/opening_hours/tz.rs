@@ -21,6 +21,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -28,10 +29,17 @@ use std::rc::Rc;
 #[derive(Debug)]
 pub(crate) enum Zone {
     Fixed(i64),
+    #[cfg(not(target_arch = "wasm32"))]
     Tzif(Tzif),
     /// Resolved by the wasm host (`""` = the host's default zone).
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     Host(String),
+}
+
+/// Coarse UTC offset in seconds derived from longitude (15° per hour, clamped
+/// to UTC-12..UTC+14) when callers omit an explicit `timeZone`.
+pub(crate) fn coarse_offset_seconds_from_lon(lon: f64) -> i64 {
+    ((lon / 15.0).round().clamp(-12.0, 14.0) as i64) * 3600
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -57,6 +65,7 @@ pub(crate) mod host {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct Tzif {
     transitions: Vec<i64>,
@@ -65,12 +74,14 @@ pub(crate) struct Tzif {
     footer: Option<PosixTz>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 struct PosixTz {
     std_offset: i64,
     dst: Option<PosixDst>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 struct PosixDst {
     offset: i64,
@@ -78,6 +89,7 @@ struct PosixDst {
     end: (PosixDate, i64),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy)]
 enum PosixDate {
     /// `Jn`: 1..=365, February 29 never counted.
@@ -93,6 +105,7 @@ impl Zone {
     pub(crate) fn offset_at(&self, unix: i64) -> i64 {
         match self {
             Zone::Fixed(offset) => *offset,
+            #[cfg(not(target_arch = "wasm32"))]
             Zone::Tzif(tzif) => tzif.offset_at(unix),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Zone::Host(name) => host::offset_seconds(name, unix as f64 * 1000.0).unwrap_or(0),
@@ -100,6 +113,7 @@ impl Zone {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Tzif {
     fn offset_at(&self, unix: i64) -> i64 {
         if self.offsets.is_empty() {
@@ -146,10 +160,12 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn month_length(year: i64, month: i64) -> i64 {
     match month {
         2 if is_leap(year) => 29,
@@ -159,6 +175,7 @@ fn month_length(year: i64, month: i64) -> i64 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PosixDate {
     /// Days since the epoch of this rule date in `year`.
     fn day(self, year: i64) -> i64 {
@@ -179,6 +196,7 @@ impl PosixDate {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PosixTz {
     fn offset_at(&self, unix: i64) -> i64 {
         let Some(dst) = &self.dst else { return self.std_offset };
@@ -226,6 +244,7 @@ impl PosixTz {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn skip_name(bytes: &[u8], at: &mut usize) -> Option<()> {
     if *at < bytes.len() && bytes[*at] == b'<' {
         let close = bytes[*at..].iter().position(|&b| b == b'>')?;
@@ -239,6 +258,7 @@ fn skip_name(bytes: &[u8], at: &mut usize) -> Option<()> {
     (*at - start >= 3).then_some(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_number(bytes: &[u8], at: &mut usize) -> Option<i64> {
     let start = *at;
     while *at < bytes.len() && bytes[*at].is_ascii_digit() {
@@ -250,6 +270,7 @@ fn parse_number(bytes: &[u8], at: &mut usize) -> Option<i64> {
     std::str::from_utf8(&bytes[start..*at]).ok()?.parse().ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_hms(bytes: &[u8], at: &mut usize, signed: bool) -> Option<i64> {
     let mut sign = 1;
     if signed && *at < bytes.len() && (bytes[*at] == b'+' || bytes[*at] == b'-') {
@@ -270,6 +291,7 @@ fn parse_hms(bytes: &[u8], at: &mut usize, signed: bool) -> Option<i64> {
     Some(sign * seconds)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_rule(bytes: &[u8], at: &mut usize) -> Option<(PosixDate, i64)> {
     let date = match bytes.get(*at)? {
         b'J' => {
@@ -304,17 +326,20 @@ fn parse_rule(bytes: &[u8], at: &mut usize) -> Option<(PosixDate, i64)> {
     Some((date, time))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn be32(bytes: &[u8], at: usize) -> Option<i64> {
     let slice: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
     Some(i64::from(i32::from_be_bytes(slice)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn be64(bytes: &[u8], at: usize) -> Option<i64> {
     let slice: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
     Some(i64::from_be_bytes(slice))
 }
 
 /// Parse a TZif file (RFC 8536).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn parse_tzif(bytes: &[u8]) -> Option<Tzif> {
     struct Header {
         isutcnt: usize,
@@ -444,11 +469,13 @@ fn builtin_zone(name: &str) -> Option<Zone> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn zoneinfo_root() -> PathBuf {
     std::env::var_os("TZDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"))
 }
 
 /// Names ICU would never accept even though a file of that name exists.
+#[cfg(not(target_arch = "wasm32"))]
 fn plausible_zone_name(name: &str) -> bool {
     if name.is_empty()
         || name.starts_with('/')
@@ -462,11 +489,13 @@ fn plausible_zone_name(name: &str) -> bool {
     !matches!(first, "posix" | "right" | "posixrules" | "localtime" | "factory" | "systemv")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_zone_file(path: &Path) -> Option<Zone> {
     let bytes = std::fs::read(path).ok()?;
     parse_tzif(&bytes).map(Zone::Tzif)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn walk_zone_names(root: &Path, dir: &Path, depth: usize, out: &mut HashMap<String, PathBuf>) {
     if depth > 3 {
         return;
@@ -484,6 +513,7 @@ fn walk_zone_names(root: &Path, dir: &Path, depth: usize, out: &mut HashMap<Stri
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn named_zone(name: &str) -> Option<Zone> {
     if !plausible_zone_name(name) {
         return None;
@@ -520,7 +550,10 @@ pub(crate) fn resolve_zone(name: &str) -> Option<Rc<Zone>> {
     if let Some(cached) = ZONES.with(|zones| zones.borrow().get(name).cloned()) {
         return cached;
     }
-    let zone = builtin_zone(name).or_else(|| named_zone(name)).map(Rc::new);
+    let zone = builtin_zone(name);
+    #[cfg(not(target_arch = "wasm32"))]
+    let zone = zone.or_else(|| named_zone(name));
+    let zone = zone.map(Rc::new);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     let zone = zone.or_else(|| {
         // Validate once: an invalid name is NaN at any instant.
@@ -535,29 +568,34 @@ pub(crate) fn default_zone() -> Rc<Zone> {
     if let Some(zone) = DEFAULT_ZONE.with(|zone| zone.borrow().clone()) {
         return zone;
     }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(target_arch = "wasm32")]
     {
+        #[cfg(target_os = "unknown")]
         let zone = Rc::new(Zone::Host(String::new()));
+        #[cfg(not(target_os = "unknown"))]
+        let zone = Rc::new(Zone::Fixed(0));
         DEFAULT_ZONE.with(|slot| *slot.borrow_mut() = Some(zone.clone()));
         return zone;
     }
-    #[allow(unreachable_code)]
-    let from_env = std::env::var("TZ").ok().filter(|value| !value.is_empty()).and_then(|value| {
-        let value = value.strip_prefix(':').unwrap_or(&value).to_string();
-        if value.starts_with('/') {
-            read_zone_file(Path::new(&value)).map(Rc::new)
-        } else {
-            resolve_zone(&value)
-        }
-    });
-    let zone = from_env
-        .or_else(|| read_zone_file(Path::new("/etc/localtime")).map(Rc::new))
-        .unwrap_or_else(|| Rc::new(Zone::Fixed(0)));
-    DEFAULT_ZONE.with(|slot| *slot.borrow_mut() = Some(zone.clone()));
-    zone
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let from_env = std::env::var("TZ").ok().filter(|value| !value.is_empty()).and_then(|value| {
+            let value = value.strip_prefix(':').unwrap_or(&value).to_string();
+            if value.starts_with('/') {
+                read_zone_file(Path::new(&value)).map(Rc::new)
+            } else {
+                resolve_zone(&value)
+            }
+        });
+        let zone = from_env
+            .or_else(|| read_zone_file(Path::new("/etc/localtime")).map(Rc::new))
+            .unwrap_or_else(|| Rc::new(Zone::Fixed(0)));
+        DEFAULT_ZONE.with(|slot| *slot.borrow_mut() = Some(zone.clone()));
+        zone
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

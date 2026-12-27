@@ -9,9 +9,11 @@
 //! [`OsmCaches`] holds them; every [`OsmEngine`] owns one.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -92,7 +94,7 @@ impl CacheCost for ExactAuthority {
 #[derive(Default)]
 pub struct OsmCaches {
     pub(super) pan: std::cell::Cell<Option<super::predict::Sample>>,
-    pub(crate) category_lexicon: RefCell<Option<Promise<Rc<CategoryLexicon>>>>,
+    pub(crate) category_lexicon: RefCell<Option<Promise<Arc<CategoryLexicon>>>>,
     pub(crate) authority_exact: PromiseCache<String, Option<ExactAuthority>>,
     pub(crate) authority_lookup: PromiseCache<String, Value>,
     pub(crate) locality: PromiseCache<String, Option<Obj>>,
@@ -188,41 +190,86 @@ impl<'e> EngineHost<'e> {
     }
 }
 
-/// Legacy roots use a small static locality page as a routing hint. The
-/// name is still verified against the actual suggestion and current row.
+/// Legacy roots use a small static locality page as a routing hint. Pages
+/// are cached in memory by hash bucket to avoid repeated HTTP fetches and JSON
+/// parses. Supports single `[lat, lon]` and top-k ambiguous `[[lat, lon], ...]`.
+/// Parsed bucket pages are cached per thread (bounded to 128 pages).
 pub(crate) struct LocalityHints {
     pub url: String,
     pub transport: Rc<dyn Transport>,
 }
 
+thread_local! {
+    static LOCALITY_HINT_PAGES: RefCell<HashMap<(String, u32), Option<Value>>> = RefCell::new(HashMap::new());
+}
+
 impl LocalityHints {
+    #[allow(dead_code)]
+    pub(crate) fn new(url: String, transport: Rc<dyn Transport>) -> Self {
+        LocalityHints { url, transport }
+    }
+
+    async fn load_page(&self, bucket: u32) -> Option<Value> {
+        let key = (self.url.clone(), bucket);
+        if let Some(cached) = LOCALITY_HINT_PAGES.with(|pages| pages.borrow().get(&key).cloned()) {
+            return cached;
+        }
+        let url = resolve_url(&self.url, &format!("{bucket:x}.json"));
+        let page = match self.transport.fetch(FetchRequest { url, ranges: Vec::new() }).await.ok()? {
+            FetchResponse::Ok(parts) => parts.first().and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok()),
+            _ => None,
+        };
+        LOCALITY_HINT_PAGES.with(|pages| {
+            let mut cache = pages.borrow_mut();
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, page.clone());
+        });
+        page
+    }
+
     async fn lookup(&self, name: &str, manifest: &Value) -> Option<String> {
-        if name.encode_utf16().count() < 4 {
+        if name.encode_utf16().count() < 2 {
             return None;
         }
         let hash = name.encode_utf16().fold(2166136261u32, |h, c| (h ^ u32::from(c)).wrapping_mul(16777619));
-        let url = resolve_url(&self.url, &format!("{:x}.json", hash >> 22));
-        let FetchResponse::Ok(parts) = self.transport.fetch(FetchRequest { url, ranges: Vec::new() }).await.ok()? else {
-            return None;
+        let bucket = hash >> 22;
+        let page = self.load_page(bucket).await?;
+        let entry = page.get(name)?.as_array()?;
+        let coords: Vec<(f64, f64)> = if entry.len() == 2 && entry[0].is_number() && entry[1].is_number() {
+            vec![(entry[0].as_f64()?, entry[1].as_f64()?)]
+        } else {
+            entry
+                .iter()
+                .filter_map(|item| {
+                    let pair = item.as_array()?;
+                    Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+                })
+                .collect()
         };
-        let page: Value = serde_json::from_slice(parts.first()?).ok()?;
-        let [lat, lon] = page.get(name)?.as_array()?.as_slice() else { return None };
-        let (lat, lon) = (lat.as_f64()?, lon.as_f64()?);
         let mut area = f64::INFINITY;
         let mut best = None;
-        for region in manifest["shards"].as_array()? {
-            let bbox = &region["bbox"];
-            let (Some(south), Some(west), Some(north), Some(east)) = (
-                bbox[0].as_f64(), bbox[1].as_f64(), bbox[2].as_f64(), bbox[3].as_f64()
-            ) else { continue };
-            if lat < south || lat > north || lon < west || lon > east {
-                continue;
-            }
-            let size = (north - south) * (east - west);
-            if size < area {
-                if let Some(id) = region["id"].as_str() {
-                    best = Some(id.to_owned());
-                    area = size;
+        for (lat, lon) in coords {
+            for region in manifest["shards"].as_array()? {
+                let bbox = &region["bbox"];
+                let (Some(south), Some(west), Some(north), Some(east)) = (
+                    bbox[0].as_f64(), bbox[1].as_f64(), bbox[2].as_f64(), bbox[3].as_f64()
+                ) else { continue };
+                if lat < south || lat > north {
+                    continue;
+                }
+                let in_lon = if west <= east { lon >= west && lon <= east } else { lon >= west || lon <= east };
+                if !in_lon {
+                    continue;
+                }
+                let width = if west <= east { east - west } else { east + 360.0 - west };
+                let size = (north - south) * width;
+                if size < area {
+                    if let Some(id) = region["id"].as_str() {
+                        best = Some(id.to_owned());
+                        area = size;
+                    }
                 }
             }
         }
@@ -239,6 +286,7 @@ impl OsmEngine for EngineHost<'_> {
         let kind = self.kind;
         match method {
             "search" | "suggest" | "count" | "hydrateRows" | "loadFacetValues" | "vectorSearch" => true,
+            "geoContains" => self.manifest.get("geoPolygons").is_some_and(Value::is_object),
             "authorityLookup" => kind != Kind::Generational,
             "prefetchShards" => kind == Kind::Sharded,
             "localityShardHint" => kind == Kind::Sharded && self.engine.extension::<LocalityHints>("osm.localityHints").is_some(),
@@ -388,14 +436,15 @@ mod hint_tests {
     fn legacy_hints_use_utf16_hash_and_smallest_covering_region() {
         let transport = Rc::new(MemoryTransport::new());
         transport.insert("https://example.test/hints/396.json", br#"{"ville temoin":[45.56,-73.69]}"#.to_vec());
-        let hints = LocalityHints { url: "https://example.test/hints/".into(), transport: transport.clone() };
+        let hints = LocalityHints::new("https://example.test/hints/".into(), transport.clone());
         let manifest = json!({ "shards": [
             { "id": "country", "bbox": [42,-140,83,-52] },
             { "id": "city", "bbox": [45.3,-73.85,45.7,-73.5] },
             { "id": "elsewhere", "bbox": [12,12,13,13] }
         ]});
         Runtime::new().block_on(async move {
-            assert_eq!(hints.lookup("abc", &manifest).await, None);
+            assert_eq!(hints.lookup("a", &manifest).await, None);
+            assert_eq!(hints.lookup("ville temoin", &manifest).await.as_deref(), Some("city"));
             assert_eq!(hints.lookup("ville temoin", &manifest).await.as_deref(), Some("city"));
             assert_eq!(hints.lookup("missing", &manifest).await, None);
             Ok(())

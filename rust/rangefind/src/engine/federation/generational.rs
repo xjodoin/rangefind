@@ -111,7 +111,66 @@ impl GenerationalEngine {
     }
 
     fn child_size(&self, generation: usize, need: f64) -> Value {
-        num(super::js_min(1000.0, need + self.tombstones[generation].len() as f64))
+        let tomb = self.tombstones[generation].len().min(64) as f64;
+        num(super::js_min(1000.0, need + tomb))
+    }
+
+    async fn search_live(&self, generation: usize, mut child: Map<String, Value>, need: f64) -> Result<Value> {
+        let engine = &self.engines[generation];
+        let initial_size = super::js_min(1000.0, need + self.tombstones[generation].len().min(64) as f64).max(1.0);
+        child.insert("page".into(), json!(1));
+        child.insert("size".into(), num(initial_size));
+        let mut first = engine.search(Value::Object(child.clone())).await?;
+        if self.tombstones[generation].is_empty() {
+            return Ok(first);
+        }
+        let mut live: Vec<Value> = Vec::new();
+        let mut page = 1usize;
+        let mut page_size = initial_size;
+        let mut current = first.clone();
+        const MAX_TOMBSTONE_PAGES: usize = 10;
+        loop {
+            let batch = results_of(&current);
+            let batch_len = batch.len();
+            for row in batch {
+                if !self.tombstoned(generation, row.get("index")) {
+                    live.push(row.clone());
+                }
+            }
+            let total = number_or_zero(current.get("total"));
+            let consumed = (page as f64 - 1.0) * page_size + batch_len as f64;
+            if (live.len() as f64) >= need || (batch_len as f64) < page_size || consumed >= total || page >= MAX_TOMBSTONE_PAGES {
+                break;
+            }
+            if page == 1 && page_size < 1000.0 {
+                // Grow page size once before paginating so page boundaries stay clean.
+                page_size = (page_size * 2.0).max(need + self.tombstones[generation].len() as f64).min(1000.0);
+                child.insert("page".into(), json!(1));
+                child.insert("size".into(), num(page_size));
+                live.clear();
+                current = engine.search(Value::Object(child.clone())).await?;
+                first = current.clone();
+                // Re-drain grown page 1 on next iteration? Simpler: drain and advance page=2.
+                for row in results_of(&current) {
+                    if !self.tombstoned(generation, row.get("index")) {
+                        live.push(row.clone());
+                    }
+                }
+                let batch_len2 = results_of(&current).len();
+                let total2 = number_or_zero(current.get("total"));
+                if live.len() as f64 >= need || (batch_len2 as f64) < page_size || (batch_len2 as f64) >= total2 {
+                    break;
+                }
+            }
+            page += 1;
+            child.insert("page".into(), num(page as f64));
+            child.insert("size".into(), num(page_size));
+            current = engine.search(Value::Object(child.clone())).await?;
+        }
+        if let Some(map) = first.as_object_mut() {
+            map.insert("results".into(), Value::Array(live));
+        }
+        Ok(first)
     }
 
     /// Dispatch by JS method name.
@@ -326,13 +385,11 @@ impl GenerationalEngine {
         if sort_plan.is_some() || geo_distance_sort || geo_route_sort || geo_browse {
             return self.ordered_search(&active, &q, page, size, offset, sort_plan, geo_distance_sort, geo_route_sort).await;
         }
-        let responses = try_join_all(self.engines.iter().enumerate().map(|(generation, engine)| {
+        let responses = try_join_all((0..self.engines.len()).map(|generation| {
             let mut child = spread(&active);
             child.insert("includeResults".into(), Value::Bool(false));
             without(&mut child, &["highlight"]);
-            child.insert("page".into(), json!(1));
-            child.insert("size".into(), self.child_size(generation, offset + size));
-            engine.search(Value::Object(child))
+            self.search_live(generation, child, offset + size)
         }))
         .await?;
         let mut merged: Vec<MergedRow> = Vec::new();
@@ -395,12 +452,10 @@ impl GenerationalEngine {
         geo_distance_sort: bool,
         geo_route_sort: bool,
     ) -> Result<Value> {
-        let responses = try_join_all(self.engines.iter().enumerate().map(|(generation, engine)| {
+        let responses = try_join_all((0..self.engines.len()).map(|generation| {
             let mut child = spread(params);
             without(&mut child, &["highlight"]);
-            child.insert("page".into(), json!(1));
-            child.insert("size".into(), self.child_size(generation, offset + size));
-            engine.search(Value::Object(child))
+            self.search_live(generation, child, offset + size)
         }))
         .await?;
         let mut merged: Vec<MergedRow> = Vec::new();
@@ -722,7 +777,7 @@ impl GenerationalEngine {
         let size = super::js_max(1.0, super::js_min(50.0, super::num_or_fallback(params.get("size"), 8.0).floor()));
         let hydrate = active.get("hydrate") == Some(&Value::Bool(true));
         let mut forwarded = spread(&active);
-        forwarded.shift_remove("hydrate");
+        forwarded.remove("hydrate");
         let forwarded = Value::Object(forwarded);
         let responses = try_join_all(self.engines.iter().map(|engine| engine.suggest(forwarded.clone()))).await?;
         let mut merged: Vec<Map<String, Value>> = Vec::new();
@@ -754,8 +809,8 @@ impl GenerationalEngine {
                     }
                     None => {
                         let mut rest = item_map;
-                        rest.shift_remove("doc");
-                        rest.shift_remove("docs");
+                        rest.remove("doc");
+                        rest.remove("docs");
                         set_generation_docs(&mut rest, &docs, generation);
                         by_text.insert(text_key, merged.len());
                         merged.push(rest);
@@ -803,7 +858,7 @@ impl GenerationalEngine {
         }
         let generation = generation as usize;
         let mut rest = spread(&context);
-        rest.shift_remove("generation");
+        rest.remove("generation");
         let mut context = ResultContext::from_json(&Value::Object(rest));
         let docs = self.engines[generation].rows_to_results(rows, &mut context).await?;
         Ok(docs.iter().map(|doc| super::with_key(doc, "generation", unum(generation))).collect())
@@ -869,11 +924,11 @@ fn generation_of(item: &Map<String, Value>) -> Option<usize> {
     super::present(item.get("generation")).and_then(Value::as_u64).map(|g| g as usize)
 }
 
-/// `setSuggestionGenerationDocs(entry, docs, genIndex)`.
+/// `setSuggestionShardDocs` / `setSuggestionGenerationDocs(entry, docs, genIndex)`.
 fn set_generation_docs(entry: &mut Map<String, Value>, docs: &[Value], generation: usize) {
-    entry.shift_remove("doc");
-    entry.shift_remove("docs");
-    entry.shift_remove("generation");
+    entry.remove("doc");
+    entry.remove("docs");
+    entry.remove("generation");
     if docs.is_empty() {
         return;
     }

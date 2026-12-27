@@ -13,6 +13,7 @@ use std::time::Instant;
 use rangefind::engine::{Engine, EngineOptions};
 use rangefind::transport::FileTransport;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn base_of(dir: &str) -> String {
     let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
@@ -67,27 +68,63 @@ fn main() {
             let mut cold = Vec::new();
             let mut warm = Vec::new();
             let mut bytes = 0u64;
+            let mut requests = 0u64;
+            let mut per_case = Vec::new();
             for case in &cases {
+                let id = case["id"].clone();
                 let method = case["method"].as_str().unwrap_or("search");
                 let transport = Rc::new(FileTransport::new());
                 let engine = open(&args[2], transport.clone());
                 let start = Instant::now();
-                let _ = engine.call_blocking(method, case["params"].clone());
-                cold.push(start.elapsed().as_secs_f64() * 1000.0);
-                bytes += transport.stats().bytes;
+                let mut value = engine.call_blocking(method, case["params"].clone()).unwrap_or_else(|error| {
+                    eprintln!("bench failed on case {id} ({method}): {error}");
+                    std::process::exit(1);
+                });
+                let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let cold_stats = transport.stats();
+                cold.push(cold_ms);
+                bytes += cold_stats.bytes;
+                requests += cold_stats.requests;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.remove("stats");
+                }
+                let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap_or_default()));
+                let mut case_warm = Vec::with_capacity(repeat);
                 for _ in 0..repeat {
                     let start = Instant::now();
-                    let _ = engine.call_blocking(method, case["params"].clone());
-                    warm.push(start.elapsed().as_secs_f64() * 1000.0);
+                    if let Err(error) = engine.call_blocking(method, case["params"].clone()) {
+                        eprintln!("bench warm failed on case {id} ({method}): {error}");
+                        std::process::exit(1);
+                    }
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    case_warm.push(ms);
+                    warm.push(ms);
                 }
+                case_warm.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                per_case.push(serde_json::json!({
+                    "id": id,
+                    "method": method,
+                    "cold_ms": cold_ms,
+                    "warm_ms": {
+                        "p50": percentile(&case_warm, 0.5),
+                        "p95": percentile(&case_warm, 0.95),
+                        "p99": percentile(&case_warm, 0.99),
+                        "max": percentile(&case_warm, 1.0)
+                    },
+                    "bytes": cold_stats.bytes,
+                    "requests": cold_stats.requests,
+                    "digest": digest
+                }));
             }
             cold.sort_by(|a, b| a.partial_cmp(b).unwrap());
             warm.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let report = serde_json::json!({
                 "cases": cases.len(),
-                "cold_ms": { "p50": percentile(&cold, 0.5), "p95": percentile(&cold, 0.95), "max": percentile(&cold, 1.0), "sum": cold.iter().sum::<f64>() },
-                "warm_ms": { "p50": percentile(&warm, 0.5), "p95": percentile(&warm, 0.95), "max": percentile(&warm, 1.0) },
-                "cold_bytes_read": bytes
+                "cold_ms": { "p50": percentile(&cold, 0.5), "p95": percentile(&cold, 0.95), "p99": percentile(&cold, 0.99), "max": percentile(&cold, 1.0), "sum": cold.iter().sum::<f64>() },
+                "warm_ms": { "p50": percentile(&warm, 0.5), "p95": percentile(&warm, 0.95), "p99": percentile(&warm, 0.99), "max": percentile(&warm, 1.0) },
+                "cold_bytes_read": bytes,
+                "cold_requests": requests,
+                "per_case": per_case
             });
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
