@@ -1,6 +1,6 @@
 {
   "name": "rangefind-cli",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Zero-Rust prebuilt CLI wrapper for rangefind-build and rangefind-rs across macOS, Linux, and Windows.",
   "type": "module",
   "license": "MIT",
@@ -39,11 +39,11 @@
     "README.md"
   ],
   "optionalDependencies": {
-    "@xjodoin/rangefind-cli-darwin-arm64": "2.0.1",
-    "@xjodoin/rangefind-cli-darwin-x64": "2.0.1",
-    "@xjodoin/rangefind-cli-linux-x64-gnu": "2.0.1",
-    "@xjodoin/rangefind-cli-linux-arm64-gnu": "2.0.1",
-    "@xjodoin/rangefind-cli-win32-x64-msvc": "2.0.1"
+    "@xjodoin/rangefind-cli-darwin-arm64": "2.0.2",
+    "@xjodoin/rangefind-cli-darwin-x64": "2.0.2",
+    "@xjodoin/rangefind-cli-linux-x64-gnu": "2.0.2",
+    "@xjodoin/rangefind-cli-linux-arm64-gnu": "2.0.2",
+    "@xjodoin/rangefind-cli-win32-x64-msvc": "2.0.2"
   },
   "scripts": {
     "test": "node --test test/*.test.js"

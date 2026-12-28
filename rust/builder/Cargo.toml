@@ -4,7 +4,7 @@
 authors = ["Xavier Jodoin <xavier@jodoin.me>"]
 homepage = "https://xavierjodoin.com/projects/rangefind/"
 name = "rangefind-build"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 license = "MIT"
 description = "Standalone JSONL and HTML builder for Rangefind 2.0 static search indexes"
@@ -31,7 +31,7 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 libdeflater = "1"
 memchr = "2"
-rangefind = { version = "2.0.1", path = "../rangefind", default-features = false, features = ["engine", "zstd-pages"] }
+rangefind = { version = "2.0.2", path = "../rangefind", default-features = false, features = ["engine", "zstd-pages"] }
 rayon = "1"
 roaring = "0.11"
 rustc-hash = "2"

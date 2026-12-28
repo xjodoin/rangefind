@@ -135,6 +135,124 @@ fn compare_localities(left: &Value, right: &Value) -> std::cmp::Ordering {
 }
 
 /// `resolveLocality(engine, surface, params, options)`.
+fn is_non_neg_int_value(v: &Value) -> bool {
+    v.as_u64().is_some()
+        || v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0 && n.fract() == 0.0)
+}
+
+fn max_exact_authority_weight(lookup: &Value, surface: &str) -> f64 {
+    let key = fold(surface);
+    lookup
+        .get("matches")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| fold_value(field(item, "text")) == key)
+                .map(|item| number_or(field(item, "weight"), 0.0))
+                .fold(0.0_f64, js_max)
+        })
+        .unwrap_or(0.0)
+}
+
+fn pick_hydrated_locality(items: &[Value], target_name: &str, min_weight: f64) -> Option<Obj> {
+    let mut matches: Vec<Value> = Vec::new();
+    for item in items {
+        let Some(mut doc) = item.get("result").and_then(Value::as_object).cloned() else { continue };
+        if !truthy_value(doc.get("shard").unwrap_or(&Value::Null)) {
+            if let Some(s) = item.get("docShard").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                doc.insert("shard".into(), Value::String(s.to_string()));
+            }
+        }
+        let val = Value::Object(doc);
+        if finite_number(field(&val, "lat")).is_none() || finite_number(field(&val, "lon")).is_none() {
+            continue;
+        }
+        if is_locality_type(field(&val, "type")) && fold_value(name_or_title(&val)) == target_name {
+            matches.push(val);
+        }
+    }
+    matches.sort_by(|a, b| compare_localities(a, b));
+    let Value::Object(doc) = matches.into_iter().next()? else { return None };
+    let ok = type_priority(doc.get("type")) > 2.0
+        || number_or(doc.get("population"), 0.0) >= 25_000.0
+        || min_weight < 25_000.0;
+    ok.then_some(doc)
+}
+
+pub(crate) async fn hydrate_locality_from_primary_shard(
+    ctx: &Ctx<'_>,
+    surface: &str,
+    primary_shard: &str,
+    target_name: &str,
+    min_weight: f64,
+) -> Option<Obj> {
+    if primary_shard.is_empty() || !ctx.has("suggest") || !ctx.has("hydrateRows") {
+        return None;
+    }
+    let sug = ctx.suggest(json!({ "q": surface, "shards": [primary_shard], "size": 6 })).await.ok()?;
+    let mut exact_sug: Vec<Value> = sug
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().filter(|row| fold_value(row.get("text")) == target_name).cloned().collect())
+        .unwrap_or_default();
+    exact_sug.sort_by(|a, b| number_or(b.get("weight"), 0.0).total_cmp(&number_or(a.get("weight"), 0.0)));
+    let collect_items = |rows: &[Value], out: &mut Vec<Value>| {
+        for row in rows {
+            let doc_shard = row.get("docShard").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(primary_shard);
+            let generation = row.get("generation").cloned().unwrap_or(Value::Null);
+            let ids = row.get("doc").into_iter().chain(row.get("docs").and_then(Value::as_array).into_iter().flatten());
+            for doc_id in ids {
+                if !is_non_neg_int_value(doc_id) {
+                    continue;
+                }
+                let dup = out.iter().any(|seen| {
+                    same_value_zero(seen.get("doc").unwrap_or(&Value::Null), doc_id)
+                        && seen.get("docShard").and_then(Value::as_str) == Some(doc_shard)
+                        && seen.get("generation").unwrap_or(&Value::Null) == &generation
+                });
+                if dup {
+                    continue;
+                }
+                let mut item = json!({ "doc": doc_id, "docShard": doc_shard });
+                if !generation.is_null() {
+                    item["generation"] = generation.clone();
+                }
+                out.push(item);
+                if out.len() >= 6 {
+                    return;
+                }
+            }
+            if out.len() >= 6 {
+                return;
+            }
+        }
+    };
+    let mut sug_items: Vec<Value> = Vec::new();
+    collect_items(&exact_sug, &mut sug_items);
+    // High-count major cities (e.g. "Buenos Aires" count=1342) omit `doc` on the
+    // exact row, while a same-weight alias row ("Ciudad Autónoma de Buenos Aires",
+    // weight=3121707) carries the exact city doc ordinal.
+    if sug_items.is_empty() && min_weight >= 100_000.0 {
+        let same_weight: Vec<Value> = sug
+            .get("suggestions")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| number_or(row.get("weight"), 0.0) == min_weight)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        collect_items(&same_weight, &mut sug_items);
+    }
+    if sug_items.is_empty() {
+        return None;
+    }
+    super::search::hydrate_osm_suggestions(ctx, &mut sug_items).await;
+    pick_hydrated_locality(&sug_items, target_name, min_weight)
+}
+
 pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, options: LocalityOptions) -> Result<Option<Locality>> {
     let normalized = fold(surface);
     let shard_scope: Vec<String> = match shards_param(params) {
@@ -192,7 +310,7 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
         Some((first, second)) => format!("{first} {second}"),
         None => postal_search_surface.clone(),
     }));
-    let best_match = |results: &[Value]| -> Option<Value> {
+    let best_match = |results: &[Value], target_name: &str| -> Option<Value> {
         let mut matches: Vec<&Value> = results
             .iter()
             .filter(|result| {
@@ -203,7 +321,7 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                     let actual = strip_non_alnum(&fold_value(field(result, "postcode")));
                     return field(result, "type") == Some(&json!("postal_code")) && actual == expected_postal;
                 }
-                is_locality_type(field(result, "type")) && fold_value(name_or_title(result)) == normalized
+                is_locality_type(field(result, "type")) && fold_value(name_or_title(result)) == target_name
             })
             .collect();
         if !matches.is_empty() || postal_intent {
@@ -226,7 +344,7 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                 continue;
             }
             let alias = if result["aliases"].is_array() {
-                exact_alias(result, &normalized)
+                exact_alias(result, target_name)
             } else {
                 owner.filter(|entry| result["index"].as_f64() == entry["doc"].as_f64()).and_then(|entry| entry["text"].as_str())
             };
@@ -241,10 +359,12 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
 
     let mut authority_shards: Option<Vec<Value>> = None;
     let mut authoritative_miss = false;
+    let mut exact_best_weight: f64 = 0.0;
     if shard_scope.is_empty() && truthy_value(&authority_lookup) {
         let mut scoped: Vec<Value> = Vec::new();
         let mut exact_match_without_shard = false;
         let best_weight = if exact_matches.is_empty() { None } else { Some(exact_matches.iter().map(weight).fold(f64::NEG_INFINITY, js_max)) };
+        exact_best_weight = best_weight.filter(|w| w.is_finite()).unwrap_or(0.0);
         for item in &exact_matches {
             if Some(weight(item)) != best_weight {
                 continue;
@@ -274,8 +394,9 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
         return Ok(None);
     }
 
-    let attempt = |scope: Option<Value>| {
+    let attempt = |scope: Option<Value>, query_surface: &str| {
         let postal_search_surface = postal_search_surface.clone();
+        let query_surface = query_surface.to_string();
         let trace_param = trace_param.clone();
         let best_match = &best_match;
         async move {
@@ -284,7 +405,7 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                 request.insert("q".into(), Value::String(postal_search_surface));
                 request.insert("size".into(), json!(8));
             } else {
-                request.insert("q".into(), Value::String(surface.to_string()));
+                request.insert("q".into(), Value::String(query_surface.clone()));
                 request.insert("filters".into(), json!({ "facets": { "category": ["place"] } }));
                 request.insert("size".into(), json!(32));
             }
@@ -295,17 +416,24 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                 request.insert("shards".into(), scope.clone());
             }
             let response = ctx.search(Value::Object(request)).await?;
-            let mut resolved = best_match(&results_of(&response));
+            let corrected = field(&response, "correctedQuery").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let target_name = corrected.as_deref().map(fold).unwrap_or_else(|| fold(&query_surface));
+            let mut resolved = best_match(&results_of(&response), &target_name);
             let mut resolved_stats = match field(&response, "stats") {
                 Some(stats) if truthy_value(stats) => stats.clone(),
                 _ => json!({}),
             };
+            if let Some(corr) = &corrected {
+                if resolved_stats.is_object() {
+                    resolved_stats["correctedQuery"] = Value::String(corr.clone());
+                }
+            }
             let complete_page = response["approximate"] == false && response["stats"]["totalExact"] != false
                 && !is_truthy(field(&response, "correctedQuery"))
                 && response["total"].as_f64() == response["results"].as_array().map(|rows| rows.len() as f64);
             if !postal_intent && !complete_page && number(field(&response, "total")) > 0.0 && type_priority(resolved.as_ref().and_then(|r| field(r, "type"))) <= 2.0 {
                 let mut request = Obj::new();
-                request.insert("q".into(), Value::String(surface.to_string()));
+                request.insert("q".into(), Value::String(query_surface));
                 request.insert("filters".into(), json!({ "facets": { "category": ["place"] }, "numbers": { "population": { "min": 25000 } } }));
                 request.insert("size".into(), json!(8));
                 if let Some(trace) = &trace_param {
@@ -315,12 +443,15 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
                     request.insert("shards".into(), scope.clone());
                 }
                 let populous_response = ctx.search(Value::Object(request)).await?;
-                if let Some(populous) = best_match(&results_of(&populous_response)) {
+                if let Some(populous) = best_match(&results_of(&populous_response), &target_name) {
                     resolved = Some(populous);
                     let trace = merge_runtime_traces(&[trace_of(&response), trace_of(&populous_response)]);
                     let mut stats = stats_of(&populous_response);
                     if let Some(trace) = trace {
                         stats.insert("trace".into(), trace);
+                    }
+                    if let Some(corr) = &corrected {
+                        stats.insert("correctedQuery".into(), Value::String(corr.clone()));
                     }
                     resolved_stats = Value::Object(stats);
                 }
@@ -328,14 +459,287 @@ pub async fn resolve_locality(ctx: &Ctx<'_>, surface: &str, params: &Value, opti
             Ok::<_, crate::error::Error>((resolved, resolved_stats))
         }
     };
+    // When exact authority misses on a non-digit locality query (including
+    // stemmed false positives like "Sydny" -> "Sydni Lane"), try the root
+    // authority fuzzy lexicon before any multi-shard or unscoped scan.
+    if authoritative_miss
+        && !postal_intent
+        && !options.authority_miss_is_final
+        && params.get("typo") != Some(&Value::Bool(false))
+        && shard_scope.is_empty()
+        && !has_ascii_digit(&normalized)
+        && ctx.has("authorityFuzzyLookup")
+    {
+        if let Ok(fuzzy) = ctx.authority_fuzzy_lookup(surface).await {
+            if let Some(matches) = fuzzy.get("matches").and_then(Value::as_array) {
+                let norm_len = normalized.chars().count();
+                let picked = matches.iter().find_map(|item| {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    let shards = item.get("shards").and_then(Value::as_array).filter(|s| !s.is_empty())?;
+                    let w = number_or(item.get("weight"), 0.0);
+                    let dist = number_or(item.get("editDistance"), 99.0) as u32;
+                    let ok = !text.is_empty()
+                        && w >= 10_000.0
+                        && (dist == 1 || (dist == 2 && norm_len >= 7 && w >= 100_000.0));
+                    ok.then(|| (text.to_string(), shards.clone(), w))
+                });
+                if let Some((fuzzy_text, fuzzy_shards, fuzzy_weight)) = picked {
+                    if let Some(primary) = fuzzy_shards.first().and_then(Value::as_str) {
+                        if let Some(doc) = hydrate_locality_from_primary_shard(ctx, &fuzzy_text, primary, &fold(&fuzzy_text), fuzzy_weight).await {
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            let search_stats = Some(json!({
+                                "correctedQuery": fuzzy_text,
+                                "osmAuthorityTypoCorrected": true,
+                                "osmLocalityFastPath": "fuzzySuggest",
+                            }));
+                            return Ok(Some(Locality { doc, search_stats }));
+                        }
+                    }
+                    let mut outcome = attempt(Some(Value::Array(fuzzy_shards)), &fuzzy_text).await?;
+                    if let Some(Value::Object(doc)) = outcome.0 {
+                        if outcome.1.is_object() {
+                            outcome.1["correctedQuery"] = Value::String(fuzzy_text);
+                            outcome.1["osmAuthorityTypoCorrected"] = json!(true);
+                        }
+                        ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                        return Ok(Some(Locality { doc, search_stats: Some(outcome.1) }));
+                    }
+                }
+            }
+        }
+    }
+    if authoritative_miss
+        && !postal_intent
+        && shard_scope.is_empty()
+        && !has_ascii_digit(&normalized)
+        && !has_non_ascii(&normalized)
+        && is_truthy(field(&ctx.manifest, "suggest_routing"))
+    {
+        return Ok(None);
+    }
     let scope_value = |scope: &[String]| (!scope.is_empty()).then(|| strings(scope));
+    // Low-weight exact hijack guard BEFORE scanning the wrong shard (e.g. "Berln"
+    // exact-matching an obscure weight-10 village in Mexico instead of Berlin 3.77M).
+    if exact_best_weight < 100.0
+        && !postal_intent
+        && !options.authority_miss_is_final
+        && params.get("typo") != Some(&Value::Bool(false))
+        && shard_scope.is_empty()
+        && !has_ascii_digit(&normalized)
+        && ctx.has("authorityFuzzyLookup")
+    {
+        if let Ok(fuzzy) = ctx.authority_fuzzy_lookup(surface).await {
+            if let Some(matches) = fuzzy.get("matches").and_then(Value::as_array) {
+                let picked = matches.iter().find_map(|item| {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    let shards = item.get("shards").and_then(Value::as_array).filter(|s| !s.is_empty())?;
+                    let w = number_or(item.get("weight"), 0.0);
+                    let dist = number_or(item.get("editDistance"), 99.0) as u32;
+                    (!text.is_empty() && dist == 1 && w >= 100_000.0).then(|| (text.to_string(), shards.clone(), w))
+                });
+                if let Some((fuzzy_text, fuzzy_shards, fuzzy_weight)) = picked {
+                    if let Some(primary) = fuzzy_shards.first().and_then(Value::as_str) {
+                        if let Some(doc) = hydrate_locality_from_primary_shard(ctx, &fuzzy_text, primary, &fold(&fuzzy_text), fuzzy_weight).await {
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            let search_stats = Some(json!({
+                                "correctedQuery": fuzzy_text,
+                                "osmAuthorityTypoCorrected": true,
+                                "osmLocalityFastPath": "fuzzySuggest",
+                            }));
+                            return Ok(Some(Locality { doc, search_stats }));
+                        }
+                    }
+                    if let Ok(mut fuzzy_outcome) = attempt(Some(Value::Array(fuzzy_shards)), &fuzzy_text).await {
+                        if let Some(Value::Object(doc)) = fuzzy_outcome.0 {
+                            if fuzzy_outcome.1.is_object() {
+                                fuzzy_outcome.1["correctedQuery"] = Value::String(fuzzy_text);
+                                fuzzy_outcome.1["osmAuthorityTypoCorrected"] = json!(true);
+                            }
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            return Ok(Some(Locality { doc, search_stats: Some(fuzzy_outcome.1) }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fast locality direct hydration: avoid scanning thousands of postings/doc-value
+    // packs just to locate a single city centroid when root authority or primary-shard
+    // suggest already points directly at the city document(s).
+    if !postal_intent && ctx.has("hydrateRows") && !exact_matches.is_empty() {
+        let accept_fast_locality = |items: &[Value]| -> Option<Obj> {
+            let mut hydrated: Vec<Value> = Vec::new();
+            for item in items {
+                let Some(mut doc) = item.get("result").and_then(Value::as_object).cloned() else { continue };
+                if !truthy_value(doc.get("shard").unwrap_or(&Value::Null)) {
+                    if let Some(s) = item.get("docShard").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        doc.insert("shard".into(), Value::String(s.to_string()));
+                    }
+                }
+                hydrated.push(Value::Object(doc));
+            }
+            let Some(Value::Object(doc)) = best_match(&hydrated, &normalized) else { return None };
+            let ok = type_priority(doc.get("type")) > 2.0
+                || number_or(doc.get("population"), 0.0) >= 25_000.0
+                || exact_best_weight < 25_000.0;
+            ok.then_some(doc)
+        };
+        // Fast path A: root authority entry already carries doc + docShard.
+        let mut auth_items: Vec<Value> = Vec::new();
+        for item in &exact_matches {
+            if exact_best_weight > 0.0 && weight(item) != exact_best_weight {
+                continue;
+            }
+            let Some(doc_id) = item.get("doc").filter(|v| is_non_neg_int_value(v)) else { continue };
+            let Some(doc_shard) = item.get("docShard").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+            if !shard_scope.is_empty() && !shard_scope.iter().any(|s| s == doc_shard) {
+                continue;
+            }
+            let generation = item.get("generation").cloned().unwrap_or(Value::Null);
+            let dup = auth_items.iter().any(|seen| {
+                same_value_zero(seen.get("doc").unwrap_or(&Value::Null), doc_id)
+                    && seen.get("docShard").and_then(Value::as_str) == Some(doc_shard)
+                    && seen.get("generation").unwrap_or(&Value::Null) == &generation
+            });
+            if dup {
+                continue;
+            }
+            let mut row = json!({ "doc": doc_id, "docShard": doc_shard });
+            if !generation.is_null() {
+                row["generation"] = generation;
+            }
+            auth_items.push(row);
+            if auth_items.len() >= 4 {
+                break;
+            }
+        }
+        if !auth_items.is_empty() {
+            super::search::hydrate_osm_suggestions(ctx, &mut auth_items).await;
+            if let Some(doc) = accept_fast_locality(&auth_items) {
+                ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                let search_stats = Some(json!({ "osmLocalityFastPath": "authorityDoc" }));
+                return Ok(Some(Locality { doc, search_stats }));
+            }
+        }
+        // Fast path B: query suggest on the primary authority shard only (avoiding
+        // duplicate base shards like united-kingdom when great-britain resolves it).
+        let primary_shard = authority_shards
+            .as_ref()
+            .and_then(|s| s.first())
+            .and_then(Value::as_str)
+            .or_else(|| (shard_scope.len() == 1).then(|| shard_scope[0].as_str()));
+        if let Some(primary) = primary_shard.filter(|s| !s.is_empty()) {
+            if let Some(doc) = hydrate_locality_from_primary_shard(ctx, surface, primary, &normalized, exact_best_weight).await {
+                ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                let search_stats = Some(json!({ "osmLocalityFastPath": "primarySuggest" }));
+                return Ok(Some(Locality { doc, search_stats }));
+            }
+        }
+    }
+    // Non-Latin prefix city recovery BEFORE any unscoped search (e.g. "서울" -> "서울특별시"
+    // or "กรุงเทพ" -> "กรุงเทพมหานคร" instead of scanning 310 shards / 345 doc-value packs).
+    if exact_best_weight < 100.0
+        && has_non_ascii(&normalized)
+        && !postal_intent
+        && !options.authority_miss_is_final
+        && shard_scope.is_empty()
+        && ctx.has("suggest")
+    {
+        if let Ok(sug) = ctx.suggest(json!({ "q": surface, "size": 8 })).await {
+            let picked = sug.get("suggestions").and_then(Value::as_array).and_then(|items| {
+                items.iter().find_map(|item| {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    let shards = item.get("shards").and_then(Value::as_array).filter(|s| !s.is_empty())?;
+                    let w = number_or(item.get("weight"), 0.0);
+                    (!text.is_empty() && fold(text).starts_with(&normalized) && w >= 100_000.0)
+                        .then(|| (item.clone(), text.to_string(), shards.clone(), w))
+                })
+            });
+            if let Some((item, city_text, city_shards, city_weight)) = picked {
+                if ctx.has("hydrateRows") {
+                    let city_target = fold(&city_text);
+                    if let (Some(doc_id), Some(doc_shard)) = (
+                        item.get("doc").filter(|v| is_non_neg_int_value(v)),
+                        item.get("docShard").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                    ) {
+                        let mut direct = json!({ "doc": doc_id, "docShard": doc_shard });
+                        if let Some(gen) = item.get("generation").filter(|v| !v.is_null()) {
+                            direct["generation"] = gen.clone();
+                        }
+                        let mut items = vec![direct];
+                        super::search::hydrate_osm_suggestions(ctx, &mut items).await;
+                        if let Some(doc) = pick_hydrated_locality(&items, &city_target, city_weight) {
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            let search_stats = Some(json!({ "osmLocalityFastPath": "prefixSuggestDoc" }));
+                            return Ok(Some(Locality { doc, search_stats }));
+                        }
+                    }
+                    if let Some(primary) = city_shards.first().and_then(Value::as_str) {
+                        if let Some(doc) = hydrate_locality_from_primary_shard(ctx, &city_text, primary, &city_target, city_weight).await {
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            let search_stats = Some(json!({ "osmLocalityFastPath": "prefixSuggest" }));
+                            return Ok(Some(Locality { doc, search_stats }));
+                        }
+                    }
+                }
+                if let Ok(city_outcome) = attempt(Some(Value::Array(city_shards)), &city_text).await {
+                    if let Some(Value::Object(doc)) = city_outcome.0 {
+                        ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                        return Ok(Some(Locality { doc, search_stats: Some(city_outcome.1) }));
+                    }
+                }
+            }
+        }
+    }
     let first_scope = match &authority_shards {
         Some(shards) => Some(Value::Array(shards.clone())),
         None => scope_value(&shard_scope),
     };
-    let mut outcome = attempt(first_scope).await?;
-    if outcome.0.is_none() && authority_shards.is_some() {
-        outcome = attempt(scope_value(&shard_scope)).await?;
+    let mut outcome = attempt(first_scope, surface).await?;
+    if outcome.0.is_none()
+        && authority_shards.is_some()
+        && !options.authority_miss_is_final
+        && (exact_best_weight >= 100.0 || !has_non_ascii(&normalized))
+    {
+        outcome = attempt(scope_value(&shard_scope), surface).await?;
+    }
+    // Low-weight exact hijack guard (e.g. "Berln" exact-matching an obscure
+    // village in Mexico instead of Berlin, Germany pop 3.77M).
+    let low_priority_hit = outcome.0.as_ref().is_none_or(|r| {
+        type_priority(field(r, "type")) <= 2.0 && number_or(field(r, "population"), 0.0) < 1000.0
+    });
+    if exact_best_weight < 100.0
+        && low_priority_hit
+        && !postal_intent
+        && !options.authority_miss_is_final
+        && params.get("typo") != Some(&Value::Bool(false))
+        && shard_scope.is_empty()
+        && !has_ascii_digit(&normalized)
+        && ctx.has("authorityFuzzyLookup")
+    {
+        if let Ok(fuzzy) = ctx.authority_fuzzy_lookup(surface).await {
+            if let Some(matches) = fuzzy.get("matches").and_then(Value::as_array) {
+                let picked = matches.iter().find_map(|item| {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    let shards = item.get("shards").and_then(Value::as_array).filter(|s| !s.is_empty())?;
+                    let w = number_or(item.get("weight"), 0.0);
+                    let dist = number_or(item.get("editDistance"), 99.0) as u32;
+                    (!text.is_empty() && dist == 1 && w >= 100_000.0).then(|| (text.to_string(), shards.clone()))
+                });
+                if let Some((fuzzy_text, fuzzy_shards)) = picked {
+                    if let Ok(mut fuzzy_outcome) = attempt(Some(Value::Array(fuzzy_shards)), &fuzzy_text).await {
+                        if let Some(Value::Object(doc)) = fuzzy_outcome.0 {
+                            if fuzzy_outcome.1.is_object() {
+                                fuzzy_outcome.1["correctedQuery"] = Value::String(fuzzy_text);
+                                fuzzy_outcome.1["osmAuthorityTypoCorrected"] = json!(true);
+                            }
+                            ctx.caches.locality.set(locality_key, Promise::resolved(Some(doc.clone())));
+                            return Ok(Some(Locality { doc, search_stats: Some(fuzzy_outcome.1) }));
+                        }
+                    }
+                }
+            }
+        }
     }
     let (resolved, resolved_stats) = outcome;
     match resolved {
@@ -381,25 +785,30 @@ pub async fn resolve_ambiguous_category_locality(
             return resolve_pair(ctx, whole, locality, params, LocalityOptions::final_miss(), LocalityOptions::default()).await;
         }
         let whole_authority = exact_authority_from_lookup(&whole_lookup, whole);
-        if let Some(authority) = &whole_authority {
-            if authority.shards.is_empty() {
-                return resolve_pair(
-                    ctx,
-                    whole,
-                    locality,
-                    params,
-                    LocalityOptions { authority_miss_is_final: true, authority_lookup: whole_lookup },
-                    LocalityOptions { authority_miss_is_final: false, authority_lookup: locality_lookup },
-                )
-                .await;
-            }
-            let whole_place =
-                resolve_locality(ctx, whole, params, LocalityOptions { authority_miss_is_final: true, authority_lookup: whole_lookup }).await?;
-            if whole_place.is_some() {
-                return Ok((whole_place, None));
+        let whole_weight = max_exact_authority_weight(&whole_lookup, whole);
+        let locality_weight = max_exact_authority_weight(&locality_lookup, locality);
+        let skip_tiny_whole = locality_weight >= 25_000.0 && whole_weight < 1_000.0;
+        if !skip_tiny_whole {
+            if let Some(authority) = &whole_authority {
+                if authority.shards.is_empty() {
+                    return resolve_pair(
+                        ctx,
+                        whole,
+                        locality,
+                        params,
+                        LocalityOptions { authority_miss_is_final: true, authority_lookup: whole_lookup },
+                        LocalityOptions { authority_miss_is_final: false, authority_lookup: locality_lookup },
+                    )
+                    .await;
+                }
+                let whole_place =
+                    resolve_locality(ctx, whole, params, LocalityOptions { authority_miss_is_final: true, authority_lookup: whole_lookup }).await?;
+                if whole_place.is_some() {
+                    return Ok((whole_place, None));
+                }
             }
         }
-        let split = resolve_locality(ctx, locality, params, LocalityOptions { authority_miss_is_final: false, authority_lookup: locality_lookup }).await?;
+        let split = resolve_locality(ctx, locality, params, LocalityOptions { authority_miss_is_final: true, authority_lookup: locality_lookup }).await?;
         return Ok((None, split));
     }
     resolve_pair(ctx, whole, locality, params, LocalityOptions::final_miss(), LocalityOptions::default()).await
@@ -488,7 +897,6 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
         join_all(candidates.iter().map(|candidate| exact_authority_scope(ctx, &candidate.locality_surface))).await
     };
     let requested_size = number_or(field(params, "size"), 10.0);
-    let mut proven_miss: Option<Value> = None;
     for (candidate, authority) in candidates.iter().zip(authorities) {
         let (scope, locality_label, locality_type) = if scoped {
             let Some(place) = resolve_locality(ctx, &candidate.locality_surface, params, LocalityOptions::default()).await? else { continue };
@@ -549,30 +957,29 @@ pub async fn resolve_named_category_locality(ctx: &Ctx<'_>, intent: &QueryIntent
             ("osmIntentNameTokens", strings(&candidate.distinctive)),
             ("osmIntentCoverageShards", strings(&scope)),
         ]);
-        let found = !results.is_empty();
-        let resolved = with_stats(
-            &with(
-                &response,
-                vec![
-                    ("total", num(results.len() as f64)),
-                    ("size", num(requested_size)),
-                    ("results", Value::Array(slice_to(results, requested_size))),
-                    (
-                        "resolvedQuery",
-                        Value::String(format!("{} {} {}", intent.category.label, candidate.name_surface, js_string(Some(&locality_label)))),
-                    ),
-                ],
-            ),
-            stats,
-        );
-        if found {
+        if !results.is_empty() {
+            let resolved = with_stats(
+                &with(
+                    &response,
+                    vec![
+                        ("total", num(results.len() as f64)),
+                        ("size", num(requested_size)),
+                        ("results", Value::Array(slice_to(results, requested_size))),
+                        (
+                            "resolvedQuery",
+                            Value::String(format!("{} {} {}", intent.category.label, candidate.name_surface, js_string(Some(&locality_label)))),
+                        ),
+                    ],
+                ),
+                stats,
+            );
             return Ok(Some(resolved));
         }
-        if proven_miss.is_none() {
-            proven_miss = Some(resolved);
-        }
     }
-    Ok(proven_miss)
+    // Never swallow landmark queries whose first word resembles a category
+    // ("Burj Khalifa Dubai", "Marina Bay Sands Singapore", "Table Mountain
+    // Cape Town") with a 0-result proven_miss.
+    Ok(None)
 }
 
 // Explicit shards bypass the global authority router. Verify complete names
@@ -621,9 +1028,37 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
         return Ok(None);
     }
     let tokens = split_ws(trim(surface));
-    if tokens.len() < 2 || tokens.len() > 9 || tokens.iter().any(|token| has_ascii_digit(token)) {
+    if tokens.len() < 2 || tokens.len() > 9 {
         return Ok(None);
     }
+    // Allow postcode+locality queries like "2000 Sydney" / "75007 Paris",
+    // but defer street addresses (3+ tokens with a house number) and
+    // all-numeric queries to dedicated lanes.
+    if (has_house_number(surface) && tokens.len() >= 3) || tokens.iter().all(|token| has_ascii_digit(token)) {
+        return Ok(None);
+    }
+    let result_matches_name_or_alias = |result: &Value, name_surface: &str| -> bool {
+        if result_name_matches_surface(result, name_surface, true) {
+            return true;
+        }
+        if let Some(aliases) = field(result, "aliases").and_then(Value::as_array) {
+            let folded = fold(name_surface);
+            let expected: Vec<&str> = split_non_alnum(&folded).into_iter().filter(|t| len16(t) >= 3).collect();
+            if !expected.is_empty() {
+                for alias in aliases {
+                    let text = fold_value(Some(alias));
+                    let actual = alnum_tokens(&text);
+                    if expected.iter().all(|t| actual.iter().any(|w| w.contains(t) || t.contains(w) || super::deps::within_one_edit(w, t))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let compact_surface = strip_non_alnum(&fold(name_surface));
+        !compact_surface.is_empty()
+            && compact_surface.bytes().all(|b| b.is_ascii_digit())
+            && strip_non_alnum(&fold_value(field(result, "postcode"))) == compact_surface
+    };
     let requested_size = js_max(1.0, number_or(field(params, "size"), 10.0));
     let folded_surface = fold(surface);
     if let Some(whole) = exact_authority_scope(ctx, surface).await.filter(|authority| !authority.shards.is_empty()) {
@@ -637,8 +1072,10 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
             ],
         );
         let response = ctx.search(request).await?;
-        let exact_results: Vec<Value> =
-            results_of(&response).into_iter().filter(|result| fold_value(name_or_title(result)) == folded_surface).collect();
+        let exact_results: Vec<Value> = results_of(&response)
+            .into_iter()
+            .filter(|result| fold_value(name_or_title(result)) == folded_surface || exact_alias(result, &folded_surface).is_some())
+            .collect();
         if let Some(exact_locality) = exact_results.iter().filter(|result| is_locality_type(field(result, "type"))).min_by(|a,b| compare_localities(a,b)) {
             let locality = Locality { doc: spread(exact_locality), search_stats: None };
             let base = locality_exact_response(&locality, params, surface);
@@ -648,6 +1085,14 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
             stats.insert("osmIntentLocalityType".into(), value_or(field(exact_locality, "type"), ""));
             stats.insert("osmIntentCoverageShards".into(), strings(&whole.shards));
             return Ok(Some(set(base, vec![("stats", Value::Object(stats))])));
+        }
+        // Megacity priority: when whole-query authority has city-scale weight
+        // (e.g. "Ciudad de México", w=9.2M), prefer resolve_locality over a
+        // non-locality POI such as a fast_food restaurant bearing the same name.
+        if whole.weight >= 10_000.0 {
+            if let Some(locality) = resolve_locality(ctx, surface, params, LocalityOptions::final_miss()).await? {
+                return Ok(Some(locality_exact_response(&locality, params, surface)));
+            }
         }
         let results: Vec<Value> = exact_results.into_iter().filter(|result| !is_locality_type(field(result, "type"))).collect();
         if !results.is_empty() {
@@ -668,11 +1113,32 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
                 ],
             )));
         }
+        // Keep valid hits returned by the proven authority shard instead of
+        // discarding them and triggering an unscoped multi-shard scan.
+        let fallback_rows: Vec<Value> = results_of(&response).to_vec();
+        if !fallback_rows.is_empty() {
+            let out = with(
+                &response,
+                vec![
+                    ("total", num(fallback_rows.len() as f64)),
+                    ("size", num(requested_size)),
+                    ("results", Value::Array(slice_to(fallback_rows, requested_size))),
+                ],
+            );
+            return Ok(Some(with_stats(
+                &out,
+                vec![
+                    ("plannerLane", json!("osmGlobalAuthorityText")),
+                    ("osmIntentCoverageShards", strings(&whole.shards)),
+                    ("osmIntentAuthorityName", value_or(Some(&whole.text), surface)),
+                ],
+            )));
+        }
     }
     if exact_only {
         return Ok(None);
     }
-    let mut candidates: Vec<(String, String)> = Vec::new();
+    let mut candidates: Vec<(String, String, bool)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let max_locality_tokens = 4.min(tokens.len() - 1);
     for locality_length in (1..=max_locality_tokens).rev() {
@@ -689,13 +1155,47 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
                 continue;
             }
             seen.push(key);
-            candidates.push((locality_surface, name_surface));
+            candidates.push((locality_surface, name_surface, trailing));
         }
     }
-    let authorities = join_all(candidates.iter().map(|(locality, _)| exact_authority_scope(ctx, locality))).await;
-    let mut proven_miss: Option<Value> = None;
-    for ((locality_surface, name_surface), authority) in candidates.iter().zip(authorities) {
-        let Some(authority) = authority.filter(|authority| !authority.shards.is_empty()) else { continue };
+    let authorities = join_all(candidates.iter().map(|(locality, _, _)| exact_authority_scope(ctx, locality))).await;
+    // Sort proven locality splits descending by (authority.weight, trailing)
+    // so major cities beat obscure homonyms ("Paris" > "Eiffel Tower",
+    // "Barcelona" > "Sagrada Familia, Chile", "Cape Town" > "Table Mountain, CA").
+    let mut ranked_splits: Vec<(String, String, bool, ExactAuthority)> = candidates
+        .into_iter()
+        .zip(authorities)
+        .filter_map(|((loc, name, trailing), auth)| {
+            let auth = auth.filter(|a| !a.shards.is_empty())?;
+            Some((loc, name, trailing, auth))
+        })
+        .collect();
+    ranked_splits.sort_by(|a, b| {
+        b.3.weight
+            .partial_cmp(&a.3.weight)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    // Guard against city typos whose leading token hits a tiny homonym
+    // (e.g. "Buenos Airs" -> "Buenos" in Brazil w=4) before resolve_locality
+    // can match "Buenos Aires" (Argentina w=3.1M) via authorityFuzzyLookup.
+    if tokens.len() <= 3
+        && !has_ascii_digit(surface)
+        && params["typo"] != false
+        && params["exact"] != true
+        && ctx.has("authorityFuzzyLookup")
+        && ranked_splits.first().is_some_and(|s| s.3.weight < 500.0)
+    {
+        if let Ok(fuzzy) = ctx.authority_fuzzy_lookup(surface).await {
+            if field(&fuzzy, "matches")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(|item| number_or(field(item, "weight"), 0.0) >= 100_000.0))
+            {
+                return Ok(None);
+            }
+        }
+    }
+    for (locality_surface, name_surface, _trailing, authority) in ranked_splits {
         let request = with(
             params,
             vec![
@@ -705,39 +1205,89 @@ pub async fn resolve_global_named_text(ctx: &Ctx<'_>, surface: &str, params: &Va
             ],
         );
         let response = ctx.search(request).await?;
-        let locality_label = value_or(Some(&authority.text), locality_surface);
+        let locality_label = value_or(Some(&authority.text), &locality_surface);
         let locality_text = js_string(Some(&locality_label));
-        let results: Vec<Value> = results_of(&response)
-            .into_iter()
-            .filter(|result| result_name_matches_surface(result, name_surface, true) && result_matches_locality(result, &locality_text))
+        let rows = results_of(&response);
+        // Tier 1: name/alias AND locality match.
+        let mut results: Vec<Value> = rows
+            .iter()
+            .filter(|result| result_matches_name_or_alias(result, &name_surface) && result_matches_locality(result, &locality_text))
+            .cloned()
             .collect();
-        let found = !results.is_empty();
-        let resolved = with_stats(
-            &with(
-                &response,
+        let mut active_response = response;
+        if results.is_empty() {
+            // Tier 2: name/alias match inside the already-proven authority shard
+            // (handles exonyms like "Colosseum Rome" -> city "Roma" and natural
+            // landmarks without a city tag like "Table Mountain Cape Town").
+            let name_only: Vec<Value> = rows
+                .iter()
+                .filter(|result| result_matches_name_or_alias(result, &name_surface))
+                .cloned()
+                .collect();
+            if !name_only.is_empty() {
+                results = name_only;
+            }
+        }
+        if results.is_empty() {
+            // Tier 3: locality match inside the proven shard.
+            let local_only: Vec<Value> = rows
+                .iter()
+                .filter(|result| result_matches_locality(result, &locality_text))
+                .cloned()
+                .collect();
+            if !local_only.is_empty() {
+                results = local_only;
+            } else if authority.shards.len() <= 2 {
+                // Tier 4: scoped full-query search on the proven authority shard.
+                let scoped_full = ctx
+                    .search(with(
+                        params,
+                        vec![
+                            ("q", Value::String(surface.to_string())),
+                            ("shards", strings(&authority.shards)),
+                            ("size", num(js_min(64.0, js_max(24.0, requested_size * 2.0)))),
+                        ],
+                    ))
+                    .await?;
+                let full_rows = results_of(&scoped_full);
+                let matched_full: Vec<Value> = full_rows
+                    .iter()
+                    .filter(|result| result_matches_name_or_alias(result, &name_surface) || result_matches_locality(result, &locality_text))
+                    .cloned()
+                    .collect();
+                if !matched_full.is_empty() {
+                    results = matched_full;
+                    active_response = scoped_full;
+                } else if authority.shards.len() == 1 && authority.weight >= 100_000.0 && !full_rows.is_empty() {
+                    results = full_rows;
+                    active_response = scoped_full;
+                }
+            }
+        }
+        if !results.is_empty() {
+            let resolved = with_stats(
+                &with(
+                    &active_response,
+                    vec![
+                        ("total", num(results.len() as f64)),
+                        ("size", num(requested_size)),
+                        ("results", Value::Array(slice_to(results, requested_size))),
+                        ("resolvedQuery", Value::String(format!("{name_surface}, {locality_text}"))),
+                    ],
+                ),
                 vec![
-                    ("total", num(results.len() as f64)),
-                    ("size", num(requested_size)),
-                    ("results", Value::Array(slice_to(results, requested_size))),
-                    ("resolvedQuery", Value::String(format!("{name_surface}, {locality_text}"))),
+                    ("plannerLane", json!("osmNamedTextLocality")),
+                    ("osmIntentLocality", locality_label),
+                    ("osmIntentLocalityAuthority", json!(true)),
+                    ("osmIntentName", Value::String(name_surface)),
+                    ("osmIntentCoverageShards", strings(&authority.shards)),
                 ],
-            ),
-            vec![
-                ("plannerLane", json!("osmNamedTextLocality")),
-                ("osmIntentLocality", locality_label),
-                ("osmIntentLocalityAuthority", json!(true)),
-                ("osmIntentName", Value::String(name_surface.clone())),
-                ("osmIntentCoverageShards", strings(&authority.shards)),
-            ],
-        );
-        if found {
+            );
             return Ok(Some(resolved));
         }
-        if proven_miss.is_none() {
-            proven_miss = Some(resolved);
-        }
     }
-    Ok(proven_miss)
+    // Never swallow 2-word city typos ("Buenos Airs") with a 0-result proven_miss.
+    Ok(None)
 }
 
 // ------------------------------------------------------------ intersections
@@ -1028,18 +1578,81 @@ fn civic_type(token: &str) -> bool {
         | "travessa" | "via" | "viale" | "piazza" | "strasse" | "straße" | "straat")
 }
 
+fn is_global_street_token(token: &str) -> bool {
+    let raw = fold(token);
+    if raw.is_empty() {
+        return false;
+    }
+    let t = if raw.contains('ß') { raw.replace('ß', "ss") } else { raw };
+    if is_street_designator(&t) || civic_type(&t) {
+        return true;
+    }
+    if matches!(
+        t.as_str(),
+        "alameda" | "aleja" | "autostrada" | "bulevar" | "calcada" | "calzada" | "camino" | "caminho"
+            | "carrera" | "carretera" | "chaussee" | "close" | "corso" | "crescent" | "damm" | "embankment"
+            | "esplanade" | "estrada" | "gade" | "gasse" | "gata" | "gatan" | "gate" | "gracht" | "kade"
+            | "laan" | "largo" | "mews" | "parade" | "pasaje" | "passeig" | "pfad" | "piazzale" | "plac"
+            | "placa" | "platz" | "plein" | "praca" | "promenade" | "quai" | "rambla" | "ring" | "rodovia"
+            | "ronda" | "sentier" | "square" | "str" | "strada" | "terrace" | "ufer" | "ulica" | "ulice"
+            | "vag" | "vagen" | "veien" | "vej" | "vicolo" | "walk" | "way" | "weg"
+    ) {
+        return true;
+    }
+    // Concatenated Germanic/Dutch/Nordic suffixes (e.g. "bahnhofstrasse",
+    // "friedrichstrasse", "kalverstraat", "kurfurstendamm", "kungsgatan").
+    t.is_ascii()
+        && crate::authority::abbreviations::CONCATENATED_STREET_SUFFIXES
+            .iter()
+            .any(|suffix| t.len() >= suffix.len() + 3 && t.ends_with(suffix))
+}
+
+fn street_identity_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if let Some(rest) = actual.strip_prefix(expected).and_then(|s| s.strip_prefix(' ')) {
+        return matches!(rest, "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw");
+    }
+    false
+}
+
+fn is_qualified_locality_match(item_text: &str, loc_fold: &str) -> bool {
+    if item_text == loc_fold {
+        return true;
+    }
+    if item_text == format!("ciudad de {loc_fold}")
+        || item_text == format!("city of {loc_fold}")
+        || item_text == format!("ville de {loc_fold}")
+        || item_text == format!("municipality of {loc_fold}")
+        || item_text == format!("gemeente {loc_fold}")
+        || item_text == format!("{loc_fold} dc")
+        || item_text == format!("{loc_fold}, dc")
+        || item_text.starts_with(&format!("{loc_fold} ("))
+    {
+        return true;
+    }
+    false
+}
+
 fn civic_number(token: &str) -> bool {
     !token.contains('-') && is_house_number_token(token)
 }
 
 fn civic_query_tokens(tokens: &[String]) -> Vec<String> {
     let mut parts = tokens.to_vec();
-    if parts.len() >= 3 && civic_type(&fold(&parts[0])) && civic_number(&parts[parts.len() - 1])
-        && !has_house_number(&parts[1..parts.len() - 1].join(" ")) {
+    if parts.len() >= 2 && civic_number(&parts[parts.len() - 1])
+        && !has_house_number(&parts[..parts.len() - 1].join(" "))
+    {
         parts.rotate_right(1);
     }
-    if parts.len() >= 2 && civic_number(&parts[0]) && fold(&parts[1]) == "avda" {
-        parts[1] = "Avenida".into();
+    if parts.len() >= 2 && civic_number(&parts[0]) {
+        let f = fold(&parts[1]);
+        if f == "avda" {
+            parts[1] = "Avenida".into();
+        } else if f == "str" || f == "str." {
+            parts[1] = "Straße".into();
+        }
     }
     parts
 }
@@ -1079,19 +1692,29 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
     }
     let civic_surface = has_house_number(surface);
     let designator = |token: &str| {
-        let t = fold(token);
-        is_street_designator(&t) || (civic_surface && civic_type(&t))
+        if civic_surface {
+            is_global_street_token(token)
+        } else {
+            is_street_designator(&fold(token))
+        }
     };
-    if !tokens.iter().any(|token| designator(token)) {
+    let has_designator = tokens.iter().any(|token| designator(token));
+    if !has_designator && !civic_surface {
         return Ok(None);
     }
     let size = number_or(field(params, "size"), 10.0);
     let max_locality_tokens = 4.min(tokens.len() - 2);
     let mut street_splits = Vec::new();
-    for locality_length in 1..=max_locality_tokens {
+    // Longest-locality-first so multi-word cities ("New York", "Cape Town",
+    // "São Paulo") win before trailing tokens ("York", "Town", "Paulo").
+    for locality_length in (1..=max_locality_tokens).rev() {
         let split = tokens.len() - locality_length;
         let street_tokens = civic_query_tokens(&tokens[..split]);
-        if !street_tokens.iter().any(|token| designator(token)) {
+        let street_surface = street_tokens.join(" ");
+        let street_key = street_identity(&street_surface);
+        let has_street_designator = street_tokens.iter().any(|token| designator(token));
+        let civic_lookup = has_house_number(&street_surface);
+        if !has_street_designator && !civic_lookup {
             continue;
         }
         let core_tokens: Vec<&String> = street_tokens.iter().filter(|token| !designator(token)).collect();
@@ -1099,36 +1722,46 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             continue;
         }
         let locality_surface = tokens[split..].join(" ");
-        let street_surface = street_tokens.join(" ");
-        let street_key = street_identity(&street_surface);
-        let civic_lookup = has_house_number(&street_surface);
+        if is_global_street_token(&tokens[split]) || has_house_number(&locality_surface) {
+            continue;
+        }
         let distinctive = core_tokens.iter().flat_map(|token| split_non_alnum(token)).filter(|token| !token.is_empty()).last().map(str::to_string);
         let street_lookup_query = if civic_lookup {
             street_surface.clone()
         } else {
             distinctive.unwrap_or_else(|| core_tokens.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" "))
         };
-        street_splits.push((street_tokens, locality_surface, street_surface, street_key, street_lookup_query));
+        street_splits.push((street_tokens, locality_surface, street_surface, street_key, street_lookup_query, has_street_designator, civic_lookup));
     }
-    // Prefetch authority scopes and localities concurrently across all split lengths.
+    if street_splits.is_empty() {
+        return Ok(None);
+    }
+    // Prefetch cheap root-only authority scopes concurrently; resolve
+    // full localities lazily only if a split needs fallback.
     let split_auths = if shards_param(params).is_none() {
-        join_all(street_splits.iter().map(|(_, loc, _, _, _)| exact_authority_scope(ctx, loc))).await
+        join_all(street_splits.iter().map(|(_, loc, _, _, _, _, _)| exact_authority_scope(ctx, loc))).await
     } else {
         vec![None; street_splits.len()]
     };
-    let split_localities = try_join_all(
-        street_splits.iter().map(|(_, loc, _, _, _)| resolve_locality(ctx, loc, params, LocalityOptions::default())),
-    )
-    .await?;
-    for (((street_tokens, locality_surface, street_surface, street_key, street_lookup_query), prefetched_auth), prefetched_loc) in
-        street_splits.into_iter().zip(split_auths).zip(split_localities)
+    let mut authority_fallback: Option<(Value, String, String, Vec<String>, Value)> = None;
+    let mut proven_shard_fallback: Option<(Value, String, String, Vec<String>, Value)> = None;
+    for ((street_tokens, locality_surface, street_surface, street_key, street_lookup_query, has_street_designator, civic_lookup), prefetched_auth) in
+        street_splits.into_iter().zip(split_auths)
     {
-        let search_street = |shards: Option<Vec<String>>, typo: bool| {
+        // Designator-less civic addresses ("Unter den Linden 77 Berlin",
+        // "Damrak 1 Amsterdam") require a proven high-weight locality.
+        if !has_street_designator {
+            let proven_loc = prefetched_auth.as_ref().is_some_and(|a| !a.shards.is_empty() && a.weight >= 1_000.0);
+            if !civic_lookup || !proven_loc {
+                continue;
+            }
+        }
+        let search_street_q = |query: String, shards: Option<Vec<String>>, typo: bool| {
             let mut request = without(
                 &with(
                     params,
                     vec![
-                        ("q", Value::String(street_lookup_query.clone())),
+                        ("q", Value::String(query)),
                         ("typo", json!(typo)),
                         ("size", num(js_max(30.0, size))),
                     ],
@@ -1140,21 +1773,27 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             }
             ctx.search(request)
         };
+        let search_street = |shards: Option<Vec<String>>, typo: bool| search_street_q(street_lookup_query.clone(), shards, typo);
         let exact_street_result = |result: &Value| {
-            street_identity(&js_string_or_empty(name_or_title(result))) == street_key
+            street_identity_matches(&street_identity(&js_string_or_empty(name_or_title(result))), &street_key)
                 || (!nullish(field(result, "house_number"))
                     && is_truthy(field(result, "street"))
-                    && civic_key(result) == street_key)
-                || (is_truthy(field(result, "street")) && street_identity(&js_string_or_empty(result.get("street"))) == street_key)
+                    && street_identity_matches(&civic_key(result), &street_key))
+                || (is_truthy(field(result, "street")) && street_identity_matches(&street_identity(&js_string_or_empty(result.get("street"))), &street_key))
+        };
+        let street_core_key = if civic_lookup && street_tokens.len() >= 2 && civic_number(&street_tokens[0]) {
+            street_identity(&street_tokens[1..].join(" "))
+        } else {
+            street_key.clone()
         };
         let mut locality: Option<Locality> = None;
         let mut response: Option<Value> = None;
         let mut authority_proven = false;
         let mut authority_search: Option<(Vec<String>, Value)> = None;
         if let Some(authority) = prefetched_auth.filter(|a| !a.shards.is_empty()) {
+            let keys: Vec<String> =
+                [fold(&locality_surface), fold_value(Some(&authority.text))].into_iter().filter(|key| !key.is_empty()).collect();
             if let Ok(candidate) = search_street(Some(authority.shards.clone()), false).await {
-                let keys: Vec<String> =
-                    [fold(&locality_surface), fold_value(Some(&authority.text))].into_iter().filter(|key| !key.is_empty()).collect();
                 let results = field(&candidate, "results").and_then(Value::as_array);
                 let validated = results
                     .map(|results| results.iter().any(|result| exact_street_result(result) && keys.contains(&fold_value(field(result, "city")))))
@@ -1164,16 +1803,161 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
                     response = Some(candidate);
                     authority_proven = true;
                 } else {
+                    if let Some(rows) = results {
+                        let exact_rows: Vec<Value> = rows.iter().filter(|r| exact_street_result(r)).cloned().collect();
+                        if authority_fallback.is_none() && !exact_rows.is_empty() {
+                            let mut narrowed = candidate.clone();
+                            narrowed["results"] = Value::Array(exact_rows);
+                            authority_fallback = Some((
+                                narrowed,
+                                street_surface.clone(),
+                                locality_surface.clone(),
+                                authority.shards.clone(),
+                                value_or(Some(&authority.text), &locality_surface),
+                            ));
+                        } else if proven_shard_fallback.is_none() && civic_lookup && authority.weight >= 10_000.0 && !rows.is_empty() {
+                            let matching: Vec<Value> = rows
+                                .iter()
+                                .filter(|r| {
+                                    keys.contains(&fold_value(field(r, "city")))
+                                        || street_identity(&js_string_or_empty(field(r, "street"))).contains(&street_core_key)
+                                        || street_identity(&js_string_or_empty(name_or_title(r))).contains(&street_core_key)
+                                })
+                                .cloned()
+                                .collect();
+                            if !matching.is_empty() {
+                                let mut narrowed = candidate.clone();
+                                narrowed["results"] = Value::Array(matching);
+                                proven_shard_fallback = Some((
+                                    narrowed,
+                                    street_surface.clone(),
+                                    locality_surface.clone(),
+                                    authority.shards.clone(),
+                                    value_or(Some(&authority.text), &locality_surface),
+                                ));
+                            }
+                        }
+                    }
                     authority_search = Some((authority.shards.clone(), candidate));
                 }
             }
+            // If the highest-weight locality shard missed (e.g. Washington state
+            // vs. Washington, DC), also probe up to 2 strictly-qualified secondary
+            // shards listed in the already-cached authorityLookup response.
+            if !authority_proven && shards_param(params).is_none() {
+                if let Ok(lookup) = authority_lookup_cached(ctx, &locality_surface).await {
+                    let loc_fold = fold(&locality_surface);
+                    let mut extra_shards: Vec<String> = Vec::new();
+                    if let Some(matches) = field(&lookup, "matches").and_then(Value::as_array) {
+                        for item in matches {
+                            let item_text = fold_value(field(item, "text"));
+                            if !is_qualified_locality_match(&item_text, &loc_fold) {
+                                continue;
+                            }
+                            if let Some(shards) = field(item, "shards").and_then(Value::as_array) {
+                                for s in shards.iter().filter_map(Value::as_str) {
+                                    if !authority.shards.iter().any(|seen| seen == s) && !extra_shards.iter().any(|seen| seen == s) {
+                                        extra_shards.push(s.to_string());
+                                        if extra_shards.len() >= 2 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if extra_shards.len() >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if !extra_shards.is_empty() {
+                        if let Ok(candidate) = search_street(Some(extra_shards.clone()), false).await {
+                            let results = field(&candidate, "results").and_then(Value::as_array);
+                            let validated = results
+                                .map(|results| results.iter().any(|result| exact_street_result(result) && keys.contains(&fold_value(field(result, "city")))))
+                                .unwrap_or(false);
+                            if validated {
+                                let mut doc = Obj::new();
+                                doc.insert("name".into(), value_or(Some(&authority.text), &locality_surface));
+                                doc.insert("type".into(), json!("authority"));
+                                doc.insert("shard".into(), Value::String(extra_shards[0].clone()));
+                                locality = Some(Locality { doc, search_stats: None });
+                                response = Some(candidate);
+                                authority_proven = true;
+                            } else if authority_fallback.is_none() {
+                                if let Some(rows) = results {
+                                    let exact_rows: Vec<Value> = rows.iter().filter(|r| exact_street_result(r)).cloned().collect();
+                                    if !exact_rows.is_empty() {
+                                        let mut narrowed = candidate.clone();
+                                        narrowed["results"] = Value::Array(exact_rows);
+                                        authority_fallback = Some((
+                                            narrowed,
+                                            street_surface.clone(),
+                                            locality_surface.clone(),
+                                            extra_shards,
+                                            value_or(Some(&authority.text), &locality_surface),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // If exact house number was absent in a proven megacity shard (e.g.
+            // "Via del Corso 100 Roma", "Calle Mayor 1 Madrid"), run one scoped
+            // street-only search on the proven shard rather than exploding into
+            // a 310-shard global scan!
+            if !authority_proven
+                && authority_fallback.is_none()
+                && proven_shard_fallback.is_none()
+                && civic_lookup
+                && authority.weight >= 10_000.0
+                && street_tokens.len() >= 2
+                && civic_number(&street_tokens[0])
+            {
+                let street_only = street_tokens[1..].join(" ");
+                if !street_only.is_empty() {
+                    if let Ok(street_resp) = search_street_q(street_only, Some(authority.shards.clone()), false).await {
+                        let rows = results_of(&street_resp);
+                        let local_rows: Vec<Value> = rows
+                            .iter()
+                            .filter(|r| keys.contains(&fold_value(field(r, "city"))))
+                            .cloned()
+                            .collect();
+                        let picked = if !local_rows.is_empty() {
+                            local_rows
+                        } else {
+                            rows.into_iter()
+                                .filter(|r| {
+                                    street_identity(&js_string_or_empty(field(r, "street"))).contains(&street_core_key)
+                                        || street_identity(&js_string_or_empty(name_or_title(r))).contains(&street_core_key)
+                                })
+                                .collect()
+                        };
+                        if !picked.is_empty() {
+                            let mut narrowed = street_resp;
+                            narrowed["results"] = Value::Array(picked);
+                            proven_shard_fallback = Some((
+                                narrowed,
+                                street_surface.clone(),
+                                locality_surface.clone(),
+                                authority.shards.clone(),
+                                value_or(Some(&authority.text), &locality_surface),
+                            ));
+                        }
+                    }
+                }
+            }
         }
-        let locality = match locality.or(prefetched_loc) {
+        let locality = match locality {
             Some(locality) => locality,
-            None => continue,
+            None => match resolve_locality(ctx, &locality_surface, params, LocalityOptions::final_miss()).await? {
+                Some(locality) => locality,
+                None => continue,
+            },
         };
         let shard = locality_shard(&locality);
-        let reusable = authority_search.filter(|(scope, _)| !shard.is_empty() && scope.len() == 1 && scope[0] == shard).map(|(_, response)| response);
+        let reusable = authority_search.filter(|(scope, _)| !shard.is_empty() && scope.iter().any(|s| s == &shard)).map(|(_, response)| response);
         let response = match response.or(reusable) {
             Some(response) => response,
             None => match search_street((!shard.is_empty()).then(|| vec![shard.clone()]), false).await {
@@ -1193,18 +1977,18 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
         };
         let results = results_of(&response);
         let located = |result: &&Value| lat_lon_of(result).map(|(lat, lon)| near_locality(result, lat, lon)).unwrap_or(false);
-        let street = results.iter().find(|result| located(result) && street_identity(&js_string_or_empty(name_or_title(result))) == street_key);
+        let street = results.iter().find(|result| located(result) && street_identity_matches(&street_identity(&js_string_or_empty(name_or_title(result))), &street_key));
         let civic = if street.is_some() {
             None
         } else {
             results.iter().find(|result| {
-                located(result) && !nullish(field(result, "house_number")) && is_truthy(field(result, "street")) && civic_key(result) == street_key
+                located(result) && !nullish(field(result, "house_number")) && is_truthy(field(result, "street")) && street_identity_matches(&civic_key(result), &street_key)
             })
         };
         let street_anchor = if street.is_some() || civic.is_some() {
             None
         } else {
-            results.iter().find(|result| located(result) && is_truthy(field(result, "street")) && street_identity(&js_string_or_empty(result.get("street"))) == street_key)
+            results.iter().find(|result| located(result) && is_truthy(field(result, "street")) && street_identity_matches(&street_identity(&js_string_or_empty(result.get("street"))), &street_key))
         };
         let city = fold(&locality_surface);
         let may_correct = street.is_none() && civic.is_none() && street_anchor.is_none() && !shard.is_empty()
@@ -1300,7 +2084,299 @@ pub async fn resolve_street_locality(ctx: &Ctx<'_>, surface: &str, params: &Valu
             "stats": Value::Object(stats)
         })));
     }
+    // If no split matched the exact city string, return the exact street hits
+    // (or proven-shard civic fallback) rather than falling back to a 310-shard
+    // global scan.
+    if let Some((response, street_surface, _locality_surface, shards, locality_label)) = authority_fallback.or(proven_shard_fallback) {
+        let rows = results_of(&response).to_vec();
+        if !rows.is_empty() {
+            let mut stats = stats_of(&response);
+            stats.insert("plannerLane".into(), json!("osmStreetLocality"));
+            stats.insert("osmIntentStreet".into(), Value::String(street_surface));
+            stats.insert("osmIntentLocality".into(), locality_label);
+            stats.insert("osmIntentCoverageShards".into(), strings(&shards));
+            stats.insert("osmStreetAuthorityFallback".into(), json!(true));
+            return Ok(Some(json!({
+                "total": num(rows.len() as f64),
+                "page": 1,
+                "size": num(size),
+                "approximate": true,
+                "results": Value::Array(slice_to(rows, size)),
+                "stats": Value::Object(stats)
+            })));
+        }
+    }
     Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn global_street_locality_handles_international_formats_directions_and_fallbacks() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    // 1. Compound suffixes & directional suffix tolerance & qualified locality matching.
+    assert!(is_global_street_token("Friedrichstraße"));
+    assert!(is_global_street_token("Bahnhofstrasse"));
+    assert!(is_global_street_token("Kalverstraat"));
+    assert!(street_identity_matches("pennsylvania ave se", "pennsylvania ave"));
+    assert!(street_identity_matches("1600 pennsylvania ave se", "1600 pennsylvania ave"));
+    assert!(!street_identity_matches("pennsylvania ave parkway", "pennsylvania ave"));
+    assert!(is_qualified_locality_match("ciudad de washington", "washington"));
+    assert!(!is_qualified_locality_match("east london", "london"));
+    assert!(!is_qualified_locality_match("new london", "london"));
+
+    // 2. End-to-end mocked global address cases with ZERO unscoped searches.
+    struct GlobalStreetMock {
+        unscoped: RefCell<Vec<String>>,
+        queried_shards: RefCell<Vec<Value>>,
+    }
+
+    impl OsmEngine for GlobalStreetMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [
+                    { "id": "berlin" },
+                    { "id": "italy" },
+                    { "id": "washington" },
+                    { "id": "district-of-columbia" },
+                    { "id": "great-britain" },
+                    { "id": "united-kingdom" },
+                    { "id": "south-africa" },
+                    { "id": "new-york" }
+                ]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        match s {
+                            "Berlin" => Ok(json!({ "matches": [{ "text": "Berlin", "weight": 3_769_962, "count": 457, "shards": ["berlin"] }] })),
+                            "Roma" => Ok(json!({ "matches": [{ "text": "Roma", "weight": 2_744_540, "count": 1099, "shards": ["italy"] }] })),
+                            "Washington" => Ok(json!({ "matches": [
+                                { "text": "Washington", "weight": 7_958_180, "count": 504, "shards": ["washington"] },
+                                { "text": "Ciudad de Washington", "weight": 672_228, "count": 1, "shards": ["district-of-columbia"] }
+                            ] })),
+                            "London" => Ok(json!({ "matches": [
+                                { "text": "London", "weight": 8_908_083, "count": 262, "shards": ["great-britain", "united-kingdom"] },
+                                { "text": "East London", "weight": 267_007, "count": 6, "shards": ["south-africa"] }
+                            ] })),
+                            "New York" => Ok(json!({ "matches": [{ "text": "New York", "weight": 8_804_190, "count": 100, "shards": ["new-york"] }] })),
+                            _ => Ok(json!({ "matches": [] })),
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if params.get("shards").is_none() {
+                            self.unscoped.borrow_mut().push(q.to_string());
+                        } else {
+                            self.queried_shards.borrow_mut().push(params["shards"].clone());
+                        }
+                        if q == "77 Unter den Linden" && params["shards"] == json!(["berlin"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "77 Unter den Linden", "house_number": "77", "street": "Unter den Linden", "city": "Berlin", "lat": 52.516, "lon": 13.38 }] }))
+                        } else if q == "43 Friedrichstraße" && params["shards"] == json!(["berlin"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "43 Friedrichstraße", "house_number": "43", "street": "Friedrichstraße", "city": "Berlin", "lat": 52.507, "lon": 13.39 }] }))
+                        } else if q == "100 Via del Corso" && params["shards"] == json!(["italy"]) {
+                            Ok(json!({ "total": 0, "results": [] }))
+                        } else if q == "Via del Corso" && params["shards"] == json!(["italy"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "Via del Corso", "street": "Via del Corso", "city": "Roma", "lat": 41.901, "lon": 12.48 }] }))
+                        } else if q == "1600 Pennsylvania Ave" && params["shards"] == json!(["district-of-columbia"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "1600 Pennsylvania Ave SE Apartments", "house_number": "1600", "street": "Pennsylvania Avenue Southeast", "city": "Washington", "lat": 38.88, "lon": -76.98 }] }))
+                        } else if q == "10 Downing Street" && params["shards"] == json!(["great-britain", "united-kingdom"]) {
+                            Ok(json!({ "total": 2, "results": [
+                                { "name": "Over the Moon Tattoo", "city": "Elsewhere", "lat": 50.0, "lon": -1.0 },
+                                { "name": "10 Downing Street", "house_number": "10", "street": "Downing Street", "city": "Westminster", "lat": 51.503, "lon": -0.127 }
+                            ] }))
+                        } else if q == "350 Fifth Avenue" && params["shards"] == json!(["new-york"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "350 Fifth Avenue", "house_number": "350", "street": "Fifth Avenue", "city": "New York", "lat": 40.748, "lon": -73.985 }] }))
+                        } else {
+                            Ok(json!({ "total": 0, "results": [] }))
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = GlobalStreetMock { unscoped: RefCell::new(Vec::new()), queried_shards: RefCell::new(Vec::new()) };
+    let (r_de1, r_de2, r_it, r_dc, r_uk, r_ny, unscoped, shards) = Runtime::new()
+        .block_on(async move {
+            let ctx = Ctx::new(&engine);
+            let r_de1 = resolve_street_locality(&ctx, "Unter den Linden 77 Berlin", &json!({ "q": "Unter den Linden 77 Berlin", "size": 5 })).await?;
+            let r_de2 = resolve_street_locality(&ctx, "Friedrichstraße 43 Berlin", &json!({ "q": "Friedrichstraße 43 Berlin", "size": 5 })).await?;
+            let r_it = resolve_street_locality(&ctx, "Via del Corso 100 Roma", &json!({ "q": "Via del Corso 100 Roma", "size": 5 })).await?;
+            let r_dc = resolve_street_locality(&ctx, "1600 Pennsylvania Ave Washington", &json!({ "q": "1600 Pennsylvania Ave Washington", "size": 5 })).await?;
+            let r_uk = resolve_street_locality(&ctx, "10 Downing Street London", &json!({ "q": "10 Downing Street London", "size": 5 })).await?;
+            let r_ny = resolve_street_locality(&ctx, "350 Fifth Avenue New York", &json!({ "q": "350 Fifth Avenue New York", "size": 5 })).await?;
+            Ok((r_de1, r_de2, r_it, r_dc, r_uk, r_ny, engine.unscoped.into_inner(), engine.queried_shards.into_inner()))
+        })
+        .expect("ok");
+
+    assert!(unscoped.is_empty(), "expected zero unscoped searches, got {unscoped:?}");
+    assert!(!shards.iter().any(|s| s == &json!(["south-africa"])), "must never probe South Africa for London: {shards:?}");
+    assert_eq!(r_de1.expect("Unter den Linden")["results"][0]["city"], "Berlin");
+    assert_eq!(r_de2.expect("Friedrichstraße")["results"][0]["city"], "Berlin");
+    assert_eq!(r_it.expect("Via del Corso fallback")["results"][0]["city"], "Roma");
+    assert_eq!(r_dc.expect("1600 PA DC")["results"][0]["house_number"], "1600");
+    assert_eq!(r_uk.expect("10 Downing")["results"][0]["name"], "10 Downing Street");
+    assert_eq!(r_ny.expect("350 Fifth Ave")["results"][0]["city"], "New York");
+}
+
+#[cfg(test)]
+#[test]
+fn global_landmarks_exonyms_megacities_and_multilingual_typos() {
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct GlobalLandmarkMock;
+
+    impl OsmEngine for GlobalLandmarkMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [
+                    { "id": "italy" },
+                    { "id": "spain" },
+                    { "id": "chile" },
+                    { "id": "mexico" },
+                    { "id": "berlin" },
+                    { "id": "south-korea" },
+                    { "id": "switzerland" },
+                    { "id": "gcc-states" },
+                    { "id": "malaysia-singapore-brunei" },
+                    { "id": "argentina" }
+                ]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "authorityFuzzyLookup" | "suggest")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        match s {
+                            "Ciudad de México" => Ok(json!({ "matches": [{ "text": "Ciudad de México", "weight": 9_209_944, "count": 17, "shards": ["mexico"] }] })),
+                            "Barcelona" => Ok(json!({ "matches": [{ "text": "Barcelona", "weight": 1_620_343, "count": 100, "shards": ["spain"] }] })),
+                            "Sagrada Familia" => Ok(json!({ "matches": [{ "text": "Sagrada Familia", "weight": 100, "count": 1, "shards": ["chile"] }] })),
+                            "Rome" => Ok(json!({ "matches": [{ "text": "Rome", "weight": 2_744_540, "count": 50, "shards": ["italy"] }] })),
+                            "Dubai" => Ok(json!({ "matches": [{ "text": "Dubai", "weight": 4_248_200, "count": 8, "shards": ["gcc-states"] }] })),
+                            "Singapore" => Ok(json!({ "matches": [{ "text": "Singapore", "weight": 5_535_002, "count": 20, "shards": ["malaysia-singapore-brunei"] }] })),
+                            "Berln" => Ok(json!({ "matches": [{ "text": "Berln", "weight": 1, "count": 1, "shards": ["mexico"] }] })),
+                            "서울" => Ok(json!({ "matches": [{ "text": "서울", "weight": 1, "count": 1, "shards": ["switzerland"] }] })),
+                            "Buenos" => Ok(json!({ "matches": [{ "text": "Buenos", "weight": 1, "count": 1, "shards": ["argentina"] }] })),
+                            _ => Ok(json!({ "matches": [] })),
+                        }
+                    }
+                    "authorityFuzzyLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        if s == "Berln" {
+                            Ok(json!({ "matches": [{ "text": "Berlin", "weight": 3_769_962, "count": 457, "editDistance": 1, "shards": ["berlin"] }] }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "suggest" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if q == "서울" {
+                            Ok(json!({ "suggestions": [{ "text": "서울특별시", "weight": 9_635_445, "count": 1, "shards": ["south-korea"] }] }))
+                        } else {
+                            Ok(json!({ "suggestions": [] }))
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        let shards = params.get("shards");
+                        match (q, shards) {
+                            ("Ciudad de México", Some(s)) if s == &json!(["mexico"]) => {
+                                if params["filters"]["facets"]["category"] == json!(["place"]) {
+                                    Ok(json!({ "total": 1, "results": [{ "name": "Ciudad de México", "type": "city", "category": "place", "population": 9_209_944, "lat": 19.43, "lon": -99.13 }] }))
+                                } else {
+                                    Ok(json!({ "total": 1, "results": [{ "name": "Ciudad de México", "type": "fast_food", "category": "amenity", "lat": 19.43, "lon": -99.13 }] }))
+                                }
+                            }
+                            ("Sagrada Familia", Some(s)) if s == &json!(["spain"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Basílica de la Sagrada Família", "type": "attraction", "city": "Barcelona", "lat": 41.403, "lon": 2.174 }] }))
+                            }
+                            ("Colosseum", Some(s)) if s == &json!(["italy"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Colosseo", "aliases": ["Colosseum"], "type": "attraction", "city": "Roma", "lat": 41.89, "lon": 12.49 }] }))
+                            }
+                            ("Burj Khalifa", Some(s)) if s == &json!(["gcc-states"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Burj Khalifa", "type": "attraction", "lat": 25.197, "lon": 55.274 }] }))
+                            }
+                            ("Marina Bay Sands", Some(s)) if s == &json!(["malaysia-singapore-brunei"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Marina Bay Sands", "type": "hotel", "lat": 1.283, "lon": 103.86 }] }))
+                            }
+                            ("Berln", Some(s)) if s == &json!(["mexico"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Berlín", "type": "village", "category": "place", "population": 50, "lat": 19.0, "lon": -99.0 }] }))
+                            }
+                            ("Berlin", Some(s)) if s == &json!(["berlin"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Berlin", "type": "city", "category": "place", "population": 3_769_962, "lat": 52.52, "lon": 13.405 }] }))
+                            }
+                            ("서울", Some(s)) if s == &json!(["switzerland"]) => {
+                                Ok(json!({ "total": 0, "results": [] }))
+                            }
+                            ("서울특별시", Some(s)) if s == &json!(["south-korea"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "서울특별시", "type": "city", "category": "place", "population": 9_635_445, "lat": 37.566, "lon": 126.978 }] }))
+                            }
+                            _ => Ok(json!({ "total": 0, "results": [] })),
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = GlobalLandmarkMock;
+    Runtime::new()
+        .block_on(async move {
+            let ctx = Ctx::new(&engine);
+            let cdmx = resolve_global_named_text(&ctx, "Ciudad de México", &json!({ "q": "Ciudad de México", "size": 5 }), false).await?.expect("cdmx");
+            assert_eq!(cdmx["results"][0]["type"], "city");
+
+            let sf = resolve_global_named_text(&ctx, "Sagrada Familia Barcelona", &json!({ "q": "Sagrada Familia Barcelona", "size": 5 }), false).await?.expect("sagrada");
+            assert_eq!(sf["results"][0]["city"], "Barcelona");
+
+            let col = resolve_global_named_text(&ctx, "Colosseum Rome", &json!({ "q": "Colosseum Rome", "size": 5 }), false).await?.expect("colosseum");
+            assert_eq!(col["results"][0]["city"], "Roma");
+
+            let burj = resolve_global_named_text(&ctx, "Burj Khalifa Dubai", &json!({ "q": "Burj Khalifa Dubai", "size": 5 }), false).await?.expect("burj");
+            assert_eq!(burj["results"][0]["name"], "Burj Khalifa");
+
+            let mbs = resolve_global_named_text(&ctx, "Marina Bay Sands Singapore", &json!({ "q": "Marina Bay Sands Singapore", "size": 5 }), false).await?.expect("mbs");
+            assert_eq!(mbs["results"][0]["name"], "Marina Bay Sands");
+
+            let ba = resolve_global_named_text(&ctx, "Buenos Airs", &json!({ "q": "Buenos Airs", "size": 5 }), false).await?;
+            assert!(ba.is_none(), "2-word city typo must return None, not 0-hit proven_miss");
+
+            let berln = resolve_locality(&ctx, "Berln", &json!({ "q": "Berln", "size": 5 }), LocalityOptions::default()).await?.expect("berln");
+            assert_eq!(berln.get("name").and_then(Value::as_str), Some("Berlin"));
+
+            let seoul = resolve_locality(&ctx, "서울", &json!({ "q": "서울", "size": 5 }), LocalityOptions::default()).await?.expect("seoul");
+            assert_eq!(seoul.get("name").and_then(Value::as_str), Some("서울특별시"));
+            Ok::<_, crate::error::Error>(())
+        })
+        .expect("ok");
 }
 
 /// `fold(`${result.house_number} ${result.street}`)`.
@@ -1328,4 +2404,937 @@ fn civic_display_requires_a_verified_label() {
     assert_eq!(civic_label(&row, "Cambridge"), None);
     row["address"] = json!("18 Side Road, Oxford");
     assert_eq!(civic_label(&row, "Oxford"), None);
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_street_locality_does_not_fan_out_on_authority_miss() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct StreetMock {
+        unscoped_searches: RefCell<Vec<String>>,
+    }
+
+    impl OsmEngine for StreetMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "ile-de-france" }, { "id": "aquitaine" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let q = params["surface"].as_str().unwrap_or("");
+                        if q == "Paris" {
+                            Ok(json!({
+                                "matches": [{
+                                    "text": "Paris",
+                                    "full": true,
+                                    "count": 1,
+                                    "weight": 2_000_000,
+                                    "shards": ["ile-de-france"]
+                                }]
+                            }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if params.get("shards").is_none() {
+                            self.unscoped_searches.borrow_mut().push(q.to_string());
+                        }
+                        if params["shards"] == json!(["ile-de-france"]) {
+                            Ok(json!({
+                                "total": 1,
+                                "results": [{
+                                    "name": "5 Avenue Anatole France",
+                                    "house_number": "5",
+                                    "street": "Avenue Anatole France",
+                                    "city": "Paris",
+                                    "lat": 48.8584,
+                                    "lon": 2.2945
+                                }]
+                            }))
+                        } else {
+                            Ok(json!({ "total": 0, "results": [] }))
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = StreetMock { unscoped_searches: RefCell::new(Vec::new()) };
+    let (res, unscoped) = Runtime::new()
+        .block_on(async move {
+            let params = json!({ "q": "5 Avenue Anatole France Paris", "size": 10 });
+            let res = resolve_street_locality(&Ctx::new(&engine), "5 Avenue Anatole France Paris", &params).await?;
+            Ok((res, engine.unscoped_searches.into_inner()))
+        })
+        .expect("resolve_street_locality ok");
+    let res = res.expect("expected resolved address");
+    assert_eq!(res["results"][0]["city"], "Paris");
+    assert!(
+        unscoped.is_empty(),
+        "expected zero unscoped searches, got {:?}",
+        unscoped
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_global_named_text_keeps_whole_authority_shard_hits_and_digit_postcodes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct GlobalMock {
+        unscoped: RefCell<Vec<String>>,
+    }
+
+    impl OsmEngine for GlobalMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "australia" }, { "id": "ile-de-france" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        if s == "Sydney Opera House" {
+                            Ok(json!({ "matches": [{ "text": "Sydney Opera House", "full": true, "weight": 4, "count": 6, "shards": ["australia"] }] }))
+                        } else if s == "2000 Sydney" {
+                            Ok(json!({ "matches": [{ "text": "2000, Sydney", "full": true, "weight": 1, "count": 1, "shards": ["australia"] }] }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if params.get("shards").is_none() {
+                            self.unscoped.borrow_mut().push(q.to_string());
+                        }
+                        if q == "Sydney Opera House" && params["shards"] == json!(["australia"]) {
+                            Ok(json!({
+                                "total": 2,
+                                "results": [
+                                    { "name": "Concert Hall", "city": "Sydney", "type": "theatre", "lat": -33.8568, "lon": 151.2153 },
+                                    { "name": "Drama Theatre", "city": "Sydney", "type": "theatre", "lat": -33.8568, "lon": 151.2153 }
+                                ]
+                            }))
+                        } else if q == "2000 Sydney" && params["shards"] == json!(["australia"]) {
+                            Ok(json!({
+                                "total": 1,
+                                "results": [
+                                    { "name": "Sydney NSW 2000", "city": "Sydney", "postcode": "2000", "type": "postal_code", "lat": -33.8688, "lon": 151.2093 }
+                                ]
+                            }))
+                        } else {
+                            Ok(json!({ "total": 0, "results": [] }))
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = GlobalMock { unscoped: RefCell::new(Vec::new()) };
+    let (r1, r2, unscoped) = Runtime::new()
+        .block_on(async move {
+            let ctx = Ctx::new(&engine);
+            let r1 = resolve_global_named_text(&ctx, "Sydney Opera House", &json!({ "q": "Sydney Opera House", "size": 5 }), false).await?;
+            let r2 = resolve_global_named_text(&ctx, "2000 Sydney", &json!({ "q": "2000 Sydney", "size": 5 }), false).await?;
+            Ok((r1, r2, engine.unscoped.into_inner()))
+        })
+        .expect("ok");
+    assert!(unscoped.is_empty(), "expected zero unscoped searches, got {unscoped:?}");
+    let r1 = r1.expect("expected Sydney Opera House hit");
+    assert!(!r1["results"].as_array().unwrap().is_empty());
+    let r2 = r2.expect("expected 2000 Sydney hit");
+    assert!(!r2["results"].as_array().unwrap().is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_recovers_stemmed_city_typo_via_fuzzy_authority() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct SydnyMock {
+        unscoped: RefCell<Vec<String>>,
+    }
+
+    impl OsmEngine for SydnyMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "australia" }, { "id": "maine" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "authorityFuzzyLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({ "matches": [] })),
+                    "authorityFuzzyLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        if s == "Sydny" {
+                            Ok(json!({ "matches": [{ "text": "Sydney", "full": true, "weight": 4_698_656, "count": 44, "editDistance": 1, "shards": ["australia"] }] }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if params.get("shards").is_none() {
+                            self.unscoped.borrow_mut().push(q.to_string());
+                        }
+                        if q == "Sydney" && params["shards"] == json!(["australia"]) {
+                            Ok(json!({ "total": 1, "results": [{ "name": "Sydney", "type": "city", "category": "place", "population": 4_698_656, "lat": -33.8688, "lon": 151.2093 }] }))
+                        } else {
+                            Ok(json!({ "total": 1, "results": [{ "name": "85 Sydni Lane, Bryant Pond, ME", "type": "address", "lat": 44.3, "lon": -70.6 }] }))
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = SydnyMock { unscoped: RefCell::new(Vec::new()) };
+    let (loc, unscoped) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "Sydny", &json!({ "q": "Sydny", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.unscoped.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected fuzzy locality recovery for Sydny -> Sydney");
+    assert_eq!(loc.get("name").and_then(Value::as_str), Some("Sydney"));
+    assert_eq!(loc.search_stats.as_ref().and_then(|s| s["correctedQuery"].as_str()), Some("Sydney"));
+    assert!(unscoped.is_empty(), "expected zero unscoped searches, got {unscoped:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn canadian_postal_code_falls_back_to_fsa_instead_of_ldu_match() {
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct PostalMock;
+
+    impl OsmEngine for PostalMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "quebec" }, { "id": "finland" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({ "matches": [] })),
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        if q == "H3S 4C4" {
+                            Ok(json!({ "total": 1, "results": [{ "name": "4c4 Rakuniitynrinne, Vantaa, 01690", "postcode": "01690", "city": "Vantaa", "lat": 60.2, "lon": 24.9 }] }))
+                        } else if q == "H3S" {
+                            Ok(json!({ "total": 1, "results": [{ "name": "H3S 2L4, Montréal", "postcode": "H3S 2L4", "city": "Montréal", "lat": 45.5, "lon": -73.6 }] }))
+                        } else {
+                            Ok(json!({ "total": 0, "results": [] }))
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = PostalMock;
+    let res = Runtime::new()
+        .block_on(async move {
+            super::search::search_osm_query(&Ctx::new(&engine), &json!({ "q": "H3S 4C4", "size": 5 })).await
+        })
+        .expect("ok");
+    assert_eq!(res["results"][0]["city"], "Montréal", "expected Montréal FSA hit, got {res}");
+    assert_eq!(res["stats"]["plannerLane"], "osmPostalFsaFallback");
+}
+
+#[cfg(test)]
+#[test]
+fn via_del_corso_100_roma_and_buenos_airs_route_to_correct_shards() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct GlobalFixMock {
+        unscoped: RefCell<Vec<String>>,
+        shards_hit: RefCell<Vec<Value>>,
+    }
+
+    impl OsmEngine for GlobalFixMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [
+                    { "id": "italy" },
+                    { "id": "argentina" },
+                    { "id": "brazil" }
+                ]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "authorityFuzzyLookup")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        match s {
+                            "Roma" => Ok(json!({ "matches": [{ "text": "Roma", "weight": 2_744_540, "count": 1099, "shards": ["italy"] }] })),
+                            "100 Roma" => Ok(json!({ "matches": [{ "text": "100 Roma", "weight": 4, "count": 4, "shards": ["argentina"] }] })),
+                            "Buenos" => Ok(json!({ "matches": [{ "text": "Buenos", "weight": 4, "count": 1, "shards": ["brazil"] }] })),
+                            _ => Ok(json!({ "matches": [] })),
+                        }
+                    }
+                    "authorityFuzzyLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        if s == "Buenos Airs" {
+                            Ok(json!({ "matches": [{ "text": "Buenos Aires", "full": true, "weight": 3_121_707, "count": 200, "editDistance": 1, "shards": ["argentina"] }] }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "search" => {
+                        let q = params["q"].as_str().unwrap_or("");
+                        match params.get("shards") {
+                            None => self.unscoped.borrow_mut().push(q.to_string()),
+                            Some(s) => self.shards_hit.borrow_mut().push(s.clone()),
+                        }
+                        match (q, params.get("shards")) {
+                            ("100 Via del Corso", Some(s)) if s == &json!(["italy"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "100 Via del Corso", "house_number": "100", "street": "Via del Corso", "city": "Roma", "lat": 41.901, "lon": 12.48 }] }))
+                            }
+                            ("Buenos Aires", Some(s)) if s == &json!(["argentina"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Buenos Aires", "type": "city", "category": "place", "population": 3_121_707, "lat": -34.6037, "lon": -58.3816 }] }))
+                            }
+                            ("Airs", Some(s)) if s == &json!(["brazil"]) => {
+                                Ok(json!({ "total": 1, "results": [{ "name": "Prefeitura Municipal de Buenos Aires", "city": "Buenos Aires", "lat": -7.72, "lon": -35.33 }] }))
+                            }
+                            _ => Ok(json!({ "total": 0, "results": [] })),
+                        }
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = GlobalFixMock { unscoped: RefCell::new(Vec::new()), shards_hit: RefCell::new(Vec::new()) };
+    let (roma, ba, unscoped, shards_hit) = Runtime::new()
+        .block_on(async move {
+            let ctx = Ctx::new(&engine);
+            let roma = super::search::search_osm_query(&ctx, &json!({ "q": "Via del Corso 100 Roma", "size": 5 })).await?;
+            let ba = super::search::search_osm_query(&ctx, &json!({ "q": "Buenos Airs", "size": 5 })).await?;
+            Ok::<_, crate::error::Error>((roma, ba, engine.unscoped.into_inner(), engine.shards_hit.into_inner()))
+        })
+        .expect("ok");
+
+    assert!(unscoped.is_empty(), "expected zero unscoped searches, got {unscoped:?}");
+    assert!(!shards_hit.iter().any(|s| s == &json!(["brazil"])), "must never query brazil for Buenos Airs: {shards_hit:?}");
+    assert_eq!(roma["stats"]["plannerLane"], "osmStreetLocality", "roma={roma}");
+    assert_eq!(roma["results"][0]["city"], "Roma");
+    assert_eq!(ba["results"][0]["name"], "Buenos Aires", "ba={ba}");
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_hydrates_directly_from_authority_doc_without_search() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct AuthDocMock {
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl OsmEngine for AuthDocMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "quebec" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "hydrateRows" | "suggest")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            self.calls.borrow_mut().push(method.to_string());
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({
+                        "matches": [{
+                            "text": "Montréal",
+                            "full": true,
+                            "count": 38,
+                            "doc": 1324,
+                            "docShard": "quebec",
+                            "shards": ["quebec"],
+                            "weight": 1_762_949
+                        }]
+                    })),
+                    "hydrateRows" => {
+                        assert_eq!(params["context"]["shard"], "quebec");
+                        assert_eq!(params["rows"][0][0], 1324);
+                        Ok(json!([{
+                            "index": 1324,
+                            "name": "Montréal",
+                            "title": "Montréal",
+                            "type": "city",
+                            "category": "place",
+                            "population": 1_762_949,
+                            "lat": 45.5032,
+                            "lon": -73.5698
+                        }]))
+                    }
+                    "search" => panic!("search must NOT be called when authorityLookup doc hydrates cleanly: {params}"),
+                    "suggest" => panic!("suggest must NOT be called when authorityLookup doc hydrates cleanly: {params}"),
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = AuthDocMock { calls: RefCell::new(Vec::new()) };
+    let (loc, calls) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "Montréal", &json!({ "q": "Montréal", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.calls.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected hydrated locality for Montréal");
+    assert_eq!(loc.get("name").and_then(Value::as_str), Some("Montréal"));
+    assert_eq!(loc.get("shard").and_then(Value::as_str), Some("quebec"));
+    assert!(!calls.contains(&"search".to_string()), "calls={calls:?}");
+    assert!(!calls.contains(&"suggest".to_string()), "calls={calls:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_hydrates_from_primary_shard_suggest_without_search() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct PrimarySuggestMock {
+        calls: RefCell<Vec<(String, Value)>>,
+    }
+
+    impl OsmEngine for PrimarySuggestMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "great-britain" }, { "id": "united-kingdom" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "hydrateRows" | "suggest")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            self.calls.borrow_mut().push((method.to_string(), params.clone()));
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({
+                        "matches": [{
+                            "text": "London",
+                            "full": true,
+                            "count": 262,
+                            "shards": ["great-britain", "united-kingdom"],
+                            "weight": 8_908_083
+                        }]
+                    })),
+                    "suggest" => {
+                        assert_eq!(params["shards"], json!(["great-britain"]), "must query ONLY primary shard");
+                        Ok(json!({
+                            "suggestions": [
+                                { "text": "Londona", "doc": 12, "docShard": "great-britain", "weight": 8_908_083 },
+                                { "text": "London", "doc": 12, "docShard": "great-britain", "docs": [12, 118307], "weight": 8_908_083 }
+                            ]
+                        }))
+                    }
+                    "hydrateRows" => {
+                        assert_eq!(params["context"]["shard"], "great-britain");
+                        Ok(json!([
+                            {
+                                "index": 12,
+                                "name": "London",
+                                "title": "London",
+                                "type": "city",
+                                "category": "place",
+                                "population": 8_908_083,
+                                "lat": 51.5074,
+                                "lon": -0.1278
+                            },
+                            {
+                                "index": 118307,
+                                "name": "London",
+                                "title": "London",
+                                "type": "suburb",
+                                "category": "place",
+                                "population": 5_000,
+                                "lat": 51.51,
+                                "lon": -0.13
+                            }
+                        ]))
+                    }
+                    "search" => panic!("search must NOT be called when primary shard suggest hydrates cleanly: {params}"),
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = PrimarySuggestMock { calls: RefCell::new(Vec::new()) };
+    let (loc, calls) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "London", &json!({ "q": "London", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.calls.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected hydrated locality for London");
+    assert_eq!(loc.get("name").and_then(Value::as_str), Some("London"));
+    assert_eq!(loc.get("shard").and_then(Value::as_str), Some("great-britain"));
+    assert!(!calls.iter().any(|(m, _)| m == "search"), "calls={calls:?}");
+    let suggest_calls: Vec<_> = calls.iter().filter(|(m, _)| m == "suggest").collect();
+    assert_eq!(suggest_calls.len(), 1);
+    assert_eq!(suggest_calls[0].1["shards"], json!(["great-britain"]));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_falls_back_to_search_on_low_priority_or_non_locality_hydrated_doc() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct FallbackMock {
+        search_calls: RefCell<usize>,
+    }
+
+    impl OsmEngine for FallbackMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "great-britain" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "hydrateRows" | "suggest")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({
+                        "matches": [{
+                            "text": "London",
+                            "full": true,
+                            "doc": 999,
+                            "docShard": "great-britain",
+                            "shards": ["great-britain"],
+                            "weight": 8_908_083
+                        }]
+                    })),
+                    "suggest" => Ok(json!({
+                        "suggestions": [{ "text": "London", "doc": 888, "docShard": "great-britain", "weight": 8_908_083 }]
+                    })),
+                    "hydrateRows" => {
+                        let id = params["rows"][0][0].as_u64().unwrap_or(0);
+                        if id == 999 {
+                            // Non-locality doc (restaurant) must be rejected.
+                            Ok(json!([{ "index": 999, "name": "London", "type": "restaurant", "category": "amenity", "lat": 51.5, "lon": -0.1 }]))
+                        } else {
+                            // Low-priority hamlet with population < 25,000 while exact_best_weight >= 25,000 must fall back to search.
+                            Ok(json!([{ "index": 888, "name": "London", "type": "hamlet", "category": "place", "population": 120, "lat": 51.5, "lon": -0.1 }]))
+                        }
+                    }
+                    "search" => {
+                        *self.search_calls.borrow_mut() += 1;
+                        Ok(json!({
+                            "total": 1,
+                            "results": [{
+                                "index": 12,
+                                "name": "London",
+                                "type": "city",
+                                "category": "place",
+                                "population": 8_908_083,
+                                "lat": 51.5074,
+                                "lon": -0.1278,
+                                "shard": "great-britain"
+                            }]
+                        }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = FallbackMock { search_calls: RefCell::new(0) };
+    let (loc, search_calls) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "London", &json!({ "q": "London", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.search_calls.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected fallback search locality");
+    assert_eq!(loc.get("type").and_then(Value::as_str), Some("city"));
+    assert_eq!(loc.get("index").and_then(Value::as_i64), Some(12));
+    assert!(search_calls >= 1, "expected fallback to search when fast paths return non-locality / low-priority hamlet");
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_non_latin_prefix_hydrates_via_suggest_without_search() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct BangkokMock {
+        searches: RefCell<Vec<Value>>,
+    }
+
+    impl OsmEngine for BangkokMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "thailand" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "suggest" | "hydrateRows")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({ "matches": [] })),
+                    "suggest" => Ok(json!({
+                        "suggestions": [{
+                            "text": "กรุงเทพมหานคร",
+                            "doc": 77,
+                            "docShard": "thailand",
+                            "shards": ["thailand"],
+                            "weight": 5_692_284
+                        }]
+                    })),
+                    "hydrateRows" => {
+                        assert_eq!(params["context"]["shard"], "thailand");
+                        assert_eq!(params["rows"][0][0], 77);
+                        Ok(json!([{
+                            "index": 77,
+                            "name": "กรุงเทพมหานคร",
+                            "title": "กรุงเทพมหานคร",
+                            "type": "city",
+                            "category": "place",
+                            "population": 5_692_284,
+                            "lat": 13.7563,
+                            "lon": 100.5018
+                        }]))
+                    }
+                    "search" => {
+                        self.searches.borrow_mut().push(params);
+                        Ok(json!({ "total": 0, "results": [] }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = BangkokMock { searches: RefCell::new(Vec::new()) };
+    let (loc, searches) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "กรุงเทพ", &json!({ "q": "กรุงเทพ", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.searches.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected Bangkok locality");
+    assert_eq!(loc.get("name").and_then(Value::as_str), Some("กรุงเทพมหานคร"));
+    assert!(searches.is_empty(), "expected zero search calls for กรุงเทพ prefix hydration, got {searches:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_locality_low_weight_exact_hijack_prefers_fuzzy_major_city_without_mexico_search() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct BerlnMock {
+        searches: RefCell<Vec<Value>>,
+    }
+
+    impl OsmEngine for BerlnMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "mexico" }, { "id": "berlin" }, { "id": "brandenburg" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "authorityFuzzyLookup" | "suggest" | "hydrateRows")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => Ok(json!({
+                        "matches": [{ "text": "Berln", "full": true, "weight": 10, "count": 1, "shards": ["mexico"] }]
+                    })),
+                    "authorityFuzzyLookup" => Ok(json!({
+                        "matches": [{ "text": "Berlin", "full": true, "weight": 3_769_962, "count": 457, "editDistance": 1, "shards": ["berlin", "brandenburg"] }]
+                    })),
+                    "suggest" => {
+                        assert_eq!(params["shards"], json!(["berlin"]));
+                        Ok(json!({
+                            "suggestions": [{ "text": "Berlin", "doc": 1125, "docShard": "berlin", "weight": 3_769_962 }]
+                        }))
+                    }
+                    "hydrateRows" => Ok(json!([{
+                        "index": 1125,
+                        "name": "Berlin",
+                        "title": "Berlin",
+                        "type": "city",
+                        "category": "place",
+                        "population": 3_769_962,
+                        "lat": 52.52,
+                        "lon": 13.405
+                    }])),
+                    "search" => {
+                        self.searches.borrow_mut().push(params);
+                        Ok(json!({ "total": 0, "results": [] }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = BerlnMock { searches: RefCell::new(Vec::new()) };
+    let (loc, searches) = Runtime::new()
+        .block_on(async move {
+            let loc = resolve_locality(&Ctx::new(&engine), "Berln", &json!({ "q": "Berln", "size": 5 }), LocalityOptions::default()).await?;
+            Ok((loc, engine.searches.into_inner()))
+        })
+        .expect("ok");
+    let loc = loc.expect("expected Berlin locality");
+    assert_eq!(loc.get("name").and_then(Value::as_str), Some("Berlin"));
+    assert_eq!(loc.get("shard").and_then(Value::as_str), Some("berlin"));
+    assert_eq!(loc.search_stats.as_ref().and_then(|s| s["correctedQuery"].as_str()), Some("Berlin"));
+    assert!(searches.is_empty(), "expected zero search calls (no mexico/brandenburg scans), got {searches:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_ambiguous_category_locality_skips_weight1_whole_match() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct CafeSpMock {
+        shards_hit: RefCell<Vec<Value>>,
+    }
+
+    impl OsmEngine for CafeSpMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({
+                "features": { "shards": true },
+                "suggest_routing": { "format": "rfsuggestroute-v2" },
+                "shards": [{ "id": "portugal" }, { "id": "brazil" }]
+            }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "search" | "authorityLookup" | "suggest" | "hydrateRows")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "authorityLookup" => {
+                        let s = params["surface"].as_str().unwrap_or("");
+                        if s == "Café São Paulo" {
+                            Ok(json!({ "matches": [{ "text": "Café São Paulo", "full": true, "weight": 1, "count": 1, "shards": ["portugal"] }] }))
+                        } else if s == "São Paulo" {
+                            Ok(json!({ "matches": [{ "text": "São Paulo", "full": true, "weight": 45_538_936, "count": 194, "shards": ["brazil"] }] }))
+                        } else {
+                            Ok(json!({ "matches": [] }))
+                        }
+                    }
+                    "suggest" => {
+                        self.shards_hit.borrow_mut().push(params["shards"].clone());
+                        Ok(json!({ "suggestions": [{ "text": "São Paulo", "doc": 23491, "docShard": "brazil", "weight": 45_538_936 }] }))
+                    }
+                    "hydrateRows" => Ok(json!([{
+                        "index": 23491,
+                        "name": "São Paulo",
+                        "title": "São Paulo",
+                        "type": "city",
+                        "category": "place",
+                        "population": 11_451_999,
+                        "lat": -23.5505,
+                        "lon": -46.6333
+                    }])),
+                    "search" => {
+                        self.shards_hit.borrow_mut().push(params["shards"].clone());
+                        Ok(json!({ "total": 0, "results": [] }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = CafeSpMock { shards_hit: RefCell::new(Vec::new()) };
+    let ((whole, split), shards_hit) = Runtime::new()
+        .block_on(async move {
+            let pair = resolve_ambiguous_category_locality(&Ctx::new(&engine), "Café São Paulo", "São Paulo", &json!({ "q": "Café São Paulo", "size": 10 })).await?;
+            Ok((pair, engine.shards_hit.into_inner()))
+        })
+        .expect("ok");
+    assert!(whole.is_none());
+    assert_eq!(split.as_ref().and_then(|l| l.get("name")).and_then(Value::as_str), Some("São Paulo"));
+    assert!(!shards_hit.iter().any(|s| s == &json!(["portugal"])), "portugal must never be probed for Café São Paulo: {shards_hit:?}");
+}
+
+#[cfg(test)]
+#[test]
+fn buenos_aires_same_weight_alias_doc_resolves_city() {
+    use std::rc::Rc;
+    use super::host::{OsmCaches, OsmEngine};
+    use crate::rt::{LocalFuture, Runtime};
+
+    struct SameWeightMock;
+    impl OsmEngine for SameWeightMock {
+        fn manifest(&self) -> Rc<Value> {
+            Rc::new(json!({ "features": { "shards": true }, "shards": [{ "id": "argentina" }] }))
+        }
+        fn has(&self, method: &str) -> bool {
+            matches!(method, "suggest" | "hydrateRows")
+        }
+        fn caches(&self) -> Rc<OsmCaches> {
+            Rc::new(OsmCaches::new())
+        }
+        fn call<'a>(&'a self, method: &'a str, params: Value) -> LocalFuture<'a, Result<Value>> {
+            Box::pin(async move {
+                match method {
+                    "suggest" => Ok(json!({
+                        "suggestions": [
+                            { "text": "Buenos Aires", "count": 1342, "shards": ["argentina"], "weight": 3_121_707 },
+                            { "text": "Ciudad Autónoma de Buenos Aires", "count": 1, "doc": 0, "docShard": "argentina", "generation": 1, "shards": ["argentina"], "weight": 3_121_707 }
+                        ]
+                    })),
+                    "hydrateRows" => {
+                        assert_eq!(params["context"]["shard"], "argentina");
+                        assert_eq!(params["context"]["generation"], 1);
+                        Ok(json!([{
+                            "index": 0,
+                            "name": "Buenos Aires",
+                            "title": "Buenos Aires",
+                            "type": "city",
+                            "category": "place",
+                            "population": 3_121_707,
+                            "lat": -34.6096,
+                            "lon": -58.3888
+                        }]))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            })
+        }
+    }
+
+    let engine = SameWeightMock;
+    let doc = Runtime::new()
+        .block_on(async move {
+            Ok::<_, crate::error::Error>(
+                hydrate_locality_from_primary_shard(&Ctx::new(&engine), "Buenos Aires", "argentina", "buenos aires", 3_121_707.0).await,
+            )
+        })
+        .expect("ok")
+        .expect("expected Buenos Aires city from same-weight alias doc");
+    assert_eq!(doc.get("name").and_then(Value::as_str), Some("Buenos Aires"));
+    assert_eq!(doc.get("type").and_then(Value::as_str), Some("city"));
 }

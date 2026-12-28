@@ -55,6 +55,16 @@ impl MergedRow {
     }
 }
 
+/// Proportional tombstone overfetch cushion for `search_live`, which already
+/// has a 10-page refill loop guaranteeing exact `need` live results.
+fn tombstone_overfetch_cushion(need: f64, tomb_count: usize, gen_total: usize) -> f64 {
+    if tomb_count == 0 {
+        return 0.0;
+    }
+    let ratio = if gen_total > 0 { (tomb_count as f64 / gen_total as f64).clamp(0.0, 0.5) } else { 0.0 };
+    ((need * ratio * 3.0).ceil() + 2.0).min(tomb_count as f64).min(16.0)
+}
+
 /// `compareMergedTies`.
 fn compare_merged_ties(a: &MergedRow, b: &MergedRow) -> Ordering {
     match ordering_of(b.score - a.score) {
@@ -117,7 +127,8 @@ impl GenerationalEngine {
 
     async fn search_live(&self, generation: usize, mut child: Map<String, Value>, need: f64) -> Result<Value> {
         let engine = &self.engines[generation];
-        let initial_size = super::js_min(1000.0, need + self.tombstones[generation].len().min(64) as f64).max(1.0);
+        let cushion = tombstone_overfetch_cushion(need, self.tombstones[generation].len(), engine.total());
+        let initial_size = super::js_min(1000.0, need + cushion).max(1.0);
         child.insert("page".into(), json!(1));
         child.insert("size".into(), num(initial_size));
         let mut first = engine.search(Value::Object(child.clone())).await?;
@@ -370,8 +381,9 @@ impl GenerationalEngine {
         let offset = (page - 1.0) * size;
         let sort_plan = parse_sort_plan(params.get("sort"), &self.sortable);
         let geo_distance_sort = geo_sort_is(&params, "distance");
+        let geo_prominence_sort = geo_sort_is(&params, "prominence");
         let geo_route_sort = geo_sort_is(&params, "route");
-        if sort_plan.is_some() && (geo_distance_sort || geo_route_sort) {
+        if sort_plan.is_some() && (geo_distance_sort || geo_prominence_sort || geo_route_sort) {
             return Err(Error::new("Rangefind: use either sort or geo.sort, not both."));
         }
         if let Some(mut response) = self.address_authority_search(&active, &q, page, size, offset).await? {
@@ -382,8 +394,8 @@ impl GenerationalEngine {
             return Ok(response);
         }
         let geo_browse = truthy(params.get("geo").unwrap_or(&NULL)) && q.is_empty();
-        if sort_plan.is_some() || geo_distance_sort || geo_route_sort || geo_browse {
-            return self.ordered_search(&active, &q, page, size, offset, sort_plan, geo_distance_sort, geo_route_sort).await;
+        if sort_plan.is_some() || geo_distance_sort || geo_prominence_sort || geo_route_sort || geo_browse {
+            return self.ordered_search(&active, &q, page, size, offset, sort_plan, geo_distance_sort, geo_prominence_sort, geo_route_sort).await;
         }
         let responses = try_join_all((0..self.engines.len()).map(|generation| {
             let mut child = spread(&active);
@@ -408,10 +420,29 @@ impl GenerationalEngine {
         }
         let live_count = merged.len();
         let page_rows = js_slice(merged, offset, offset + size);
-        let mut results = self.hydrate_merged_rows(&page_rows).await?;
+        let include_results = active.get("includeResults") != Some(&Value::Bool(false));
+        let mut results = if include_results {
+            self.hydrate_merged_rows(&page_rows).await?
+        } else {
+            page_rows
+                .iter()
+                .map(|item| {
+                    let mut row = Map::new();
+                    row.insert("index".into(), json!(item.index));
+                    row.insert("score".into(), num(item.score));
+                    row.insert("generation".into(), unum(item.generation));
+                    if let Some(distance) = &item.distance {
+                        row.insert("distanceMeters".into(), distance.clone());
+                    }
+                    Value::Object(row)
+                })
+                .collect()
+        };
         let refs: Vec<&Value> = responses.iter().collect();
-        let corrected = first_correction(&refs).map(|(corrected, _)| corrected);
-        self.apply_merged_highlights(&active, &q, &mut results, corrected.as_ref());
+        if include_results {
+            let corrected = first_correction(&refs).map(|(corrected, _)| corrected);
+            self.apply_merged_highlights(&active, &q, &mut results, corrected.as_ref());
+        }
         let mut response = self.merged_response_shell(&refs, results, page, size);
         // Every child returned every match. Count only tombstones in the
         // match set, before slicing the surviving rows into pages.
@@ -450,6 +481,7 @@ impl GenerationalEngine {
         offset: f64,
         sort_plan: Option<SortPlan>,
         geo_distance_sort: bool,
+        geo_prominence_sort: bool,
         geo_route_sort: bool,
     ) -> Result<Value> {
         let responses = try_join_all((0..self.engines.len()).map(|generation| {
@@ -533,6 +565,8 @@ impl GenerationalEngine {
                     other => other,
                 }
             });
+        } else if geo_prominence_sort {
+            merged.sort_by(compare_merged_ties);
         }
         let mut results: Vec<Value> = js_slice(merged, offset, offset + size)
             .into_iter()
@@ -945,4 +979,22 @@ pub(crate) fn parse_rows(value: &Value) -> Vec<Row> {
         .as_array()
         .map(|rows| rows.iter().map(|r| (to_number(&r[0]) as i32, to_number(&r[1]))).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tombstone_overfetch_cushion_scales_with_ratio_and_caps() {
+        assert_eq!(tombstone_overfetch_cushion(10.0, 0, 1_000_000), 0.0);
+        // Large shard like brazil (50k tombstones / 67M docs) must not overfetch +64.
+        let large = tombstone_overfetch_cushion(10.0, 50_000, 67_000_000);
+        assert!(large <= 4.0, "expected <= 4.0 for large generational shard, got {large}");
+        // Tiny high-churn shard scales up proportionally but caps at 16.
+        let churny = tombstone_overfetch_cushion(10.0, 50, 200);
+        assert!(churny > large && churny <= 16.0, "expected ({large}, 16.0] for churny shard, got {churny}");
+        let capped = tombstone_overfetch_cushion(100.0, 500, 1_000);
+        assert_eq!(capped, 16.0);
+    }
 }

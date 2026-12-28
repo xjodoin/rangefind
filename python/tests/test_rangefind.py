@@ -12,7 +12,7 @@ import rangefind
 
 
 def test_version():
-    assert rangefind.__version__ == "2.0.1"
+    assert rangefind.__version__ == "2.0.2"
 
 
 def test_build_and_search_dicts_with_facets_and_context_manager(tmp_path: Path):

@@ -276,10 +276,10 @@ impl IndexEngine {
     }
 
     async fn load_doc_pages(&self, indexes: &[i32], plan: &DocPagePlan, meta_value: &Value, extra: bool) -> Result<Vec<Value>> {
-        let (pointers, cache, default_path) = if extra {
-            (&self.extra_page_pointer_cache, &self.extra_page_cache, "docs/extra-packs/")
+        let (pointers, cache, raw_cache, default_path) = if extra {
+            (&self.extra_page_pointer_cache, &self.extra_page_cache, &self.extra_page_raw_cache, "docs/extra-packs/")
         } else {
-            (&self.doc_page_pointer_cache, &self.doc_page_cache, "docs/page-packs/")
+            (&self.doc_page_pointer_cache, &self.doc_page_cache, &self.doc_page_raw_cache, "docs/page-packs/")
         };
         let encoding = meta_value.get("encoding").and_then(Value::as_str).unwrap_or("");
         let address_v2 = !extra && encoding == doc_pages::DOC_PAGE_ADDRESS_ENCODING;
@@ -307,7 +307,7 @@ impl IndexEngine {
             if pointer_meta_value["order"] == "hilbert-96-v2" {
                 break;
             }
-            if cache.has(page) {
+            if cache.has(page) || raw_cache.has(page) {
                 continue;
             }
             if *page >= pointer_meta.count {
@@ -330,10 +330,47 @@ impl IndexEngine {
             wanted_rows_by_page.entry(page_index).or_default().push(rel);
         }
 
+        let decode_selected = |inflated: &[u8], start: usize, want: &[usize]| -> Result<Vec<(usize, Value)>> {
+            if v4 {
+                doc_pages::decode_doc_page_v4_rows(inflated, &fields, start, want)
+            } else if extra {
+                let names: Vec<String> = fields.iter().map(|f| f.as_str().unwrap_or("").to_string()).collect();
+                doc_pages::decode_columns_selected(inflated, &names, start, false, false, want)
+            } else if street_v3 {
+                doc_pages::decode_street_page_rows(inflated, &fields, start, &meta_value["numeric_deltas"], want)
+            } else {
+                doc_pages::decode_primary_page_rows(inflated, &fields, start, &meta_value["numeric_deltas"], address_v2, want)
+            }
+        };
+
         let mut page_items = Vec::new();
         let mut uncached_pages = Vec::new();
+        let mut selective_results: FxHashMap<(usize, usize), Value> = FxHashMap::default();
         for page in &plan.pages {
             if cache.has(page) {
+                continue;
+            }
+            if let Some(promise) = raw_cache.get(page) {
+                let inflated = promise.await?;
+                let start = plan.layout.first(*page);
+                let page_size = plan.layout.segment(*page).size;
+                let want = wanted_rows_by_page.get(page).map(Vec::as_slice).unwrap_or(&[]);
+                if want.len() * 2 < page_size && !want.is_empty() {
+                    for (rel, doc) in decode_selected(&inflated, start, want)? {
+                        selective_results.insert((*page, rel), doc);
+                    }
+                } else {
+                    let rows = if v4 {
+                        doc_pages::decode_doc_page_v4(&inflated, &fields, start)?
+                    } else if extra {
+                        doc_pages::decode_doc_page_columns(&inflated, &fields, start)?
+                    } else if street_v3 {
+                        doc_pages::decode_street_page(&inflated, &fields, start, &meta_value["numeric_deltas"])?
+                    } else {
+                        doc_pages::decode_primary_page(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2)?
+                    };
+                    cache.set(*page, crate::rt::Promise::resolved(Rc::new(rows)));
+                }
                 continue;
             }
             let pointer = pointers.get(page).ok_or_else(|| Error::new("doc page pointer missing"))?.await?;
@@ -343,8 +380,7 @@ impl IndexEngine {
 
         let verify = self.verify_checksums;
         // Selective fast-path: if uncached pages only need a subset of rows, decode
-        // directly without materializing full 32-doc Maps into the page cache!
-        let mut selective_results: FxHashMap<(usize, usize), Value> = FxHashMap::default();
+        // directly while caching the inflated page bytes for warm reuse.
         if !page_items.is_empty() {
             let groups = crate::pointer::group_ranges(
                 page_items.into_iter().map(|(page, ptr)| (ptr, page)).collect(),
@@ -380,17 +416,9 @@ impl IndexEngine {
                             let page_size = plan.layout.segment(*page).size;
                             let want = wanted_rows_by_page.get(page).map(Vec::as_slice).unwrap_or(&[]);
                             if want.len() * 2 < page_size && !want.is_empty() {
-                                // True selective row decode: zero wasted Maps for skipped rows!
-                                let rows = if v4 {
-                                    doc_pages::decode_doc_page_v4_rows(&inflated, &fields, start, want)?
-                                } else if extra {
-                                    let names: Vec<String> = fields.iter().map(|f| f.as_str().unwrap_or("").to_string()).collect();
-                                    doc_pages::decode_columns_selected(&inflated, &names, start, false, false, want)?
-                                } else if street_v3 {
-                                    doc_pages::decode_street_page_rows(&inflated, &fields, start, &meta_value["numeric_deltas"], want)?
-                                } else {
-                                    doc_pages::decode_primary_page_rows(&inflated, &fields, start, &meta_value["numeric_deltas"], address_v2, want)?
-                                };
+                                // Cache inflated bytes so warm queries skip HTTP completely.
+                                raw_cache.set(*page, crate::rt::Promise::resolved(inflated.clone()));
+                                let rows = decode_selected(&inflated, start, want)?;
                                 let mut map = results_cell.borrow_mut();
                                 for (rel, doc) in rows {
                                     map.insert((*page, rel), doc);
@@ -415,7 +443,7 @@ impl IndexEngine {
             if let Err(error) = fetch_res {
                 self.io.merged_ranges.invalidate(&self.url(&file));
                 for page in &uncached_pages {
-                    if !cache.has(page) {
+                    if !cache.has(page) && !raw_cache.has(page) {
                         pointers.delete(page);
                     }
                 }
@@ -560,4 +588,115 @@ pub fn string_table(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn selective_doc_page_decode_caches_raw_bytes_for_warm_reuse() {
+    use std::cell::Cell;
+    use crate::codec::doc_pages::encode_doc_page_v4;
+    use crate::transport::{FetchRequest, FetchResponse, Transport};
+    use crate::util::bytes::Bytes;
+
+    struct CountingTransport {
+        files: std::collections::HashMap<String, Vec<u8>>,
+        fetches: Cell<usize>,
+    }
+
+    impl Transport for CountingTransport {
+        fn fetch(&self, request: FetchRequest) -> crate::rt::Promise<FetchResponse> {
+            self.fetches.set(self.fetches.get() + 1);
+            let data = self.files.get(&request.url).cloned();
+            let resp = match data {
+                None => FetchResponse::Missing,
+                Some(data) if request.ranges.is_empty() => FetchResponse::Ok(vec![Bytes::new(data)]),
+                Some(data) => FetchResponse::Ok(
+                    request
+                        .ranges
+                        .iter()
+                        .map(|r| {
+                            let s = (r.offset as usize).min(data.len());
+                            let e = (s + r.length as usize).min(data.len());
+                            Bytes::new(data[s..e].to_vec())
+                        })
+                        .collect(),
+                ),
+            };
+            crate::rt::Promise::resolved(resp)
+        }
+    }
+
+    let fields = vec!["title".to_string()];
+    let docs: Vec<Value> = (0..32).map(|i| json!({ "title": format!("Item {i}") })).collect();
+    let raw_page = encode_doc_page_v4(&docs, &fields).unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut encoder, &raw_page).unwrap();
+    let gz_page = encoder.finish().unwrap();
+
+    // Pointer record: 1-byte pack_index=0, 4-byte offset=0, 4-byte length, 4-byte logical_length, 32-byte sha256.
+    let mut ptr_file = Vec::new();
+    ptr_file.push(0u8);
+    ptr_file.extend_from_slice(&0u32.to_le_bytes());
+    ptr_file.extend_from_slice(&(gz_page.len() as u32).to_le_bytes());
+    ptr_file.extend_from_slice(&(raw_page.len() as u32).to_le_bytes());
+    ptr_file.extend_from_slice(&[0u8; 32]);
+
+    let mut term_dir = Vec::new();
+    term_dir.extend_from_slice(b"RFDR0001");
+
+    let manifest = json!({
+        "version": 1,
+        "engine": "rangefind",
+        "total": 32,
+        "stats": { "base_shard_depth": 1, "max_shard_depth": 1 },
+        "directory": { "root": "dir/root.bin.gz", "pages": "dir/pages", "pack_table": [] },
+        "docs": {
+            "pages": {
+                "encoding": crate::codec::doc_pages::DOC_PAGE_V4_ENCODING,
+                "page_size": 32,
+                "fields": fields,
+                "packs_path": "docs/page-packs/",
+                "pointers": {
+                    "file": "docs/pages.ptr",
+                    "count": 1,
+                    "dataOffset": 0,
+                    "recordBytes": ptr_file.len(),
+                    "pack_table": ["p0.bin"],
+                    "widths": { "pack": 1, "offset": 4, "length": 4, "logicalLength": 4 },
+                    "checksum_bytes": 0
+                }
+            }
+        }
+    });
+
+    let mut files = std::collections::HashMap::new();
+    files.insert("https://example.test/docs/pages.ptr".to_string(), ptr_file);
+    files.insert("https://example.test/docs/page-packs/p0.bin".to_string(), gz_page);
+    let transport = Rc::new(CountingTransport { files, fetches: Cell::new(0) });
+    let io = Rc::new(super::io::Io::new(
+        transport.clone(),
+        super::options::EngineOptions::default().multi_range_requests,
+        super::options::EngineOptions::default().multi_range_max_ranges,
+        Rc::new(super::trace::Trace::default()),
+    ));
+    let engine = IndexEngine::new(manifest, "https://example.test/".to_string(), super::options::EngineOptions::default(), io, crate::rt::Runtime::new()).unwrap();
+
+    crate::rt::Runtime::new()
+        .block_on(async move {
+            let mut ctx = ResultContext::new(false, PreferDocPages::Force);
+            let first = engine.load_docs(&[3], &mut ctx).await?;
+            assert_eq!(first[0]["title"], "Item 3");
+            let fetches_after_cold = transport.fetches.get();
+            assert!(fetches_after_cold >= 1);
+
+            let second = engine.load_docs(&[17], &mut ctx).await?;
+            assert_eq!(second[0]["title"], "Item 17");
+            assert_eq!(
+                transport.fetches.get(),
+                fetches_after_cold,
+                "second selective decode on same page must reuse cached raw page bytes with 0 extra fetches"
+            );
+            Ok(())
+        })
+        .unwrap();
 }

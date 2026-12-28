@@ -422,18 +422,48 @@ impl QueryIntent {
 
 /// Longest-match multi-word category intent parser (1–3 tokens at head or
 /// tail), with fuzzy fallback when exact lookup fails.
+/// Categories that are administrative/ecclesiastical boundaries or generic
+/// residential buildings and routinely hijack landmark queries like
+/// `"Eiffel Tower Paris"` or `"Sydney Opera House"`.
+const NON_INTENT_CATEGORY_TYPES: &[&str] = &["parish", "house"];
+
+fn safe_exact_category(lexicon: &CategoryLexicon, surface: &str) -> Option<CategoryIntent> {
+    lookup_category(lexicon, surface).filter(|m| !NON_INTENT_CATEGORY_TYPES.contains(&m.type_.as_str()))
+}
+
+fn safe_fuzzy_category(lexicon: &CategoryLexicon, surface: &str) -> Option<CategoryIntent> {
+    lookup_category_fuzzy(lexicon, surface).filter(|m| {
+        !NON_INTENT_CATEGORY_TYPES.contains(&m.type_.as_str())
+            && crate::osm::category_lexicon::OSM_CANONICAL_TYPES.contains(&m.type_.as_str())
+    })
+}
+
 pub fn parse_osm_query_intent(value: &str, lexicon: &CategoryLexicon) -> Option<QueryIntent> {
     let surface = trim(value);
     let tokens = split_ws(surface);
     if tokens.len() < 2 {
         return None;
     }
+    let civic_address = has_house_number(surface);
+    let is_street_word = |token: &str| {
+        let f = fold(token);
+        is_street_designator(&f)
+            || matches!(
+                f.as_str(),
+                "via" | "viale" | "calle" | "rua" | "corso" | "strasse" | "straße" | "straat" | "platz" | "piazza" | "gasse" | "weg"
+            )
+    };
     let try_head = |allow_fuzzy: bool| -> Option<QueryIntent> {
         let max_len = 3.min(tokens.len() - 1);
         for cat_len in (1..=max_len).rev() {
             let phrase = tokens[..cat_len].join(" ");
-            let matched = lookup_category(lexicon, &phrase)
-                .or_else(|| if allow_fuzzy && cat_len == 1 { lookup_category_fuzzy(lexicon, tokens[0]) } else { None });
+            let matched = safe_exact_category(lexicon, &phrase).or_else(|| {
+                if allow_fuzzy && cat_len == 1 && !is_street_word(tokens[0]) {
+                    safe_fuzzy_category(lexicon, tokens[0])
+                } else {
+                    None
+                }
+            });
             if let Some(category) = matched {
                 let mut locality_tokens: Vec<&str> = tokens[cat_len..].to_vec();
                 let mut connector = false;
@@ -462,8 +492,17 @@ pub fn parse_osm_query_intent(value: &str, lexicon: &CategoryLexicon) -> Option<
         for cat_len in (1..=max_len).rev() {
             let split = tokens.len() - cat_len;
             let phrase = tokens[split..].join(" ");
-            let matched = lookup_category(lexicon, &phrase)
-                .or_else(|| if allow_fuzzy && cat_len == 1 { lookup_category_fuzzy(lexicon, tokens[split]) } else { None });
+            let matched = safe_exact_category(lexicon, &phrase).or_else(|| {
+                if allow_fuzzy
+                    && cat_len == 1
+                    && !is_street_word(tokens[split])
+                    && fold(tokens[split]).chars().count() >= 5
+                {
+                    safe_fuzzy_category(lexicon, tokens[split])
+                } else {
+                    None
+                }
+            });
             if let Some(category) = matched {
                 let locality = tokens[..split].join(" ");
                 if !locality.is_empty() {
@@ -473,7 +512,9 @@ pub fn parse_osm_query_intent(value: &str, lexicon: &CategoryLexicon) -> Option<
         }
         None
     };
-    try_head(false).or_else(|| try_tail(false)).or_else(|| try_head(true)).or_else(|| try_tail(true))
+    try_head(false)
+        .or_else(|| try_tail(false))
+        .or_else(|| (!civic_address).then(|| try_head(true).or_else(|| try_tail(true))).flatten())
 }
 
 /// Nearby category intent parser: supports suffix (`"cafe near me"`), prefix
@@ -489,7 +530,7 @@ pub fn parse_nearby_category_intent(value: &str, lexicon: &CategoryLexicon) -> O
         }
         if let Some(stem) = normalized.strip_suffix(suffix).and_then(|s| s.strip_suffix(' ')) {
             normalized = trim(stem).to_string();
-            return lookup_category(lexicon, &normalized).or_else(|| lookup_category_fuzzy(lexicon, &normalized));
+            return safe_exact_category(lexicon, &normalized).or_else(|| safe_fuzzy_category(lexicon, &normalized));
         }
     }
     for prefix in NEARBY_PREFIXES {
@@ -498,10 +539,10 @@ pub fn parse_nearby_category_intent(value: &str, lexicon: &CategoryLexicon) -> O
         }
         if let Some(rest) = normalized.strip_prefix(prefix).and_then(|s| s.strip_prefix(' ')) {
             normalized = trim(rest).to_string();
-            return lookup_category(lexicon, &normalized).or_else(|| lookup_category_fuzzy(lexicon, &normalized));
+            return safe_exact_category(lexicon, &normalized).or_else(|| safe_fuzzy_category(lexicon, &normalized));
         }
     }
-    lookup_category(lexicon, &normalized)
+    safe_exact_category(lexicon, &normalized)
 }
 
 pub fn within_one_folded_edit(left: Option<&Value>, right: &str) -> bool {
@@ -541,6 +582,7 @@ pub fn exact_authority_from_lookup(lookup: &Value, surface: &str) -> Option<Exac
         shards,
         text: field(first, "text").cloned().unwrap_or(Value::Null),
         count: best.iter().map(|item| number_or(field(item, "count"), 0.0)).fold(f64::NEG_INFINITY, js_max),
+        weight: best_weight,
     })
 }
 
@@ -862,7 +904,7 @@ pub fn locality_exact_response(locality: &Locality, params: &Value, surface: &st
     stats.insert("osmIntentLocality".into(), name_or_surface.clone());
     let type_ = locality.get("type");
     stats.insert("osmIntentLocalityType".into(), if is_truthy(type_) { type_.cloned().unwrap() } else { json!("") });
-    json!({
+    let mut out = json!({
         "total": 1,
         "page": 1,
         "size": num(number_or(field(params, "size"), 10.0)),
@@ -870,7 +912,11 @@ pub fn locality_exact_response(locality: &Locality, params: &Value, surface: &st
         "results": [Value::Object(locality.doc.clone())],
         "resolvedQuery": name_or_surface,
         "stats": Value::Object(stats)
-    })
+    });
+    if let Some(corrected) = out["stats"].get("correctedQuery").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) {
+        out["correctedQuery"] = Value::String(corrected);
+    }
+    out
 }
 
 // ------------------------------------------------------------ streets
@@ -1274,5 +1320,33 @@ mod facet_tests {
         assert_eq!(nearest.type_, "cafe");
         let fuzzy = parse_nearby_category_intent("restaraunt near me", lexicon).unwrap();
         assert_eq!(fuzzy.type_, "restaurant");
+    }
+
+    #[test]
+    fn parse_osm_query_intent_ignores_non_intent_house_and_non_canonical_fuzzy_parish() {
+        let lexicon = crate::osm::category_lexicon::build_category_lexicon(&json!({
+            "types": ["parish", "house", "restaurant", "cafe"]
+        }));
+        assert!(parse_osm_query_intent("Eiffel Tower Paris", &lexicon).is_none(), "must not fuzzy-match Paris -> parish");
+        assert!(parse_osm_query_intent("Sydney Opera House", &lexicon).is_none(), "must not treat 'house' as POI category");
+        let rest = parse_osm_query_intent("Resturant Paris", &lexicon).expect("canonical fuzzy restaurant must still work");
+        assert_eq!(rest.category.type_, "restaurant");
+        assert_eq!(rest.locality, "Paris");
+    }
+
+    #[test]
+    fn parse_osm_query_intent_avoids_fuzzy_hijack_on_civic_addresses_and_short_cities() {
+        let lexicon = crate::osm::category_lexicon::default_category_lexicon();
+        assert!(parse_osm_query_intent("Via del Corso 100 Roma", lexicon).is_none(), "must not fuzzy-match Roma -> ropa");
+        assert!(parse_osm_query_intent("100 Via del Corso Roma", lexicon).is_none(), "must not fuzzy-match Roma -> ropa");
+        assert!(parse_osm_query_intent("Trevi Fountain Roma", lexicon).is_none(), "must not fuzzy-match 4-letter city Roma");
+        let h1 = parse_osm_query_intent("hosptial London", lexicon).expect("leading fuzzy hospital must still work");
+        assert_eq!((h1.category.type_.as_str(), h1.locality.as_str()), ("hospital", "London"));
+        let h2 = parse_osm_query_intent("London hosptial", lexicon).expect("trailing fuzzy hospital must still work");
+        assert_eq!((h2.category.type_.as_str(), h2.locality.as_str()), ("hospital", "London"));
+        let r = parse_osm_query_intent("Paris restaraunt", lexicon).expect("trailing fuzzy restaurant must still work");
+        assert_eq!((r.category.type_.as_str(), r.locality.as_str()), ("restaurant", "Paris"));
+        let p = parse_osm_query_intent("pharmcy Montreal", lexicon).expect("leading fuzzy pharmacy must still work");
+        assert_eq!((p.category.type_.as_str(), p.locality.as_str()), ("pharmacy", "Montreal"));
     }
 }

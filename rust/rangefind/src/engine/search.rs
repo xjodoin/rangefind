@@ -713,10 +713,10 @@ impl IndexEngine {
     // -------------------------------------------------------- executeSearch
 
     pub(crate) async fn execute_search(&self, params: &Value) -> Result<Value> {
-        self.execute_search_inner(params, false).await
+        self.execute_search_inner(params, false, false).await
     }
 
-    async fn execute_search_inner(&self, params: &Value, boosted: bool) -> Result<Value> {
+    async fn execute_search_inner(&self, params: &Value, boosted: bool, caller_wants_results: bool) -> Result<Value> {
         if truthy(params.get("vector").unwrap_or(&NULL)) {
             return self.execute_hybrid_search(params).await;
         }
@@ -742,7 +742,10 @@ impl IndexEngine {
             return self.browse(page, size, &filters, &user_filters, geo.as_ref(), sort.as_ref()).await;
         }
         let has_filters = filters.has_filters();
-        if let Some(mut response) = self.try_address_authority_fast_path(&q, page, size, has_filters, sort.as_ref(), geo.as_ref(), include_results, params.get("authority")).await? {
+        if let Some(mut response) = self
+            .try_address_authority_fast_path(&q, page, size, has_filters, sort.as_ref(), geo.as_ref(), include_results, caller_wants_results, params.get("authority"))
+            .await?
+        {
             if truthy(params.get("highlight").unwrap_or(&NULL)) {
                 self.highlight_response(&mut response, &q, "", params.get("highlight").unwrap());
             }
@@ -822,7 +825,7 @@ impl IndexEngine {
                 stats.insert("geoAddressCandidates".into(), json!(bound));
             }
         }
-        let mut response = self.maybe_authority_rerank(&request, params, response).await?;
+        let mut response = self.maybe_authority_rerank(&request, params, response, caller_wants_results).await?;
         // Exact-punctuation / exact-title tie-break (fixes `Alain-Fournier` /
         // `Alpes-Maritimes` ranking behind unhyphenated variants!).
         if include_results && sort.is_none() && has_query_punctuation(&q) {
@@ -1185,7 +1188,7 @@ impl IndexEngine {
 
     // -------------------------------------------------------- rank prior
 
-    fn active_rank_prior(&self) -> Option<(Value, bool)> {
+    pub(crate) fn active_rank_prior(&self) -> Option<(Value, bool)> {
         let manifest = self.manifest.borrow();
         if let Some(prior) = manifest.get("rankPrior").filter(|v| truthy(v)) {
             return Some((prior.clone(), true));
@@ -1244,7 +1247,21 @@ impl IndexEngine {
         let caller_wants_results = params.get("includeResults") != Some(&Value::Bool(false));
         // Retrieve unhydrated candidate doc IDs + scores first!
         wide_params["includeResults"] = json!(false);
-        let mut wide = self.execute_search_inner(&wide_params, true).await?;
+        let mut wide = self.execute_search_inner(&wide_params, true, caller_wants_results).await?;
+        if wide.get("stats").and_then(|s| s.get("plannerLane")).and_then(Value::as_str) == Some("addressInterpolationExact") {
+            let offset = ((page - 1.0) * size).max(0.0);
+            if let Some(results) = wide.get("results").and_then(Value::as_array) {
+                let sliced: Vec<Value> = super::text::js_slice(results, offset, offset + size);
+                wide["results"] = Value::Array(sliced);
+            }
+            wide["page"] = json_number(page);
+            wide["size"] = json_number(size);
+            if caller_wants_results && truthy(params.get("highlight").unwrap_or(&NULL)) && wide["results"].as_array().is_some_and(|r| !r.is_empty()) {
+                let q = crate::util::json::string_or_empty(params.get("q").unwrap_or(&NULL)).trim().to_string();
+                self.highlight_response(&mut wide, &q, "", params.get("highlight").unwrap());
+            }
+            return Ok(wide);
+        }
         let mut candidates: Vec<Row> = wide
             .get("results")
             .and_then(Value::as_array)
@@ -1366,6 +1383,17 @@ impl IndexEngine {
             "geoContains" => self.polygon_lane()?.geo_contains(params).await,
             "geoIntersects" => self.polygon_lane()?.geo_intersects(params).await,
             "authorityLookup" => self.authority_lookup(params).await,
+            "authorityFuzzyLookup" => {
+                let (surface, size) = match &params {
+                    Value::String(text) => (text.clone(), 8usize),
+                    other => {
+                        let s = crate::util::json::string_or_empty(other.get("surface").filter(|v| !v.is_null()).or_else(|| other.get("q")).unwrap_or(&NULL));
+                        let n = other.get("size").and_then(Value::as_u64).unwrap_or(8) as usize;
+                        (s, n.clamp(1, 50))
+                    }
+                };
+                Ok(self.authority_fuzzy_lookup(&surface, size).await?.unwrap_or(Value::Null))
+            }
             "searchAddressAuthority" => self.search_address_authority(params).await,
             "loadFacetValues" => {
                 let field = params.get("field").and_then(Value::as_str).unwrap_or("").to_string();

@@ -556,14 +556,21 @@ impl<'a> LeafStream<'a> {
         Ok(())
     }
 
-    async fn next(&mut self) -> Result<Option<(Candidate<GeoLeafEntry>, Rc<CachedLeaf>)>> {
+    async fn next(&mut self, max_dist: f64) -> Result<Option<(Candidate<GeoLeafEntry>, Rc<CachedLeaf>)>> {
         loop {
             if let Some(item) = self.ready.pop_front() {
                 return Ok(Some(item));
             }
             if !self.queue.is_empty() {
-                let take = self.batch_size.min(self.queue.len());
-                let batch: Vec<_> = self.queue.drain(..take).collect();
+                let cutoff = self.distance_sorted && max_dist.is_finite();
+                if cutoff && self.queue.front().is_some_and(|c| c.min_dist > max_dist) {
+                    self.queue.clear();
+                    if matches!(&self.mode, StreamMode::Leaves) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let batch = drain_queue_within_cutoff(&mut self.queue, self.batch_size, cutoff.then_some(max_dist));
                 self.batch_size = (self.batch_size * 2).min(self.max_batch);
                 self.load_leaves(batch).await?;
                 continue;
@@ -594,10 +601,13 @@ impl<'a> LeafStream<'a> {
                     }
                 }
                 StreamMode::Best { .. } => {
-                    self.best_step().await?;
+                    self.best_step(max_dist).await?;
                     if self.ready.is_empty() {
                         if let StreamMode::Best { pool, branches, next } = &self.mode {
-                            if pool.is_empty() && *next >= branches.len() {
+                            let cutoff = self.distance_sorted && max_dist.is_finite();
+                            let no_more_pool = pool.is_empty() || (cutoff && pool.peek().is_some_and(|c| c.0.min_dist > max_dist));
+                            let no_more_branches = *next >= branches.len() || (cutoff && branches[*next].min_dist > max_dist);
+                            if no_more_pool && no_more_branches {
                                 return Ok(None);
                             }
                         }
@@ -608,12 +618,15 @@ impl<'a> LeafStream<'a> {
     }
 
     /// One emission round of the best-first branch merge using a BinaryHeap (O(L log L)).
-    async fn best_step(&mut self) -> Result<()> {
+    async fn best_step(&mut self, max_dist: f64) -> Result<()> {
+        let cutoff = self.distance_sorted && max_dist.is_finite();
         loop {
             let (should_open, branch) = match &self.mode {
                 StreamMode::Best { branches, next, pool } => {
                     let top_dist = pool.peek().map(|c| c.0.min_dist);
-                    let open = *next < branches.len() && top_dist.is_none_or(|d| branches[*next].min_dist <= d);
+                    let open = *next < branches.len()
+                        && (!cutoff || branches[*next].min_dist <= max_dist)
+                        && top_dist.is_none_or(|d| branches[*next].min_dist <= d);
                     (open, if open { Some(branches[*next].item.clone()) } else { None })
                 }
                 _ => return Ok(()),
@@ -640,9 +653,12 @@ impl<'a> LeafStream<'a> {
                 if pool.is_empty() {
                     return Ok(());
                 }
-                let limit = if *next < branches.len() { branches[*next].min_dist } else { f64::INFINITY };
+                let mut limit = if *next < branches.len() { branches[*next].min_dist } else { f64::INFINITY };
+                if cutoff {
+                    limit = limit.min(max_dist);
+                }
                 let mut emit = Vec::new();
-                while emit.len() < self.max_batch {
+                while emit.len() < self.batch_size {
                     if pool.peek().is_some_and(|c| c.0.min_dist <= limit) {
                         emit.push(pool.pop().unwrap().0);
                     } else {
@@ -656,6 +672,7 @@ impl<'a> LeafStream<'a> {
         if emit.is_empty() {
             return Ok(());
         }
+        self.batch_size = (self.batch_size * 2).min(self.max_batch);
         self.load_leaves(emit).await
     }
 }
@@ -1076,7 +1093,8 @@ impl IndexEngine {
         let doc_filter_plan = if has_filters { Some(self.make_doc_filter_plan(filters)?) } else { None };
         let near = geo.near;
         let radius = near.and_then(|n| n.radius_meters);
-        let distance_sorted = geo.sort;
+        let prominence_sorted = geo.prominence_sort;
+        let distance_sorted = geo.sort || prominence_sorted;
         let route_sorted = geo.route_sort;
         let geo_ordered = distance_sorted || route_sorted;
         let mut tracking = Tracking::default();
@@ -1147,7 +1165,12 @@ impl IndexEngine {
         });
         let text_set: Option<HashSet<i32>> = text_match_docs.map(|docs| docs.iter().copied().collect());
 
-        let k_cap = k.ceil().max(0.0) as usize;
+        let k_cap = if prominence_sorted {
+            let need = k.ceil().max(0.0) as usize;
+            if need == 0 { 0 } else { (need.saturating_mul(2).saturating_add(4)).clamp(20, 32).max(need) }
+        } else {
+            k.ceil().max(0.0) as usize
+        };
         let radius_a = radius.map(radius_to_haversine_a);
         let mut best_heap: BinaryHeap<BestItem> = BinaryHeap::with_capacity(k_cap.min(1024));
         let mut collected: Vec<(i32, f64, Option<(Rc<CachedLeaf>, usize)>)> = Vec::new();
@@ -1185,6 +1208,9 @@ impl IndexEngine {
             }
             None => LeafStream::tree(self, geo, root.clone(), distance_sorted, tracking, geo_block_plan.as_ref(), geo_block_filter_ids.as_ref(), first_batch_hint, selected.as_ref()),
         };
+        if !residual_fields.is_empty() && first_facet.is_none() && distance_sorted {
+            stream.max_batch = stream.max_batch.min(16);
+        }
         let capsules_enabled = self.options.get("geoCapsules") != &Value::Bool(false);
         let ordinals = |index: usize, count: usize| {
             let all = if cell_routing.is_none() && selected.is_none() { count } else { 0 };
@@ -1230,7 +1256,9 @@ impl IndexEngine {
             Some((0.0, None))
         };
         let mut prefetched = 0;
-        while let Some((candidate, leaf_page)) = stream.next().await? {
+        loop {
+            let cutoff = if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap { kth_dist_meters } else { f64::INFINITY };
+            let Some((candidate, leaf_page)) = stream.next(cutoff).await? else { break };
             if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && candidate.min_dist > kth_dist_meters {
                 stopped_early = true;
                 break;
@@ -1256,9 +1284,13 @@ impl IndexEngine {
                                 {
                                     continue;
                                 }
-                                if eval_point(c.geo_definite, leaf.lats_e7[i] as i64, leaf.lons_e7[i] as i64).is_some() {
-                                    ids.push(doc);
+                                let Some((dist_key, _)) = eval_point(c.geo_definite, leaf.lats_e7[i] as i64, leaf.lons_e7[i] as i64) else {
+                                    continue;
+                                };
+                                if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && dist_key > kth_a {
+                                    continue;
                                 }
+                                ids.push(doc);
                             }
                         }
                         self.ensure_doc_values_for_docs(std::slice::from_ref(name), &ids).await?;
@@ -1266,6 +1298,35 @@ impl IndexEngine {
                     } else {
                         prefetched -= 1;
                     }
+                } else if prefetched == 0 && !stream.ready.is_empty() {
+                    let mut ids = Vec::new();
+                    for (c, leaf) in std::iter::once((&candidate, &leaf_page)).chain(stream.ready.iter().map(|(c, leaf)| (c, leaf))) {
+                        if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && c.min_dist > kth_dist_meters {
+                            continue;
+                        }
+                        for i in ordinals(c.item.index, leaf.count) {
+                            let doc = leaf.docs[i] as i32;
+                            if text_set.as_ref().is_some_and(|set| !set.contains(&doc))
+                                || bitmap_store.as_ref().is_some_and(|store| !store.matches_doc(doc))
+                                || chunk_size.is_some_and(|sz| !self.chunk_may_pass(doc as usize / sz, effective_plan.as_ref()))
+                            {
+                                continue;
+                            }
+                            let Some((dist_key, _)) = eval_point(c.geo_definite, leaf.lats_e7[i] as i64, leaf.lons_e7[i] as i64) else {
+                                continue;
+                            };
+                            if distance_sorted && k_cap > 0 && best_heap.len() >= k_cap && dist_key > kth_a {
+                                continue;
+                            }
+                            ids.push(doc);
+                        }
+                    }
+                    if !ids.is_empty() {
+                        self.ensure_doc_values_for_docs(&residual_fields, &ids).await?;
+                    }
+                    prefetched = stream.ready.len();
+                } else if prefetched > 0 {
+                    prefetched -= 1;
                 }
                 let mut docs = Vec::new();
                 for i in ordinals(candidate.item.index, leaf_page.count) {
@@ -1361,6 +1422,44 @@ impl IndexEngine {
         } else {
             Vec::new()
         };
+        let mut prom_scores: HashMap<i32, f64> = HashMap::new();
+        let prominence_pool = best.len();
+        if prominence_sorted && !best.is_empty() {
+            let prior_field = self
+                .active_rank_prior()
+                .and_then(|(cfg, _)| cfg.get("field").and_then(Value::as_str).map(str::to_string))
+                .filter(|f| !f.is_empty());
+            if let Some(field) = &prior_field {
+                let pool_docs: Vec<i32> = best.iter().map(|item| item.doc).collect();
+                self.ensure_doc_values_for_docs(std::slice::from_ref(field), &pool_docs).await?;
+            }
+            let scale_meters = radius.map(|r| (r * 0.25).clamp(2500.0, 7500.0)).unwrap_or(5000.0);
+            let mut scored: Vec<(BestItem, f64, f64)> = best
+                .into_iter()
+                .map(|item| {
+                    let dist_m = haversine_a_to_meters(item.dist);
+                    let prom = prior_field
+                        .as_deref()
+                        .and_then(|field| self.doc_value(field, item.doc).as_number())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0);
+                    let score = prominence_score(prom, dist_m, scale_meters);
+                    (item, score, dist_m)
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.0.doc.cmp(&b.0.doc))
+            });
+            best = scored
+                .into_iter()
+                .map(|(item, score, _)| {
+                    prom_scores.insert(item.doc, (score * 1e6).round() / 1e6);
+                    item
+                })
+                .collect();
+        }
         let mut capsule_by_doc: HashMap<i32, Map<String, Value>> = HashMap::new();
         let rows: Vec<Row> = if geo_ordered {
             let (from, to) = super::federation::slice_bounds(best.len(), offset, offset + size as f64);
@@ -1372,7 +1471,8 @@ impl IndexEngine {
                 if distance_sorted {
                     distances.insert(item.doc, haversine_a_to_meters(item.dist));
                 }
-                slice_rows.push((item.doc, 0.0));
+                let score = if prominence_sorted { prom_scores.get(&item.doc).copied().unwrap_or(0.0) } else { 0.0 };
+                slice_rows.push((item.doc, score));
             }
             slice_rows
         } else {
@@ -1438,7 +1538,9 @@ impl IndexEngine {
         // it exact when more matching points were seen than fit in the page.
         let truncated = selected.is_some() && distance_sorted && points_accepted > matched;
         let exact_total = !stopped_early && !truncated;
-        let mut lane = String::from(if distance_sorted {
+        let mut lane = String::from(if prominence_sorted {
+            "prominence"
+        } else if distance_sorted {
             "nearest"
         } else if route_sorted {
             "route"
@@ -1457,6 +1559,10 @@ impl IndexEngine {
         stats.insert("geoLane".into(), json!(lane));
         stats.insert("geoField".into(), json!(geo.field));
         stats.insert("geoDistanceSorted".into(), json!(distance_sorted));
+        if prominence_sorted {
+            stats.insert("geoProminenceSorted".into(), json!(true));
+            stats.insert("geoProminencePool".into(), json!(prominence_pool));
+        }
         stats.insert("geoRouteSorted".into(), json!(route_sorted));
         if let Some(route) = &geo.route {
             stats.insert("geoRouteMeters".into(), num(js_round(route.total_meters)));
@@ -1572,7 +1678,7 @@ impl IndexEngine {
         }
         let mut doc_set: HashSet<i32> = HashSet::new();
         let mut stream = LeafStream::tree(self, geo, root.clone(), false, tracking, Some(&block_plan), Some(&block_filter_ids), GEO_LEAF_PAGE_FIRST_BATCH_SIZE, None);
-        while let Some((candidate, leaf_page)) = stream.next().await? {
+        while let Some((candidate, leaf_page)) = stream.next(f64::INFINITY).await? {
             for i in 0..leaf_page.count {
                 if candidate.geo_definite || geo.point_matches_e7(leaf_page.lats_e7[i] as i64, leaf_page.lons_e7[i] as i64) {
                     doc_set.insert(leaf_page.docs[i] as i32);
@@ -1843,5 +1949,62 @@ struct LeafKey(String, usize);
 impl std::fmt::Display for LeafKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{}", self.0, self.1)
+    }
+}
+
+/// Drain up to `batch_size` queued leaf candidates whose `min_dist <= max_dist`.
+fn drain_queue_within_cutoff<T>(queue: &mut VecDeque<Candidate<T>>, batch_size: usize, max_dist: Option<f64>) -> Vec<Candidate<T>> {
+    let mut batch = Vec::with_capacity(batch_size.min(queue.len()));
+    while batch.len() < batch_size {
+        if let Some(limit) = max_dist {
+            if queue.front().is_some_and(|c| c.min_dist > limit) {
+                break;
+            }
+        }
+        match queue.pop_front() {
+            Some(item) => batch.push(item),
+            None => break,
+        }
+    }
+    batch
+}
+
+/// Prominence-distance score used by `geo.sort: "prominence"`.
+/// Higher-prominence major POIs outrank tiny clinics slightly closer to the
+/// city centroid, while falling back smoothly to pure distance ordering when
+/// `prominence` is absent/zero.
+fn prominence_score(prominence: f64, dist_meters: f64, scale_meters: f64) -> f64 {
+    let base = if prominence.is_finite() && prominence > 0.0 { prominence } else { 0.0 }.max(0.01);
+    base / (1.0 + dist_meters.max(0.0) / scale_meters.max(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prominence_score_ranks_major_hospital_above_closer_clinic_and_falls_back_to_distance() {
+        let scale = (30_000.0_f64 * 0.25).clamp(2500.0, 7500.0);
+        let st_thomas = prominence_score(0.23, 1102.0, scale);
+        let until_soho = prominence_score(0.05, 809.0, scale);
+        assert!(st_thomas > until_soho, "expected St Thomas ({st_thomas}) > Until SOHO ({until_soho})");
+
+        // When prominence is absent/zero, falls back strictly to distance order.
+        let closer_zero = prominence_score(0.0, 500.0, scale);
+        let farther_zero = prominence_score(0.0, 1500.0, scale);
+        assert!(closer_zero > farther_zero, "expected closer ({closer_zero}) > farther ({farther_zero})");
+    }
+
+    #[test]
+    fn drain_queue_within_cutoff_stops_before_distant_leaves() {
+        let mut q: VecDeque<Candidate<usize>> = [500.0, 1200.0, 2400.0, 5000.0, 9000.0]
+            .into_iter()
+            .enumerate()
+            .map(|(item, min_dist)| Candidate { item, min_dist, geo_definite: false })
+            .collect();
+        let batch = drain_queue_within_cutoff(&mut q, 16, Some(2000.0));
+        assert_eq!(batch.iter().map(|c| c.item).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(q.len(), 3, "distant leaves must stay un-drained (not fetched)");
+        assert_eq!(q.front().map(|c| c.item), Some(2));
     }
 }

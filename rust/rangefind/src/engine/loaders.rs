@@ -220,7 +220,10 @@ impl IndexEngine {
                             .await;
                             match attempt {
                                 Ok(meta) => Some(meta),
-                                Err(_) => load_json().await?,
+                                Err(err) => match load_json().await? {
+                                    Some(meta) => Some(meta),
+                                    None => return Err(err),
+                                },
                             }
                         }
                         None => load_json().await?,
@@ -838,7 +841,7 @@ impl IndexEngine {
         self.load_batch(
             &self.doc_value_cache,
             items,
-            &self.options.range_plans.default,
+            &self.options.range_plans.doc_values,
             |pack| self.url(&format!("doc-values/packs/{pack}")),
             |key, pointer, slice| {
                 let label = labels.get(key).map(String::as_str).unwrap_or("doc-value");
@@ -1135,7 +1138,7 @@ mod tests {
 }
 
 /// Coalesce nearby checksum rows within one batch. A sparse request can
-/// bridge at most 2 KiB per gap and stays within a 16 KiB window.
+/// bridge at most 16 KiB per gap and stays within a 64 KiB window.
 fn checksum_ranges(rows: &[u64], width: u64) -> Result<Vec<crate::transport::ByteRange>> {
     let mut ranges: Vec<crate::transport::ByteRange> = Vec::new();
     for &row in rows {
@@ -1145,7 +1148,7 @@ fn checksum_ranges(rows: &[u64], width: u64) -> Result<Vec<crate::transport::Byt
         if let Some(last) = ranges.last_mut() {
             let gap = offset - (last.offset + last.length);
             let span = end - last.offset;
-            if gap == 0 || (gap <= 2048 && span <= 16 * 1024) {
+            if gap == 0 || (gap <= 16 * 1024 && span <= 64 * 1024) {
                 last.length = span;
                 continue;
             }
@@ -1158,9 +1161,25 @@ fn checksum_ranges(rows: &[u64], width: u64) -> Result<Vec<crate::transport::Byt
 #[cfg(test)]
 #[test]
 fn checksum_windows_preserve_row_offsets_and_limit_overfetch() {
-    let ranges = checksum_ranges(&[1, 2, 6, 80, 81], 32).unwrap();
-    assert_eq!(ranges.iter().map(|r| (r.offset, r.length)).collect::<Vec<_>>(), [(32, 192), (2560, 64)]);
-    let rows: Vec<_> = (0..1000).step_by(32).collect();
-    assert!(checksum_ranges(&rows, 32).unwrap().iter().all(|r| r.length <= 16 * 1024));
+    let ranges = checksum_ranges(&[1, 2, 6, 800, 801], 32).unwrap();
+    assert_eq!(ranges.iter().map(|r| (r.offset, r.length)).collect::<Vec<_>>(), [(32, 192), (25600, 64)]);
+    // Sparse rows 2 KiB apart merge up to the 64 KiB span cap instead of 16 KiB.
+    let sparse_rows: Vec<_> = (0..1000).step_by(64).collect();
+    let sparse = checksum_ranges(&sparse_rows, 32).unwrap();
+    assert!(sparse.len() < 4, "expected sparse 2 KiB-gap checksum rows to coalesce, got {} ranges", sparse.len());
+    assert!(sparse.iter().all(|r| r.length <= 64 * 1024));
     assert!(checksum_ranges(&[u64::MAX], 32).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn doc_values_range_plan_coalesces_small_sparse_chunks() {
+    let plans = super::options::RangePlans::default();
+    let items = vec![
+        (Pointer::new("pack0", 0, 150), 0usize),
+        (Pointer::new("pack0", 2048, 150), 1usize),
+        (Pointer::new("pack0", 4096, 150), 2usize),
+    ];
+    let groups = crate::pointer::group_ranges(items, &plans.doc_values);
+    assert_eq!(groups.len(), 1, "expected doc_values plan to merge 150B chunks 2 KiB apart into 1 range");
 }

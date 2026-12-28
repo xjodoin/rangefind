@@ -141,7 +141,7 @@ impl IndexEngine {
             let frame = &data[&first];
             let rank = first + usize::from(frame[slot]);
             let page = layout.page(rank);
-            if !self.doc_page_cache.has(&page) && !self.doc_page_pointer_cache.has(&page) {
+            if !self.doc_page_cache.has(&page) && !self.doc_page_raw_cache.has(&page) && !self.doc_page_pointer_cache.has(&page) {
                 let offset = WINDOW + (page - layout.page(first)) * meta.record_bytes;
                 let pointer = doc_pages::decode_doc_page_pointer_record(
                     frame,

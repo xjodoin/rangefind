@@ -235,7 +235,51 @@ fn lexicon_suggestion(candidate: &AutoCandidate) -> Map<String, Value> {
     suggestion
 }
 
+/// `shardEntriesLowerBound(entries, keyPrefix)`: binary search directly over
+/// raw `AuthorityShard::entries` without materializing `AutoCandidate`s.
+fn shard_entries_lower_bound(entries: &[AuthorityEntry], key_prefix: &str) -> usize {
+    let (mut lo, mut hi) = (0usize, entries.len());
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if cmp16(&entries[mid].key, key_prefix).is_lt() {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn parse_auto_candidate(entry: &AuthorityEntry, weighted: bool) -> Option<AutoCandidate> {
+    let parsed = parse_autocomplete_key(&entry.key)?;
+    let weight = match entry.autocomplete_weight.filter(|w| *w != 0) {
+        Some(weight) => weight as f64,
+        None => entry.total as f64,
+    };
+    let count = if entry.total != 0 { entry.total as f64 } else { 1.0 };
+    let full = suggest_key(&parsed.display) == parsed.normalized;
+    let has_rows = !entry.rows.is_empty();
+    let rank = crate::authority::autocomplete_rank(weight, full, weighted);
+    Some(AutoCandidate {
+        key: entry.key.clone(),
+        display_len: parsed.display.chars().count(),
+        normalized: parsed.normalized,
+        display: parsed.display,
+        weight,
+        count,
+        full,
+        rows: if entry.ordinal_rows && has_rows { Some(entry.rows.clone()) } else { None },
+        doc_rows: if entry.doc_rows && has_rows { Some(entry.rows.clone()) } else { None },
+        root_doc: match (entry.ordinal_rows, entry.doc, entry.doc_ordinal) {
+            (true, Some(doc), Some(ordinal)) => Some((doc, ordinal)),
+            _ => None,
+        },
+        rank,
+    })
+}
+
 /// `autocompleteLowerBound(candidates, keyPrefix)`.
+#[allow(dead_code)]
 fn autocomplete_lower_bound(candidates: &[Rc<AutoCandidate>], key_prefix: &str) -> usize {
     let (mut lo, mut hi) = (0usize, candidates.len());
     while lo < hi {
@@ -640,6 +684,7 @@ impl IndexEngine {
     }
 
     /// `autocompleteCandidatesForShard(shard, weighted)` (cached per shard).
+    #[allow(dead_code)]
     fn autocomplete_candidates_for_shard(&self, name: &str, shard: &AuthorityShard, weighted: bool) -> Rc<Vec<Rc<AutoCandidate>>> {
         let state = self.authority_state();
         if let Some(list) = state.candidates.ready(&name.to_string()) {
@@ -647,31 +692,9 @@ impl IndexEngine {
         }
         let mut list = Vec::new();
         for entry in &shard.entries {
-            let Some(parsed) = parse_autocomplete_key(&entry.key) else { continue };
-            let weight = match entry.autocomplete_weight.filter(|w| *w != 0) {
-                Some(weight) => weight as f64,
-                None => entry.total as f64,
-            };
-            let count = if entry.total != 0 { entry.total as f64 } else { 1.0 };
-            let full = suggest_key(&parsed.display) == parsed.normalized;
-            let has_rows = !entry.rows.is_empty();
-            let rank = crate::authority::autocomplete_rank(weight, full, weighted);
-            list.push(Rc::new(AutoCandidate {
-                key: entry.key.clone(),
-                display_len: parsed.display.chars().count(),
-                normalized: parsed.normalized,
-                display: parsed.display,
-                weight,
-                count,
-                full,
-                rows: if entry.ordinal_rows && has_rows { Some(entry.rows.clone()) } else { None },
-                doc_rows: if entry.doc_rows && has_rows { Some(entry.rows.clone()) } else { None },
-                root_doc: match (entry.ordinal_rows, entry.doc, entry.doc_ordinal) {
-                    (true, Some(doc), Some(ordinal)) => Some((doc, ordinal)),
-                    _ => None,
-                },
-                rank,
-            }));
+            if let Some(candidate) = parse_auto_candidate(entry, weighted) {
+                list.push(Rc::new(candidate));
+            }
         }
         let list = Rc::new(list);
         state.candidates.set(name.to_string(), crate::rt::Promise::resolved(list.clone()));
@@ -855,7 +878,7 @@ impl IndexEngine {
     }
 
     /// `tryAddressAuthorityFastPath({ q, page, size, hasFilters, sortPlan,
-    /// geoPlan, includeResults, authority })`.
+    /// geoPlan, includeResults, allowInterpolation, authority })`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_address_authority_fast_path(
         &self,
@@ -866,6 +889,7 @@ impl IndexEngine {
         sort: Option<&SortPlan>,
         geo: Option<&Rc<GeoPlan>>,
         include_results: bool,
+        allow_interpolation: bool,
         authority: Option<&Value>,
     ) -> Result<Option<Value>> {
         let state = self.authority_state();
@@ -901,7 +925,7 @@ impl IndexEngine {
             }
         }
         if rows.is_empty() {
-            return self.try_address_interpolation_fast_path(q, page, size, include_results).await;
+            return self.try_address_interpolation_fast_path(q, page, size, include_results || allow_interpolation).await;
         }
         sort_rows(&mut rows);
         // Authority shards retain a bounded top list. Fall back to postings
@@ -911,7 +935,7 @@ impl IndexEngine {
         }
         let page_rows: Vec<Row> = rows.iter().take(size).copied().collect();
         let mut context = ResultContext::new(true, PreferDocPages::Auto);
-        let results = if include_results { self.rows_to_results(&page_rows, &mut context).await? } else { Vec::new() };
+        let results = self.rows_to_search_results(&page_rows, &mut context, include_results).await?;
         let mut stats = Map::new();
         for (key, value) in [
             ("exact", json!(true)),
@@ -938,11 +962,11 @@ impl IndexEngine {
     // ------------------------------------------------------------ rerank
 
     /// `maybeAuthorityRerank(params, response)`.
-    pub(crate) async fn maybe_authority_rerank(&self, request: &TextRequest, params: &Value, response: Value) -> Result<Value> {
+    pub(crate) async fn maybe_authority_rerank(&self, request: &TextRequest, params: &Value, response: Value, allow_lean: bool) -> Result<Value> {
         if self.authority_directory.is_none() || !self.options.authority || params.get("authority") == Some(&Value::Bool(false)) {
             return Ok(response);
         }
-        if !request.include_results || request.page != 1.0 || truthy(&request.sort) || request.filters.has_filters() {
+        if (!request.include_results && !allow_lean) || request.page != 1.0 || truthy(&request.sort) || request.filters.has_filters() {
             return Ok(response);
         }
         let authority_query = {
@@ -951,7 +975,7 @@ impl IndexEngine {
             js_trim(&raw).to_string()
         };
         let results: Vec<Value> = response.get("results").and_then(Value::as_array).cloned().unwrap_or_default();
-        if authority_query.is_empty() || result_title_matches_query(results.first(), &authority_query) {
+        if authority_query.is_empty() || (request.include_results && result_title_matches_query(results.first(), &authority_query)) {
             return Ok(response);
         }
         let state = self.authority_state();
@@ -1062,7 +1086,7 @@ impl IndexEngine {
             return Ok(response);
         }
         let mut context = ResultContext::new(true, PreferDocPages::Auto);
-        let reranked = self.rows_to_results(&page_rows, &mut context).await?;
+        let reranked = self.rows_to_search_results(&page_rows, &mut context, request.include_results).await?;
         let top_k_proven = truthy(path(&response, &["stats", "topKProven"])) && authority_complete;
         let fallback_total = if authority_total != 0.0 { authority_total } else { page_rows.len() as f64 };
         response["total"] = num(response_total.max(fallback_total));
@@ -1077,10 +1101,14 @@ impl IndexEngine {
             ("authorityRows", json!(authority_rows)),
             ("authorityInjected", json!(injected)),
         ];
-        let mut payload = Map::new();
-        payload_stats(&context, &mut payload);
-        let payload: Vec<(String, Value)> = payload.into_iter().collect();
-        for (key, value) in &payload {
+        let payload_entries: Vec<(String, Value)> = if request.include_results {
+            let mut payload = Map::new();
+            payload_stats(&context, &mut payload);
+            payload.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        for (key, value) in &payload_entries {
             extra.push((key.as_str(), value.clone()));
         }
         super::typo_lane::merge_stats(&mut response, extra);
@@ -1254,11 +1282,12 @@ impl IndexEngine {
             };
             Some((directory.clone(), self.load_directory_root(&directory).await?))
         };
-        let batch = 8;
+        let mut batch = 2usize;
         let mut position = 0;
+        let mut inserts_since_cutoff: usize = 0;
         while position < ordered.len() {
-            let boundary = kth_rank(&mut best, size);
-            if boundary >= 0.0 && (ordered[position].max_rank as f64) < boundary {
+            let mut min_cutoff = kth_rank(&mut best, size);
+            if min_cutoff >= 0.0 && (ordered[position].max_rank as f64) < min_cutoff {
                 break;
             }
             let slice = &ordered[position..(position + batch).min(ordered.len())];
@@ -1285,16 +1314,26 @@ impl IndexEngine {
             for (name, _) in &resolved {
                 let Some((_, shard)) = loaded.iter().find(|(loaded_name, _)| loaded_name == name) else { continue };
                 shards_visited += 1;
-                let shard_candidates = self.autocomplete_candidates_for_shard(name, shard, root.weighted);
-                for candidate in shard_candidates.iter().skip(autocomplete_lower_bound(&shard_candidates, &key_prefix)) {
-                    if !candidate.key.starts_with(&key_prefix) {
+                for entry in shard.entries.iter().skip(shard_entries_lower_bound(&shard.entries, &key_prefix)) {
+                    if !entry.key.starts_with(&key_prefix) {
                         break;
                     }
+                    let weight = entry.autocomplete_weight.filter(|w| *w != 0).map(|w| w as f64).unwrap_or(entry.total as f64);
+                    if min_cutoff >= 0.0 && crate::authority::autocomplete_rank(weight, true, root.weighted) < min_cutoff {
+                        entries_scanned += 1;
+                        continue;
+                    }
+                    let Some(candidate) = parse_auto_candidate(entry, root.weighted) else { continue };
                     entries_scanned += 1;
-                    merge_autocomplete_candidate(&mut best, candidate);
+                    if min_cutoff >= 0.0 && candidate.rank < min_cutoff {
+                        continue;
+                    }
+                    let candidate = Rc::new(candidate);
+                    insert_autocomplete_candidate(&mut best, &candidate, size, &mut min_cutoff, &mut inserts_since_cutoff);
                 }
             }
             position += slice.len();
+            batch = (batch * 2).min(8);
         }
         let ranked: Vec<Value> = sorted_best(&best).iter().take(size).map(|candidate| Value::Object(lexicon_suggestion(candidate))).collect();
         let mut stats = Map::new();
@@ -1351,7 +1390,7 @@ impl IndexEngine {
         let responses = try_join_all(
             candidates
                 .iter()
-                .map(|(_, query)| self.try_address_authority_fast_path(query, 1.0, 1, false, None, None, true, Some(&authority_true))),
+                .map(|(_, query)| self.try_address_authority_fast_path(query, 1.0, 1, false, None, None, true, true, Some(&authority_true))),
         )
         .await?;
         let mut suggestions: Vec<Value> = Vec::new();
@@ -1584,12 +1623,13 @@ impl IndexEngine {
         let mut matches: Vec<Rc<AutoCandidate>> = Vec::new();
         for (name, _) in &resolved {
             let Some((_, shard)) = loaded.iter().find(|(loaded_name, _)| loaded_name == name) else { continue };
-            let shard_candidates = self.autocomplete_candidates_for_shard(name, shard, root.weighted);
-            for candidate in shard_candidates.iter().skip(autocomplete_lower_bound(&shard_candidates, &key_prefix)) {
-                if !candidate.key.starts_with(&key_prefix) {
+            for entry in shard.entries.iter().skip(shard_entries_lower_bound(&shard.entries, &key_prefix)) {
+                if !entry.key.starts_with(&key_prefix) {
                     break;
                 }
-                matches.push(candidate.clone());
+                if let Some(candidate) = parse_auto_candidate(entry, root.weighted) {
+                    matches.push(Rc::new(candidate));
+                }
             }
         }
         matches.sort_by(|a, b| compare_autocomplete(&**a, &**b));
@@ -1603,6 +1643,132 @@ impl IndexEngine {
             })
             .collect();
         Ok(json!({ "surface": surface, "prefix": prefix, "matches": matches }))
+    }
+
+    /// `authorityFuzzyLookup(surface, size)`: fuzzy typo lookup against the
+    /// autocomplete lexicon using bounded Damerau-Levenshtein distance,
+    /// ranking edit-1 strictly ahead of edit-2 and higher weight first.
+    pub(crate) async fn authority_fuzzy_lookup(&self, surface: &str, size: usize) -> Result<Option<Value>> {
+        let Some(root) = self.load_authority_lexicon_root().await? else { return Ok(None) };
+        let folded = suggest_key(surface);
+        if folded.is_empty() || folded.chars().any(|c| c.is_ascii_digit()) || folded.split_whitespace().count() > 3 {
+            return Ok(None);
+        }
+        let char_len = folded.chars().count();
+        if char_len < 4 {
+            return Ok(None);
+        }
+        let max_edits: u32 = if char_len >= 6 { 2 } else { 1 };
+        let prefix_chars = char_len.saturating_sub(2).clamp(2, 4);
+        let prefix: String = folded.chars().take(prefix_chars).collect();
+        let key_prefix = format!("{AUTOCOMPLETE_PREFIX}{prefix}");
+        let (candidates, _, _) = if root.paged {
+            self.paged_authority_lexicon_candidates(&key_prefix).await?
+        } else {
+            let shards = root
+                .root
+                .shards
+                .iter()
+                .filter(|item| key_prefix.starts_with(item.shard.as_str()) || item.shard.starts_with(&key_prefix))
+                .map(|item| ShardSummary { shard: item.shard.clone(), max_rank: item.max_rank, entry: None })
+                .collect();
+            (shards, 0, 0)
+        };
+        let mut ordered = candidates;
+        ordered.sort_by(|left, right| right.max_rank.cmp(&left.max_rank).then_with(|| cmp16(&left.shard, &right.shard)));
+        let directory_root = if root.paged {
+            None
+        } else {
+            let Some(directory) = self.authority_directory.clone() else {
+                return Ok(None);
+            };
+            Some((directory.clone(), self.load_directory_root(&directory).await?))
+        };
+        const MAX_FUZZY_SHARDS: usize = 16;
+        let scan_limit = ordered.len().min(MAX_FUZZY_SHARDS);
+        let mut best_edit1_weight: f64 = 0.0;
+        let mut best_by_key: HashMap<String, (u32, Rc<AutoCandidate>)> = HashMap::new();
+        let mut batch = 2usize;
+        let mut pos = 0usize;
+        while pos < scan_limit {
+            if best_edit1_weight > 0.0 && (ordered[pos].max_rank as f64) < best_edit1_weight {
+                break;
+            }
+            let slice = &ordered[pos..(pos + batch).min(scan_limit)];
+            let mut resolved: Vec<(String, Pointer)> = Vec::new();
+            for summary in slice {
+                if root.paged {
+                    if let Some(entry) = &summary.entry {
+                        resolved.push((summary.shard.clone(), entry.clone()));
+                    }
+                    continue;
+                }
+                let (directory, droot) = directory_root.as_ref().unwrap();
+                if let Some(entry) = self.directory_entry_from_root(directory, droot, &summary.shard).await? {
+                    resolved.push((summary.shard.clone(), entry));
+                }
+            }
+            let loaded = self.load_authority_shards(&resolved).await?;
+            for (name, _) in &resolved {
+                let Some((_, shard)) = loaded.iter().find(|(loaded_name, _)| loaded_name == name) else { continue };
+                for entry in shard.entries.iter().skip(shard_entries_lower_bound(&shard.entries, &key_prefix)) {
+                    if !entry.key.starts_with(&key_prefix) {
+                        break;
+                    }
+                    let Some(parsed) = parse_autocomplete_key(&entry.key) else { continue };
+                    let cand_key = suggest_key(&parsed.display);
+                    if cand_key.is_empty() || cand_key != parsed.normalized || cand_key == folded {
+                        continue;
+                    }
+                    if cand_key.chars().count().abs_diff(char_len) > max_edits as usize {
+                        continue;
+                    }
+                    let dist = crate::typo::bounded_damerau_levenshtein(&folded, &cand_key, max_edits);
+                    if dist == 0 || dist > max_edits {
+                        continue;
+                    }
+                    let weight = entry.autocomplete_weight.filter(|w| *w != 0).map(|w| w as f64).unwrap_or(entry.total as f64);
+                    let count = if entry.total != 0 { entry.total as f64 } else { 1.0 };
+                    if dist == 1 && weight > best_edit1_weight {
+                        best_edit1_weight = weight;
+                    }
+                    let replace = match best_by_key.get(&cand_key) {
+                        Some((existing_dist, existing_cand)) => {
+                            dist < *existing_dist
+                                || (dist == *existing_dist && weight > existing_cand.weight)
+                                || (dist == *existing_dist && weight == existing_cand.weight && count > existing_cand.count)
+                        }
+                        None => true,
+                    };
+                    if replace {
+                        if let Some(candidate) = parse_auto_candidate(entry, root.weighted) {
+                            best_by_key.insert(cand_key, (dist, Rc::new(candidate)));
+                        }
+                    }
+                }
+            }
+            pos += slice.len();
+            batch = (batch * 2).min(8);
+        }
+        let mut matches: Vec<(u32, Rc<AutoCandidate>)> = best_by_key.into_values().collect();
+        matches.sort_by(|(da, a), (db, b)| {
+            da.cmp(db)
+                .then_with(|| b.weight.partial_cmp(&a.weight).unwrap_or(Ordering::Equal))
+                .then_with(|| b.count.partial_cmp(&a.count).unwrap_or(Ordering::Equal))
+                .then_with(|| cmp16(&a.display, &b.display))
+        });
+        let limit = size.clamp(1, 50);
+        let out: Vec<Value> = matches
+            .into_iter()
+            .take(limit)
+            .map(|(dist, candidate)| {
+                let mut suggestion = lexicon_suggestion(&candidate);
+                suggestion.insert("full".into(), json!(true));
+                suggestion.insert("editDistance".into(), json!(dist));
+                Value::Object(suggestion)
+            })
+            .collect();
+        Ok(Some(json!({ "surface": surface, "matches": out })))
     }
 
     /// `searchAddressAuthority(params)`: the federation hook resolving exact
@@ -1624,7 +1790,7 @@ impl IndexEngine {
             return Ok(Value::Null);
         }
         let response = self
-            .try_address_authority_fast_path(&q, 1.0, size, false, None, None, true, params.get("authority"))
+            .try_address_authority_fast_path(&q, 1.0, size, false, None, None, true, true, params.get("authority"))
             .await?;
         Ok(response.unwrap_or(Value::Null))
     }
@@ -1668,4 +1834,231 @@ fn kth_rank(best: &mut HashMap<String, Rc<AutoCandidate>>, size: usize) -> f64 {
         }
     }
     cutoff
+}
+
+/// Insert `candidate` into `best` while fast-skipping items strictly below
+/// `min_cutoff` (preserving rank ties so `compare_autocomplete` tie-breaking
+/// remains exact).
+fn insert_autocomplete_candidate(
+    best: &mut HashMap<String, Rc<AutoCandidate>>,
+    candidate: &Rc<AutoCandidate>,
+    size: usize,
+    min_cutoff: &mut f64,
+    inserts_since_cutoff: &mut usize,
+) {
+    if *min_cutoff >= 0.0 && candidate.rank < *min_cutoff {
+        return;
+    }
+    merge_autocomplete_candidate(best, candidate);
+    *inserts_since_cutoff += 1;
+    if best.len() >= size && (*min_cutoff < 0.0 || *inserts_since_cutoff >= size.max(8) * 2) {
+        *min_cutoff = kth_rank(best, size);
+        *inserts_since_cutoff = 0;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn autocomplete_min_cutoff_preserves_top_k_and_rank_ties() {
+    let make = |display: &str, rank: f64| {
+        Rc::new(AutoCandidate {
+            key: format!("a|{display}"),
+            normalized: display.to_lowercase(),
+            display: display.to_string(),
+            display_len: display.chars().count(),
+            weight: rank,
+            count: 1.0,
+            full: true,
+            rows: None,
+            doc_rows: None,
+            root_doc: None,
+            rank,
+        })
+    };
+    let mut all: Vec<Rc<AutoCandidate>> = Vec::new();
+    for i in 0..10_000 {
+        all.push(make(&format!("low-{i}"), 1.0 + (i % 5) as f64));
+    }
+    for i in 0..12 {
+        all.push(make(&format!("tie-{i:02}"), 500.0));
+    }
+    for i in 0..8 {
+        all.push(make(&format!("top-{i:02}"), 1000.0 + i as f64));
+    }
+    let size = 10;
+    let mut oracle = HashMap::new();
+    for c in &all {
+        merge_autocomplete_candidate(&mut oracle, c);
+    }
+    let expected: Vec<String> = sorted_best(&oracle).into_iter().take(size).map(|c| c.display.clone()).collect();
+
+    let mut fast = HashMap::new();
+    let mut min_cutoff = -1.0;
+    let mut inserts = 0;
+    for c in &all {
+        insert_autocomplete_candidate(&mut fast, c, size, &mut min_cutoff, &mut inserts);
+    }
+    let actual: Vec<String> = sorted_best(&fast).into_iter().take(size).map(|c| c.display.clone()).collect();
+    assert_eq!(actual, expected);
+    assert!(min_cutoff >= 500.0);
+    assert!(fast.len() <= size * 4);
+}
+
+#[cfg(test)]
+#[test]
+fn direct_shard_entry_lookup_avoids_materializing_authority_candidates_cache() {
+    use crate::authority::{AuthorityLexiconRoot, AuthorityLexiconShard};
+    use crate::transport::{FetchRequest, FetchResponse, Transport};
+    use crate::util::bytes::Bytes;
+
+    struct NoopTransport;
+    impl Transport for NoopTransport {
+        fn fetch(&self, _request: FetchRequest) -> crate::rt::Promise<FetchResponse> {
+            crate::rt::Promise::resolved(FetchResponse::Missing)
+        }
+    }
+
+    let make_entry = |key: &str, weight: u64, total: u64, doc: u64| AuthorityEntry {
+        key: key.to_string(),
+        total,
+        complete: true,
+        rows: vec![[doc, weight]],
+        autocomplete_weight: Some(weight),
+        ordinal_rows: false,
+        doc_rows: true,
+        doc_ordinal: None,
+        doc: Some(doc),
+    };
+
+    let entries = vec![
+        make_entry("a|non_auto", 10, 1, 0),
+        make_entry("s|alpha\0Alpha", 100, 2, 1),
+        make_entry("s|new york\0New York", 8_800_000, 100, 2),
+        make_entry("s|new york\0New York City", 8_800_000, 50, 3),
+        make_entry("s|newark\0Newark", 300_000, 10, 4),
+        make_entry("s|newport\0Newport", 200, 1, 5),
+        make_entry("s|zeta\0Zeta", 50, 1, 6),
+    ];
+
+    assert_eq!(shard_entries_lower_bound(&entries, "s|new york\0"), 2);
+    assert_eq!(shard_entries_lower_bound(&entries, "s|new"), 2);
+    assert_eq!(shard_entries_lower_bound(&entries, "s|zzz"), entries.len());
+
+    let parsed = parse_auto_candidate(&entries[2], true).expect("parse New York");
+    assert!(parsed.full);
+    assert_eq!(parsed.weight, 8_800_000.0);
+    assert_eq!(parsed.count, 100.0);
+    assert_eq!(parsed.display, "New York");
+    assert_eq!(parsed.rank, crate::authority::autocomplete_rank(8_800_000.0, true, true));
+
+    let manifest = json!({
+        "version": 1,
+        "engine": "rangefind",
+        "total": 10,
+        "stats": { "base_shard_depth": 1, "max_shard_depth": 1 },
+        "directory": { "root": "dir/root.bin.gz", "pages": "dir/pages", "pack_table": [] },
+        "authority": {
+            "directory": { "root": "authority/root.bin.gz", "pages": "authority/pages", "pack_table": [] },
+            "autocomplete": { "weighted": true, "directory": { "file": "authority/lexicon.bin.gz" } }
+        }
+    });
+    let io = Rc::new(super::io::Io::new(
+        Rc::new(NoopTransport),
+        false,
+        2,
+        Rc::new(super::trace::Trace::default()),
+    ));
+    let engine = IndexEngine::new(
+        manifest,
+        "https://example.test/".to_string(),
+        super::options::EngineOptions::default(),
+        io,
+        crate::rt::Runtime::new(),
+    )
+    .unwrap();
+
+    // Seed the directory root, page, shard, and lexicon root directly in caches.
+    let auth_dir = engine.authority_directory.clone().unwrap();
+    let shard_name = "s|new".to_string();
+    let mut page_bytes = Vec::new();
+    page_bytes.extend_from_slice(b"RFDP");
+    page_bytes.push(2); // version
+    page_bytes.push(1); // count
+    page_bytes.push(0); // prefix
+    page_bytes.push(shard_name.len() as u8);
+    page_bytes.extend_from_slice(shard_name.as_bytes());
+    page_bytes.push(0); // pack_index
+    page_bytes.push(0); // offset
+    page_bytes.push(1); // length
+    page_bytes.push(0); // logical_length
+    page_bytes.push(0); // default sha256 algorithm
+    page_bytes.push(2); // checksum len
+    page_bytes.extend_from_slice(b"aa");
+    let dir_page = crate::codec::directory::parse_directory_page(&page_bytes, &["p0.bin".to_string()]).unwrap();
+    auth_dir.pages.set("p0.bin.gz".to_string(), crate::rt::Promise::resolved(Rc::new(dir_page)));
+    let state = engine.authority_state();
+    let mut shard = AuthorityShard::default();
+    shard.entries = entries;
+    state.shards.set(shard_name.clone(), crate::rt::Promise::resolved(Rc::new(shard)));
+
+    crate::rt::Runtime::new()
+        .block_on(async move {
+            auth_dir
+                .root
+                .get_or_load(
+                    async {
+                        Ok(Rc::new(crate::codec::directory::DirectoryRoot {
+                            version: 2,
+                            entries: 1,
+                            pages: vec![crate::codec::directory::DirectoryPageRef {
+                                first: shard_name.clone(),
+                                last: shard_name.clone(),
+                                file: "p0.bin.gz".to_string(),
+                                count: 1,
+                                raw_bytes: page_bytes.len(),
+                            }],
+                            bloom: crate::codec::directory::Bloom { bits: 0, hashes: 0, bytes: Bytes::new(Vec::new()) },
+                        }))
+                    },
+                    true,
+                )
+                .await?;
+            state
+                .lexicon_root
+                .get_or_load(
+                    async {
+                        Ok(Some(Rc::new(LexiconRoot {
+                            root: AuthorityLexiconRoot {
+                                format: "rflexicon-v1",
+                                weighted: true,
+                                shards: vec![AuthorityLexiconShard { shard: shard_name.clone(), max_rank: 20_000_000, count: 4 }],
+                                hot: Vec::new(),
+                            },
+                            weighted: true,
+                            paged: false,
+                        })))
+                    },
+                    true,
+                )
+                .await?;
+            let lookup = engine.authority_lookup(json!({ "surface": "New York", "size": 5 })).await?;
+            let matches = lookup["matches"].as_array().unwrap();
+            assert_eq!(matches.len(), 2);
+            assert_eq!(matches[0]["text"], "New York");
+            assert_eq!(matches[1]["text"], "New York City");
+            assert_eq!(engine.authority_state().candidates.len(), 0, "authority_lookup must not populate authorityCandidates");
+
+            let suggest = engine.suggest(json!({ "q": "new", "size": 2 })).await?;
+            let sugs = suggest["suggestions"].as_array().unwrap();
+            assert_eq!(sugs.len(), 2);
+            assert_eq!(sugs[0]["text"], "New York");
+            assert_eq!(sugs[1]["text"], "New York City");
+            assert_eq!(engine.authority_state().candidates.len(), 0, "execute_lexicon_suggest must not populate authorityCandidates");
+
+            let fuzzy = engine.authority_fuzzy_lookup("New Yrk", 5).await?.expect("fuzzy match");
+            assert_eq!(fuzzy["matches"][0]["text"], "New York");
+            assert_eq!(engine.authority_state().candidates.len(), 0, "authority_fuzzy_lookup must not populate authorityCandidates");
+            Ok::<_, Error>(())
+        })
+        .unwrap();
 }

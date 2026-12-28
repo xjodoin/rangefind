@@ -298,6 +298,8 @@ pub struct IndexEngine {
     pub extra_page_pointer_cache: PromiseCache<usize, Pointer>,
     pub doc_page_cache: PromiseCache<usize, Rc<Vec<Value>>>,
     pub extra_page_cache: PromiseCache<usize, Rc<Vec<Value>>>,
+    pub doc_page_raw_cache: PromiseCache<usize, crate::util::bytes::Bytes>,
+    pub extra_page_raw_cache: PromiseCache<usize, crate::util::bytes::Bytes>,
     /// Keyed by `(field_id: u16, is_lookup: bool, chunk_index: u32)` — zero heap allocs!
     pub doc_value_cache: PromiseCache<(u16, bool, u32), Rc<DocValueChunk>>,
     pub doc_value_sort_directories: PromiseCache<String, Option<Rc<DocValueSortDirectory>>>,
@@ -446,6 +448,8 @@ impl IndexEngine {
             extra_page_pointer_cache: PromiseCache::budgeted(&budget, "extraPagePointers"),
             doc_page_cache: PromiseCache::budgeted(&budget, "docPages"),
             extra_page_cache: PromiseCache::budgeted(&budget, "extraPages"),
+            doc_page_raw_cache: PromiseCache::budgeted(&budget, "docPageRaw"),
+            extra_page_raw_cache: PromiseCache::budgeted(&budget, "extraPageRaw"),
             doc_value_cache: PromiseCache::budgeted(&budget, "docValues"),
             doc_value_sort_directories: PromiseCache::budgeted(&budget, "docValueSortDirectories"),
             doc_value_sort_pages: PromiseCache::budgeted(&budget, "docValueSortPages"),

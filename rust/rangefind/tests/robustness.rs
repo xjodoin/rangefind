@@ -695,3 +695,319 @@ fn rf2_utf8_highlight_sliding_window_and_cjk_boundaries() {
     let snippet = highlight_text(text, &terms, Some(24.0), None).expect("highlight");
     assert!(!snippet.text.is_empty() && !snippet.ranges.is_empty(), "snippet={snippet:?}");
 }
+
+/// Regression for Bug #1: `ShardedEngine::search` defers hydration across
+/// multiple shards (`includeResults: false`), then calls `hydrate_rows`.
+/// When a child shard is a `GenerationalEngine`, `hydrate_rows` requires
+/// `context.generation` — which requires `GenerationalEngine::search` to
+/// emit `generation` on lean rows and `ShardedEngine::search` to group by
+/// `(shard, generation)` and pass `context.generation`.
+#[test]
+fn sharded_deferred_hydration_handles_generational_shards() {
+    let Some(gen_base) = index_base("generations") else { return };
+    let gen_dir = Path::new(gen_base.trim_end_matches('/'));
+
+    // First verify direct GenerationalEngine::search with includeResults: false
+    // emits lean rows carrying index, score, and generation.
+    let gen_engine = Engine::open_blocking(Rc::new(FileTransport::new()), &gen_base, EngineOptions::default()).expect("open generations");
+    let lean = gen_engine.call_blocking("search", json!({ "q": "museum", "size": 5, "includeResults": false })).expect("lean search");
+    let lean_rows = lean["results"].as_array().expect("lean results");
+    assert!(!lean_rows.is_empty(), "expected museum hits in generations fixture");
+    for row in lean_rows {
+        assert!(row.get("index").is_some(), "missing index in lean row: {row}");
+        assert!(row.get("score").is_some(), "missing score in lean row: {row}");
+        assert!(row.get("generation").is_some(), "missing generation in lean row: {row}");
+        assert!(row.get("title").is_none(), "lean row should not be hydrated: {row}");
+    }
+
+    // Now wrap two copies of the generational fixture behind a synthetic
+    // sharded root manifest served through HostTransport so defer_hydrate=true.
+    let root_url = "virtual://sharded-gen/";
+    let root_manifest = json!({
+        "format": "rangefind-sharded-v1",
+        "built_at": "2026-12-28T00:00:00Z",
+        "features": { "shards": true },
+        "total": 1900,
+        "shards": [
+            { "id": "genA", "path": "shards/genA/", "manifest": "manifest.min.json", "total": 950 },
+            { "id": "genB", "path": "shards/genB/", "manifest": "manifest.min.json", "total": 950 }
+        ]
+    });
+    let root_bytes = Bytes::new(serde_json::to_vec(&root_manifest).unwrap());
+
+    let transport = Rc::new(HostTransport::new());
+    let runtime = Runtime::new();
+    let dyn_transport: Rc<dyn Transport> = transport.clone();
+    let inner = runtime.clone();
+    let serve_virtual = |transport: &HostTransport| {
+        for (id, request) in transport.take_requests() {
+            let url = request.url.replace('\\', "/");
+            if url == "virtual://sharded-gen/manifest.min.json" {
+                transport.complete(id, Ok(FetchResponse::Ok(vec![root_bytes.clone()])));
+                continue;
+            }
+            let mapped = if let Some(rest) = url.strip_prefix("virtual://sharded-gen/shards/genA/") {
+                gen_dir.join(rest)
+            } else if let Some(rest) = url.strip_prefix("virtual://sharded-gen/shards/genB/") {
+                gen_dir.join(rest)
+            } else {
+                transport.complete(id, Ok(FetchResponse::Missing));
+                continue;
+            };
+            let response = match std::fs::read(&mapped) {
+                Err(_) => Ok(FetchResponse::Missing),
+                Ok(data) if request.ranges.is_empty() => Ok(FetchResponse::Ok(vec![Bytes::new(data)])),
+                Ok(data) => Ok(FetchResponse::Ok(
+                    request
+                        .ranges
+                        .iter()
+                        .map(|range| {
+                            let start = (range.offset as usize).min(data.len());
+                            let end = (start + range.length as usize).min(data.len());
+                            Bytes::new(data[start..end].to_vec())
+                        })
+                        .collect(),
+                )),
+            };
+            transport.complete(id, response);
+        }
+    };
+
+    let opened = runtime.start(async move { Engine::open_with_runtime(dyn_transport, root_url, EngineOptions::default(), inner).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_virtual(&transport);
+        if opened.is_settled() {
+            break;
+        }
+    }
+    let sharded = opened.peek().expect("open settled").expect("open ok");
+
+    let search_engine = sharded.clone();
+    let promise = runtime.start(async move { search_engine.search(json!({ "q": "museum", "size": 5 })).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_virtual(&transport);
+        if promise.is_settled() {
+            break;
+        }
+    }
+    let result = promise.peek().expect("search settled").expect("sharded search over generational shards should succeed");
+    let rows = result["results"].as_array().expect("results array");
+    assert!(!rows.is_empty(), "expected hydrated hits");
+    for row in rows {
+        assert!(row.get("id").is_some(), "expected hydrated id: {row}");
+        assert!(row.get("shard").is_some(), "expected shard stamp: {row}");
+        assert!(row.get("generation").is_some(), "expected generation stamp: {row}");
+    }
+}
+
+/// Regression for Bug #2: when `lazy_manifests.doc_values_v2` fails with a
+/// transient error and there is no `lazy_manifests.doc_values` JSON fallback,
+/// `ensure_doc_values_manifest()` must NOT swallow the error and cache
+/// `Ok(None)` (which permanently poisoned the shard into 404ing `codes.bin.gz`).
+#[test]
+fn doc_values_v2_transient_error_is_not_cached_as_none_or_codes_fallback() {
+    let Some(base) = index_base("blocks") else { return };
+    let base_dir = Path::new(base.trim_end_matches('/'));
+    let raw_manifest: Value = serde_json::from_slice(&std::fs::read(base_dir.join("manifest.min.json")).unwrap()).unwrap();
+    let mut stripped = raw_manifest.clone();
+    let dv_v2_rel = stripped["lazy_manifests"]["doc_values_v2"].as_str().unwrap().to_string();
+    if let Some(lazy) = stripped["lazy_manifests"].as_object_mut() {
+        lazy.remove("doc_values");
+        lazy.remove("filter_bitmaps");
+    }
+    let stripped_bytes = Bytes::new(serde_json::to_vec(&stripped).unwrap());
+
+    let transport = Rc::new(HostTransport::new());
+    let runtime = Runtime::new();
+    let dyn_transport: Rc<dyn Transport> = transport.clone();
+    let inner = runtime.clone();
+    let base_clone = base.clone();
+
+    let failed_dv_once = Cell::new(false);
+    let requested_codes = Cell::new(false);
+    let serve_custom = |transport: &HostTransport, fail_dv: bool| {
+        for (id, request) in transport.take_requests() {
+            let url = request.url.replace('\\', "/");
+            if url.ends_with("/codes.bin.gz") {
+                requested_codes.set(true);
+                transport.complete(id, Ok(FetchResponse::Missing));
+                continue;
+            }
+            if url.ends_with("/manifest.min.json") {
+                transport.complete(id, Ok(FetchResponse::Ok(vec![stripped_bytes.clone()])));
+                continue;
+            }
+            if fail_dv && !failed_dv_once.get() && url.ends_with(&dv_v2_rel) {
+                failed_dv_once.set(true);
+                transport.complete(id, Err(rangefind::error::Error::new("transient 503 on doc_values_v2")));
+                continue;
+            }
+            let response = match std::fs::read(&request.url) {
+                Err(_) => Ok(FetchResponse::Missing),
+                Ok(data) if request.ranges.is_empty() => Ok(FetchResponse::Ok(vec![Bytes::new(data)])),
+                Ok(data) => Ok(FetchResponse::Ok(
+                    request
+                        .ranges
+                        .iter()
+                        .map(|range| {
+                            let start = (range.offset as usize).min(data.len());
+                            let end = (start + range.length as usize).min(data.len());
+                            Bytes::new(data[start..end].to_vec())
+                        })
+                        .collect(),
+                )),
+            };
+            transport.complete(id, response);
+        }
+    };
+
+    let opened = runtime.start(async move { Engine::open_with_runtime(dyn_transport, &base_clone, EngineOptions::default(), inner).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport, false);
+        if opened.is_settled() {
+            break;
+        }
+    }
+    let engine = opened.peek().expect("open settled").expect("open ok");
+
+    // First filtered query hits transient doc_values_v2 failure.
+    let e1 = engine.clone();
+    let p1 = runtime.start(async move { e1.search(json!({ "q": "", "size": 5, "filters": { "numbers": { "year": { "min": 2000 } } } })).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport, true);
+        if p1.is_settled() {
+            break;
+        }
+    }
+    assert!(failed_dv_once.get(), "test must actually trigger doc_values_v2 fetch");
+    assert!(!requested_codes.get(), "must never fall back to codes.bin.gz when doc_values_v2 fails");
+    let err1 = p1.peek().expect("p1 settled").expect_err("first search must surface doc_values_v2 error");
+    assert!(err1.message().contains("transient 503"), "unexpected error: {}", err1.message());
+
+    // Second filtered query must retry doc_values_v2 and succeed (slot not poisoned).
+    let e2 = engine.clone();
+    let p2 = runtime.start(async move { e2.search(json!({ "q": "", "size": 5, "filters": { "numbers": { "year": { "min": 2000 } } } })).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport, false);
+        if p2.is_settled() {
+            break;
+        }
+    }
+    assert!(!requested_codes.get(), "retry must never request codes.bin.gz");
+    let ok2 = p2.peek().expect("p2 settled").expect("second search must retry and succeed");
+    assert!(ok2["results"].as_array().is_some(), "expected results array");
+}
+
+/// Regression: when `rankPrior` is active, `execute_boosted_search` sets
+/// `includeResults: false` on the inner search. Previously,
+/// `try_address_authority_fast_path` returned `total: N, results: []`, causing
+/// `execute_boosted_search` to drop all exact address hits!
+#[test]
+fn rank_prior_preserves_address_authority_exact() {
+    let Some(base) = index_base("address") else { return };
+    let base_dir = Path::new(base.trim_end_matches('/'));
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(base_dir.join("manifest.min.json")).unwrap()).unwrap();
+    manifest["rankPrior"] = json!({ "field": "prominence", "boost": 0.5, "overfetch": 4 });
+    let manifest_bytes = Bytes::new(serde_json::to_vec(&manifest).unwrap());
+
+    let transport = Rc::new(HostTransport::new());
+    let runtime = Runtime::new();
+    let dyn_transport: Rc<dyn Transport> = transport.clone();
+    let inner = runtime.clone();
+    let base_clone = base.clone();
+    let serve_custom = |transport: &HostTransport| {
+        for (id, request) in transport.take_requests() {
+            let url = request.url.replace('\\', "/");
+            if url.ends_with("/manifest.min.json") {
+                transport.complete(id, Ok(FetchResponse::Ok(vec![manifest_bytes.clone()])));
+                continue;
+            }
+            let response = match std::fs::read(&request.url) {
+                Err(_) => Ok(FetchResponse::Missing),
+                Ok(data) if request.ranges.is_empty() => Ok(FetchResponse::Ok(vec![Bytes::new(data)])),
+                Ok(data) => Ok(FetchResponse::Ok(
+                    request
+                        .ranges
+                        .iter()
+                        .map(|range| {
+                            let start = (range.offset as usize).min(data.len());
+                            let end = (start + range.length as usize).min(data.len());
+                            Bytes::new(data[start..end].to_vec())
+                        })
+                        .collect(),
+                )),
+            };
+            transport.complete(id, response);
+        }
+    };
+
+    let opened = runtime.start(async move { Engine::open_with_runtime(dyn_transport, &base_clone, EngineOptions::default(), inner).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport);
+        if opened.is_settled() {
+            break;
+        }
+    }
+    let engine = opened.peek().expect("open settled").expect("open ok");
+
+    // 1. Direct includeResults: false must return lean { index, score } rows, not [].
+    let e_lean = engine.clone();
+    let p_lean = runtime.start(async move { e_lean.search(json!({ "q": "350 Fifth Ave. New York", "size": 5, "includeResults": false })).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport);
+        if p_lean.is_settled() {
+            break;
+        }
+    }
+    let lean = p_lean.peek().expect("lean settled").expect("lean ok");
+    assert!(lean["total"].as_u64().unwrap_or(0) > 0, "expected addressAuthorityExact total > 0: {lean}");
+    let lean_rows = lean["results"].as_array().expect("lean results array");
+    assert!(!lean_rows.is_empty(), "includeResults:false on addressAuthorityExact must return lean rows: {lean}");
+    assert!(lean_rows[0].get("index").is_some() && lean_rows[0].get("score").is_some());
+
+    // 2. Normal search with rankPrior active must return hydrated exact address hits.
+    let e_full = engine.clone();
+    let p_full = runtime.start(async move { e_full.search(json!({ "q": "350 Fifth Ave. New York", "size": 5 })).await });
+    for _ in 0..1000 {
+        runtime.run_until_stalled();
+        serve_custom(&transport);
+        if p_full.is_settled() {
+            break;
+        }
+    }
+    let full = p_full.peek().expect("full settled").expect("full ok");
+    assert_eq!(full["stats"]["plannerLane"], "addressAuthorityExact", "expected addressAuthorityExact lane: {full}");
+    let rows = full["results"].as_array().expect("full results array");
+    assert!(!rows.is_empty(), "rankPrior must preserve addressAuthorityExact results: {full}");
+    assert!(rows[0].get("id").is_some(), "expected hydrated doc: {}", rows[0]);
+}
+
+/// Regression: `ShardedEngine` exposes `authorityFuzzyLookup` and uses it on
+/// `no-shard-support` typo queries to route directly to the winning shard(s)
+/// instead of retrying all shards and ranking obscure low-weight hits first.
+#[test]
+fn sharded_root_authority_fuzzy_typo_routes_to_single_shard() {
+    let Some(base) = index_base("sharded") else { return };
+    let engine = Engine::open_blocking(Rc::new(FileTransport::new()), &base, EngineOptions::default()).expect("open sharded");
+
+    let fuzzy = engine
+        .call_blocking("authorityFuzzyLookup", json!({ "surface": "librery island", "size": 5 }))
+        .expect("authorityFuzzyLookup call should succeed");
+    let matches = fuzzy["matches"].as_array().expect("fuzzy matches array");
+    assert!(!matches.is_empty(), "expected fuzzy match for 'librery island': {fuzzy}");
+    assert_eq!(matches[0]["text"], "library island", "expected 'library island' first: {matches:?}");
+    assert_eq!(matches[0]["editDistance"], 1);
+    assert_eq!(matches[0]["shards"], json!(["quebec"]));
+
+    let res = engine.call_blocking("search", json!({ "q": "librery island", "size": 5, "typo": true })).expect("search ok");
+    assert_eq!(res["correctedQuery"], "library island", "expected correctedQuery: {res}");
+    assert_eq!(res["stats"]["shardsQueried"], 1, "expected single-shard routing: {}", res["stats"]);
+    assert!(!res["results"].as_array().unwrap().is_empty(), "expected results: {res}");
+}

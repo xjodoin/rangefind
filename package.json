@@ -1,6 +1,6 @@
 {
   "name": "rangefind",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Static search in Rust, with WebAssembly bindings for browsers and Node.js.",
   "type": "module",
   "license": "MIT",
@@ -87,6 +87,7 @@
     "test:all": "npm run build:element && node scripts/check_wasm_package.mjs && npm test && node --test bench/site/check-browser-text.mjs && node --test packages/rangefind-cli/test/cli.test.js",
     "prepack": "npm run build && node scripts/check_wasm_package.mjs",
     "check:seo": "node scripts/check_site_seo.mjs",
+    "bench:world": "node bench/world/run.mjs",
     "serve:osm-demo": "node scripts/serve.mjs examples/osm-geo/public",
     "serve:example": "node scripts/serve.mjs examples/basic/public"
   },

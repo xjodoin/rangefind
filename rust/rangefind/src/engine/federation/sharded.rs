@@ -539,6 +539,7 @@ impl ShardedEngine {
             "suggest" => self.suggest(params).await,
             "vectorSearch" => self.vector_search(params).await,
             "authorityLookup" => self.authority_lookup(params).await,
+            "authorityFuzzyLookup" => self.authority_fuzzy_lookup(params).await,
             "hydrateRows" => {
                 let rows = parse_rows(params.get("rows").unwrap_or(&NULL));
                 Ok(Value::Array(self.hydrate_rows(&rows, params.get("context").cloned().unwrap_or(json!({}))).await?))
@@ -572,27 +573,50 @@ impl ShardedEngine {
         if truthy(active.get("vector").unwrap_or(&NULL)) {
             return self.hybrid_search(&active).await;
         }
-        let q = string_or_empty(active.get("q").unwrap_or(&NULL)).trim().to_string();
+        let mut q = string_or_empty(active.get("q").unwrap_or(&NULL)).trim().to_string();
         let page = page_param(&params);
         let size = size_param(&params, 100.0, 10.0);
         let offset = (page - 1.0) * size;
         let need = offset + size;
         let sort_plan = parse_sort_plan(params.get("sort"), &self.sortable);
         let geo_distance_sort = geo_sort_is(&active, "distance");
+        let geo_prominence_sort = geo_sort_is(&active, "prominence");
         let geo_route_sort = geo_sort_is(&active, "route");
-        if sort_plan.is_some() && (geo_distance_sort || geo_route_sort) {
+        if sort_plan.is_some() && (geo_distance_sort || geo_prominence_sort || geo_route_sort) {
             return Err(Error::new("Rangefind: use either sort or geo.sort, not both."));
         }
 
         let route = self.route_shards(active.get("geo").unwrap_or(&NULL), &active)?;
-        let (route, route_stats) = self.with_text_route(route, &q).await;
+        let (mut route, mut route_stats) = self.with_text_route(route, &q).await;
         let mut per_shard = spread(&active);
         without(&mut per_shard, &["shards"]);
         per_shard.insert("page".into(), json!(1));
         per_shard.insert("size".into(), num(super::js_min(1000.0, need)));
+
+        let mut partial = need > 1000.0;
+        let typo = normalize_main_index_typo_options(&self.options.raw, &self.root);
+        let mut typo_deferred = typo.mode != "off" && !q.is_empty() && active.get("typo") != Some(&Value::Bool(false));
+        let mut authority_corrected: Option<String> = None;
+        if typo_deferred && route_stats.as_ref().and_then(|s| s.get("fallback")).and_then(Value::as_str) == Some("no-shard-support") {
+            if let Some((corrected, corrected_shards)) = self.root_authority_fuzzy_correction(&q).await {
+                let allowed: std::collections::HashSet<usize> = route.indexes().into_iter().collect();
+                let intersected: Vec<usize> = corrected_shards.into_iter().filter(|id| allowed.contains(id)).collect();
+                if !intersected.is_empty() {
+                    let selected_count = intersected.len();
+                    route = Route::Selected(intersected);
+                    q = corrected.clone();
+                    active["q"] = json!(corrected.clone());
+                    per_shard.insert("q".into(), json!(corrected.clone()));
+                    typo_deferred = false;
+                    authority_corrected = Some(corrected);
+                    route_stats = Some(json!({ "authorityTypoCorrected": true, "selected": selected_count }));
+                }
+            }
+        }
         let defer_hydrate = active.get("includeResults") != Some(&Value::Bool(false))
             && sort_plan.is_none()
             && !geo_distance_sort
+            && !geo_prominence_sort
             && !geo_route_sort
             && !truthy(active.get("geo").unwrap_or(&NULL))
             && active.get("highlight").is_none()
@@ -601,10 +625,6 @@ impl ShardedEngine {
             per_shard.insert("includeResults".into(), Value::Bool(false));
         }
         let per_shard = Value::Object(per_shard);
-
-        let mut partial = need > 1000.0;
-        let typo = normalize_main_index_typo_options(&self.options.raw, &self.root);
-        let typo_deferred = typo.mode != "off" && !q.is_empty() && active.get("typo") != Some(&Value::Bool(false));
         let first_params = if typo_deferred { with_key(&per_shard, "typo", Value::Bool(false)) } else { per_shard.clone() };
         let mut queried = self.run_fanout(&route, &first_params, need, &mut partial).await?;
         if typo_deferred {
@@ -622,7 +642,7 @@ impl ShardedEngine {
                     .map(|(index, _)| *index)
                     .collect();
                 if !retry_indexes.is_empty() {
-                    let retried = try_join_all(retry_indexes.iter().map(|&index| self.search_shard(index, per_shard.clone()))).await?;
+                    let retried = self.search_shards_bounded(&retry_indexes, &per_shard).await?;
                     let mut by_shard: HashMap<usize, Value> = retried.into_iter().collect();
                     for (index, response) in &mut queried {
                         if let Some(next) = by_shard.remove(index) {
@@ -684,7 +704,7 @@ impl ShardedEngine {
                     other => other,
                 }
             });
-        } else if !q.is_empty() {
+        } else if geo_prominence_sort || !q.is_empty() {
             rows.sort_by(compare_by_score);
         }
 
@@ -702,20 +722,31 @@ impl ShardedEngine {
                 let batch_len = (target - unique.len()).max(4).min(rows.len() - cursor);
                 let end = cursor + batch_len;
                 let slice = &rows[cursor..end];
-                let mut groups: HashMap<usize, Vec<(usize, Row)>> = HashMap::new();
+                let mut batch_hydrated: Vec<Option<ShardRow>> = (0..batch_len).map(|_| None).collect();
+                let mut groups: HashMap<(usize, Option<u64>), Vec<(usize, Row)>> = HashMap::new();
                 for (pos, row) in slice.iter().enumerate() {
+                    if present(row.result.get("id")).is_some() {
+                        batch_hydrated[pos] = Some(ShardRow { shard: row.shard, result: row.result.clone() });
+                        continue;
+                    }
                     let idx = row.result.get("index").map(to_number).unwrap_or(-1.0) as i32;
                     let score = number_or_zero(row.result.get("score"));
-                    groups.entry(row.shard).or_default().push((pos, (idx, score)));
+                    let generation = row.result.get("generation").and_then(|v| {
+                        v.as_u64().or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n.floor() as u64))
+                    });
+                    groups.entry((row.shard, generation)).or_default().push((pos, (idx, score)));
                 }
-                let hydrated_groups = try_join_all(groups.into_iter().map(|(shard, entries)| async move {
+                let hydrated_groups = try_join_all(groups.into_iter().map(|((shard, generation), entries)| async move {
                     let engine = self.engine_at(shard).await?;
                     let req: Vec<Row> = entries.iter().map(|(_, r)| *r).collect();
-                    let docs = Box::pin(engine.hydrate_rows(&req, json!({}))).await?;
+                    let ctx = match generation {
+                        Some(g) => json!({ "generation": g }),
+                        None => json!({}),
+                    };
+                    let docs = Box::pin(engine.hydrate_rows(&req, ctx)).await?;
                     Ok::<_, Error>(entries.into_iter().zip(docs).map(|((pos, _), doc)| (pos, shard, doc)).collect::<Vec<_>>())
                 }))
                 .await?;
-                let mut batch_hydrated: Vec<Option<ShardRow>> = (0..batch_len).map(|_| None).collect();
                 for group in hydrated_groups {
                     for (pos, shard, doc) in group {
                         batch_hydrated[pos] = Some(ShardRow { shard, result: doc });
@@ -768,6 +799,9 @@ impl ShardedEngine {
             None
         };
         let mut response = self.shard_response_shell(&responses, results, page, size, partial, meta_stats);
+        if let Some(corrected) = authority_corrected {
+            response.insert("correctedQuery".into(), json!(corrected));
+        }
         if collapsed > 0 {
             let current_total = number_or_zero(response.get("total"));
             let result_count = response.get("results").and_then(Value::as_array).map(Vec::len).unwrap_or(0) as f64;
@@ -795,6 +829,19 @@ impl ShardedEngine {
         Ok(Value::Object(response))
     }
 
+    async fn search_shards_bounded(&self, indexes: &[usize], params: &Value) -> Result<Vec<(usize, Value)>> {
+        const SHARD_FANOUT_CONCURRENCY: usize = 16;
+        if indexes.len() <= SHARD_FANOUT_CONCURRENCY {
+            return try_join_all(indexes.iter().map(|&index| self.search_shard(index, params.clone()))).await;
+        }
+        let mut out = Vec::with_capacity(indexes.len());
+        for chunk in indexes.chunks(SHARD_FANOUT_CONCURRENCY) {
+            let batch = try_join_all(chunk.iter().map(|&index| self.search_shard(index, params.clone()))).await?;
+            out.extend(batch);
+        }
+        Ok(out)
+    }
+
     async fn run_fanout(&self, route: &Route, params: &Value, need: f64, partial: &mut bool) -> Result<Vec<(usize, Value)>> {
         match route {
             Route::Expanding(front) => {
@@ -802,7 +849,7 @@ impl ShardedEngine {
                 *partial = *partial || cut;
                 Ok(queried)
             }
-            Route::Selected(selected) => try_join_all(selected.iter().map(|index| self.search_shard(*index, params.clone()))).await,
+            Route::Selected(selected) => self.search_shards_bounded(selected, params).await,
         }
     }
 
@@ -822,7 +869,7 @@ impl ShardedEngine {
             child.insert("page".into(), json!(1));
             child.insert("size".into(), num(super::js_min(1000.0, pool_size)));
             let child = Value::Object(child);
-            let queried = try_join_all(target_shards.iter().map(|index| self.search_shard(*index, child.clone()))).await?;
+            let queried = self.search_shards_bounded(&target_shards, &child).await?;
             let mut rows: Vec<ShardRow> = Vec::new();
             for (index, response) in &queried {
                 for result in results_of(response) {
@@ -1281,6 +1328,60 @@ impl ShardedEngine {
             .unwrap_or_default();
         out.insert("matches".into(), Value::Array(matches));
         Ok(Value::Object(out))
+    }
+
+    /// `authorityFuzzyLookup(surface, params)` against the root suggest-routing
+    /// artifact; advisory (null on any failure).
+    async fn authority_fuzzy_lookup(&self, params: Value) -> Result<Value> {
+        if self.suggest_routing.is_none() {
+            return Ok(Value::Null);
+        }
+        let (surface, size) = match &params {
+            Value::String(text) => (text.clone(), 8usize),
+            other => {
+                let s = string_or_empty(other.get("surface").filter(|v| !v.is_null()).or_else(|| other.get("q")).unwrap_or(&NULL));
+                let n = other.get("size").and_then(Value::as_u64).unwrap_or(8) as usize;
+                (s, n.clamp(1, 50))
+            }
+        };
+        let lookup = async {
+            let root_engine = self.root_authority_engine().await?;
+            root_engine.authority_fuzzy_lookup(&surface, size).await
+        };
+        let Ok(Some(response)) = lookup.await else { return Ok(Value::Null) };
+        let is_known = |id: &str| self.shard_id_index.contains_key(id);
+        let mut out = spread(&response);
+        let matches: Vec<Value> = response
+            .get("matches")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(|item| Value::Object(remap_suggest_routing_item(&spread(item), &self.suggest_routing_ids, &is_known))).collect())
+            .unwrap_or_default();
+        out.insert("matches".into(), Value::Array(matches));
+        Ok(Value::Object(out))
+    }
+
+    async fn root_authority_fuzzy_correction(&self, q: &str) -> Option<(String, Vec<usize>)> {
+        let response = self.authority_fuzzy_lookup(json!({ "surface": q, "size": 8 })).await.ok()?;
+        let matches = response.get("matches")?.as_array()?;
+        for item in matches {
+            let text = item.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                continue;
+            }
+            let shard_indexes: Vec<usize> = item
+                .get("shards")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().and_then(|id| self.shard_id_index.get(id).copied()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !shard_indexes.is_empty() {
+                return Some((text.to_string(), shard_indexes));
+            }
+        }
+        None
     }
 
     /// `hydrateRows(rows, context)`: `context.shard` names the owning shard.

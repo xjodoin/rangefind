@@ -939,6 +939,10 @@ class Session {
         try {
           this.complete(request, parts);
         } catch (error) {
+          if (typeof WebAssembly !== "undefined" && error instanceof WebAssembly.RuntimeError) {
+            this.fail(error);
+            return;
+          }
           this.completeError(request, error);
         }
       }, error => {

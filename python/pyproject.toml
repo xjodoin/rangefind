@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rangefind"
-version = "2.0.1"
+version = "2.0.2"
 description = "Zero-server static HTTP-Range search, hybrid IVF vectors, and geo/OSM in Rust for Python."
 readme = "README.md"
 requires-python = ">=3.9"

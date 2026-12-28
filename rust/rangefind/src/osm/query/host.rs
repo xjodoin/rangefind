@@ -61,6 +61,7 @@ pub struct ExactAuthority {
     pub shards: Vec<String>,
     pub text: Value,
     pub count: f64,
+    pub weight: f64,
 }
 
 /// A resolved locality document plus the (non-enumerable in JS) stats of
@@ -287,7 +288,7 @@ impl OsmEngine for EngineHost<'_> {
         match method {
             "search" | "suggest" | "count" | "hydrateRows" | "loadFacetValues" | "vectorSearch" => true,
             "geoContains" => self.manifest.get("geoPolygons").is_some_and(Value::is_object),
-            "authorityLookup" => kind != Kind::Generational,
+            "authorityLookup" | "authorityFuzzyLookup" => kind != Kind::Generational,
             "prefetchShards" => kind == Kind::Sharded,
             "localityShardHint" => kind == Kind::Sharded && self.engine.extension::<LocalityHints>("osm.localityHints").is_some(),
             _ => false,
@@ -364,6 +365,14 @@ impl<'a> Ctx<'a> {
         params.insert("surface".into(), Value::String(surface.to_string()));
         params.insert("size".into(), Value::from(32));
         self.engine.call("authorityLookup", Value::Object(params)).await
+    }
+
+    /// `engine.authorityFuzzyLookup(surface, { size: 8 })`.
+    pub async fn authority_fuzzy_lookup(&self, surface: &str) -> Result<Value> {
+        let mut params = Obj::new();
+        params.insert("surface".into(), Value::String(surface.to_string()));
+        params.insert("size".into(), Value::from(8));
+        self.engine.call("authorityFuzzyLookup", Value::Object(params)).await
     }
 
     /// `engine.prefetchShards?.(names, options)`.

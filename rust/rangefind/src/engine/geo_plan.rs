@@ -40,6 +40,7 @@ pub struct GeoPlan {
     pub boxes: Vec<GeoBox>,
     pub near: Option<NearPoint>,
     pub sort: bool,
+    pub prominence_sort: bool,
     pub route_sort: bool,
     pub route: Option<PreparedRoute>,
     pub route_position_meters: f64,
@@ -174,6 +175,7 @@ impl IndexEngine {
             boxes: Vec::new(),
             near: None,
             sort: sort_value == "distance",
+            prominence_sort: sort_value == "prominence",
             route_sort: sort_value == "route",
             route: None,
             route_position_meters: 0.0,
@@ -244,13 +246,13 @@ impl IndexEngine {
                 return Err(Error::new("Rangefind: geo.boost needs geo.near."));
             }
         }
-        if plan.sort && plan.near.is_none() {
+        if (plan.sort || plan.prominence_sort) && plan.near.is_none() {
             return Err(Error::new("Rangefind: geo.sort \"distance\" needs geo.near."));
         }
         if plan.route_sort && plan.route.is_none() {
             return Err(Error::new("Rangefind: geo.sort \"route\" needs geo.route."));
         }
-        if plan.boxes.is_empty() && !plan.sort {
+        if plan.boxes.is_empty() && !plan.sort && !plan.prominence_sort {
             return Err(Error::new("Rangefind: geo needs near with radiusMeters, box, or sort \"distance\"."));
         }
         plan.filtered = !plan.boxes.is_empty();
